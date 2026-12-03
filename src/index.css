@@ -1,0 +1,4 @@
+html, body, #root { min-width: 320px; min-height: 100%; margin: 0; }
+body { min-height: 100vh; }
+button:focus-visible, textarea:focus-visible { outline: 2px solid #58a27d; outline-offset: 2px; }
+::selection { color: #174a37; background: #cde8d8; }

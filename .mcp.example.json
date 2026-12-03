@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "eda-automation": {
+      "command": "python",
+      "args": ["path/to/eda_mcp_server.py"],
+      "cwd": ".",
+      "env": {}
+    },
+    "parts-catalog": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {}
+    }
+  }
+}

@@ -11,6 +11,7 @@ export type CommandRequest = {
   program: string
   args: string[]
   cwd: string
+  workspacePath: string
   timeoutMs: number
   createdAt: number
 }
@@ -64,6 +65,7 @@ export function createCommandTool(workspace: string): ToolDefinition<typeof comm
         program: input.program,
         args: input.args,
         cwd,
+        workspacePath: root,
         timeoutMs: input.timeoutMs ?? 30000,
         createdAt: Date.now(),
       }

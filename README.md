@@ -1,4 +1,4 @@
-# Forge Lab
+# Boardx
 
 An autonomous hardware-design workbench built with Tauri, React, Rust, and Pi Runtime.
 
@@ -8,7 +8,7 @@ Pi can run a task independently through its official TypeScript SDK. The React d
 
 ## Run locally
 
-Install dependencies from the repository root and from `apps/pi-runtime`. Local model settings live in the ignored `apps/pi-runtime/.env` file. Start both services with:
+Install dependencies from the repository root and from `apps/pi-runtime`. Add OpenAI compatible model services in Settings. The existing `PI_API_BASE_URL`, `PI_API_KEY`, and `PI_MODEL_ID` values in the ignored `apps/pi-runtime/.env` remain available as a fallback. Start both services with:
 
 ```powershell
 npm run dev:stack

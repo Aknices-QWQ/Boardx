@@ -2,17 +2,18 @@ mod workflow;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderValue, Method, StatusCode, header},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use std::{env, net::SocketAddr};
+use std::{collections::HashMap, env, net::SocketAddr, sync::Arc};
 use temporalio_client::{
     Client, ClientOptions, Connection, WorkflowQueryOptions, WorkflowSignalOptions,
     WorkflowStartOptions, envconfig::LoadClientConfigProfileOptions,
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+use tokio::sync::Mutex;
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 use workflow::{DesignActivities, DesignInput, DesignWorkflow};
@@ -22,17 +23,32 @@ struct AppState {
     client: Client,
     task_queue: String,
     agent_runtime_url: String,
+    event_callback_url: String,
+    workflow_events: Arc<Mutex<HashMap<String, Vec<serde_json::Value>>>>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StartRequest {
     prompt: String,
+    #[serde(default)]
+    workspace_path: String,
 }
 
 #[derive(Serialize)]
 struct StartResponse {
     workflow_id: String,
     status: &'static str,
+}
+
+#[derive(Deserialize)]
+struct EventQuery {
+    after: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct WorkflowEvent {
+    events: Vec<serde_json::Value>,
 }
 
 #[tokio::main]
@@ -55,11 +71,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         task_queue,
         agent_runtime_url: env::var("AGENT_RUNTIME_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:4180".into()),
+        event_callback_url: env::var("TEMPORAL_EVENT_CALLBACK_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:4181".into()),
+        workflow_events: Arc::new(Mutex::new(HashMap::new())),
     };
     let app = Router::new()
         .route("/health", get(health))
         .route("/workflows", post(start_workflow))
         .route("/workflows/{id}", get(workflow_status))
+        .route(
+            "/workflows/{id}/events",
+            get(workflow_events).post(record_workflow_event),
+        )
         .route("/workflows/{id}/approve", post(approve_workflow))
         .layer(
             CorsLayer::new()
@@ -108,7 +131,10 @@ async fn start_workflow(
             DesignWorkflow::default(),
             DesignInput {
                 prompt: prompt.to_owned(),
+                workspace_path: request.workspace_path,
                 agent_runtime_url: state.agent_runtime_url,
+                event_callback_url: state.event_callback_url,
+                workflow_id: workflow_id.clone(),
             },
             WorkflowStartOptions::new(state.task_queue, workflow_id.clone()).build(),
         )
@@ -121,6 +147,32 @@ async fn start_workflow(
             status: "running",
         }),
     ))
+}
+
+async fn workflow_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<EventQuery>,
+) -> Json<serde_json::Value> {
+    let events = state.workflow_events.lock().await;
+    let items = events.get(&id).map(Vec::as_slice).unwrap_or_default();
+    let cursor = items.len();
+    let after = query.after.unwrap_or(0).min(cursor);
+    Json(serde_json::json!({
+        "events": items.iter().enumerate().skip(after).map(|(index, event)| serde_json::json!({ "cursor": index + 1, "event": event })).collect::<Vec<_>>(),
+        "cursor": cursor,
+    }))
+}
+
+async fn record_workflow_event(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(event): Json<WorkflowEvent>,
+) -> StatusCode {
+    let mut workflows = state.workflow_events.lock().await;
+    let events = workflows.entry(id).or_default();
+    events.extend(event.events);
+    StatusCode::ACCEPTED
 }
 
 async fn workflow_status(

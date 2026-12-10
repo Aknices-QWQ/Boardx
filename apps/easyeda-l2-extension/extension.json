@@ -1,0 +1,65 @@
+{
+	"name": "boardx-schematic-l2",
+	"uuid": "044b21bb409244f194aa14c540377f92",
+	"displayName": "Boardx 原理图操作",
+	"description": "为 Boardx Agent 提供嘉立创 EDA 原理图读取、器件检索、操作执行和网表回读接口。",
+	"version": "0.1.2",
+	"publisher": "Boardx",
+	"engines": {
+		"eda": "^3.2.0"
+	},
+	"license": "Apache-2.0",
+	"repository": {
+		"type": "extension-store",
+		"url": ""
+	},
+	"categories": "Schematic",
+	"keywords": [
+		"Boardx",
+		"Schematic",
+		"AI"
+	],
+	"homepage": "",
+	"bugs": "",
+	"activationEvents": {},
+	"entry": "./dist/index",
+	"dependentExtensions": {},
+	"headerMenus": {
+		"home": [
+			{
+				"id": "boardx-schematic-l2-home",
+				"title": "Boardx",
+				"menuItems": [
+					{
+						"id": "connectBoardxL2",
+						"title": "连接 Boardx L2",
+						"registerFn": "connectBoardxL2"
+					},
+					{
+						"id": "disconnectBoardxL2",
+						"title": "断开 Boardx L2",
+						"registerFn": "disconnectBoardxL2"
+					}
+				]
+			}
+		],
+		"sch": [
+			{
+				"id": "boardx-schematic-l2-sch",
+				"title": "Boardx",
+				"menuItems": [
+					{
+						"id": "connectBoardxL2",
+						"title": "连接 Boardx L2",
+						"registerFn": "connectBoardxL2"
+					},
+					{
+						"id": "disconnectBoardxL2",
+						"title": "断开 Boardx L2",
+						"registerFn": "disconnectBoardxL2"
+					}
+				]
+			}
+		]
+	}
+}

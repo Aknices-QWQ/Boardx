@@ -68,7 +68,7 @@ const manufacturerDomains = [
   'nxp.com', 'onsemi.com', 'renesas.com', 'rohm.com', 'st.com', 'ti.com',
   'toshiba.com', 'vishay.com', 'winbond.com', 'intel.com', 'amd.com',
 ]
-const distributorDomains = ['digikey.com', 'mouser.com', 'lcsc.com', 'arrow.com', 'farnell.com', 'element14.com']
+const distributorDomains = ['digikey.com', 'mouser.com', 'lcsc.com', 'szlcsc.com', 'arrow.com', 'farnell.com', 'element14.com']
 
 function decodeHtml(value: string) {
   const named: Record<string, string> = {
@@ -235,7 +235,7 @@ export class DuckDuckGoResearchProvider implements ResearchProvider {
       const timer = setTimeout(() => controller.abort(), dispatcher === directDispatcher ? 3500 : 8000)
       try {
         const response = await fetch(url, {
-          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ForgeLab/0.1; hardware reference search)' },
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Boardx/0.1; hardware reference search)' },
           signal: controller.signal,
           dispatcher,
         } as RequestInit & { dispatcher: Dispatcher })

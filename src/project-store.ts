@@ -1,0 +1,104 @@
+export type DesignStages = { requirements: string; components: string; schematic: string; simulation: string; pcb: string }
+export type ToolActivity = {
+  id: string
+  name: string
+  kind: 'tool' | 'command'
+  summary: string
+  args: unknown
+  status: 'running' | 'completed' | 'failed'
+  result?: string
+  durationMs?: number
+}
+export type ChatTimelineItem =
+  | { type: 'text'; content: string }
+  | { type: 'activity'; activityId: string }
+export type Run = {
+  id: string
+  prompt: string
+  result: string
+  time: string
+  mode: 'single' | 'multi' | 'temporal'
+  stages?: DesignStages
+  workflowId?: string
+  status?: string
+  activities?: ToolActivity[]
+  timeline?: ChatTimelineItem[]
+  eventCursor?: number
+}
+
+export type DesignSession = {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  runs: Run[]
+}
+
+export type BoardxProject = {
+  id: string
+  name: string
+  edaProjectUuid: string
+  workspacePath?: string
+  sessions: DesignSession[]
+}
+
+const projectsStorageKey = 'boardx-projects-v1'
+const activeProjectStorageKey = 'boardx-active-project-v1'
+const activeSessionStorageKey = 'boardx-active-session-v1'
+
+export function readProjects(): BoardxProject[] {
+  try {
+    const value: unknown = JSON.parse(window.localStorage.getItem(projectsStorageKey) ?? '[]')
+    if (!Array.isArray(value)) return []
+    return value.filter(isBoardxProject)
+  } catch {
+    return []
+  }
+}
+
+export function readActiveProjectId(): string {
+  try {
+    return window.localStorage.getItem(activeProjectStorageKey) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export function readActiveSessionId(): string {
+  try {
+    return window.localStorage.getItem(activeSessionStorageKey) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export function saveProjects(projects: BoardxProject[]) {
+  window.localStorage.setItem(projectsStorageKey, JSON.stringify(projects))
+}
+
+export function saveActiveProjectId(projectId: string) {
+  window.localStorage.setItem(activeProjectStorageKey, projectId)
+}
+
+export function saveActiveSessionId(sessionId: string) {
+  window.localStorage.setItem(activeSessionStorageKey, sessionId)
+}
+
+export function createProject(name: string, edaProjectUuid: string, workspacePath: string): BoardxProject {
+  return { id: crypto.randomUUID(), name, edaProjectUuid, workspacePath, sessions: [] }
+}
+
+export function createSession(title = '新会话'): DesignSession {
+  const now = Date.now()
+  return { id: crypto.randomUUID(), title, createdAt: now, updatedAt: now, runs: [] }
+}
+
+function isBoardxProject(value: unknown): value is BoardxProject {
+  if (typeof value !== 'object' || value === null) return false
+  const project = value as Partial<BoardxProject>
+  return typeof project.id === 'string'
+    && typeof project.name === 'string'
+    && typeof project.edaProjectUuid === 'string'
+    && (project.workspacePath === undefined || typeof project.workspacePath === 'string')
+    && Array.isArray(project.sessions)
+}

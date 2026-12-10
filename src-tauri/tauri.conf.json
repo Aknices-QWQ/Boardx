@@ -1,6 +1,6 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "Hardware Design Agent",
+  "productName": "Boardx",
   "version": "0.1.0",
   "identifier": "com.forgelab.hardware-design-agent",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Hardware Design Agent",
+        "title": "Boardx",
         "width": 1440,
         "height": 960,
         "resizable": true,
@@ -26,6 +26,15 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": {
+      "resources/ngspice/Spice64/bin/*": "ngspice/Spice64/bin/",
+      "resources/ngspice/Spice64/lib/ngspice/*": "ngspice/Spice64/lib/ngspice/",
+      "resources/ngspice/Spice64/share/ngspice/scripts/spinit": "ngspice/Spice64/share/ngspice/scripts/spinit",
+      "resources/ngspice/Spice64/docs/COPYING": "ngspice/Spice64/docs/COPYING",
+      "resources/ngspice/source/*": "ngspice/source/",
+      "resources/ngspice/licenses/*": "ngspice/licenses/",
+      "resources/ngspice/THIRD-PARTY-NOTICES.md": "ngspice/THIRD-PARTY-NOTICES.md"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

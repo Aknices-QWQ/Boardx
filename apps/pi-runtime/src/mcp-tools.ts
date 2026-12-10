@@ -38,7 +38,7 @@ export async function connectMcpTools(configPath: string, workspace: string) {
 
   const tools: ToolDefinition<any>[] = []
   for (const [name, serverConfig] of Object.entries(config.mcpServers ?? {})) {
-    const client = new Client({ name: 'forge-lab-pi-runtime', version: '0.1.0' })
+    const client = new Client({ name: 'boardx-pi-runtime', version: '0.1.0' })
     try {
       await client.connect(createTransport(name, serverConfig, workspace))
       const response = await client.listTools()

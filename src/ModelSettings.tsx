@@ -1,0 +1,250 @@
+import { useEffect, useState } from 'react'
+import { Check, KeyRound, Plus, RefreshCw, Server, Trash2, X } from 'lucide-react'
+import { invoke } from '@tauri-apps/api/core'
+
+type CompatibleApi = 'openai-completions' | 'openai-responses'
+type DiscoveredModel = { id: string; name: string }
+
+type StoredProvider = {
+  id: string
+  name: string
+  baseUrl: string
+  api: CompatibleApi
+  models: DiscoveredModel[]
+  apiKeyConfigured: boolean
+}
+
+type ProviderSettingsResponse = {
+  providers: StoredProvider[]
+  activeProviderId: string
+  activeModelId: string
+  useSystemProxy: boolean
+  legacyModel?: { id: string; baseUrl: string }
+}
+
+type ModelSettingsProps = { apiBase: string }
+
+function ModelSettings({ apiBase }: ModelSettingsProps) {
+  const [settings, setSettings] = useState<ProviderSettingsResponse>({ providers: [], activeProviderId: '', activeModelId: '', useSystemProxy: false })
+  const [editingProviderId, setEditingProviderId] = useState('')
+  const [name, setName] = useState('')
+  const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1')
+  const [api, setApi] = useState<CompatibleApi>('openai-completions')
+  const [apiKey, setApiKey] = useState('')
+  const [models, setModels] = useState<DiscoveredModel[]>([])
+  const [activeModelId, setActiveModelId] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+
+  useEffect(() => {
+    void refreshSettings()
+  }, [])
+
+  async function refreshSettings() {
+    try {
+      const response = await fetchLocalApi(`${apiBase}/api/models/providers`)
+      const body = await response.json() as ProviderSettingsResponse & { error?: string }
+      if (!response.ok) throw new Error(body.error ?? '无法读取模型服务。')
+      setSettings(body)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法连接 Pi Runtime。')
+    }
+  }
+
+  async function syncSystemProxy(url: string, enabled: boolean) {
+    const proxyUrl = enabled ? await invoke<string | null>('resolve_system_proxy_for_url', { url }) : null
+    const response = await fetchLocalApi(`${apiBase}/api/models/proxy`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ useSystemProxy: enabled, proxyUrl }),
+    })
+    const body = await response.json() as { useSystemProxy?: boolean; error?: string }
+    if (!response.ok) throw new Error(body.error ?? '系统代理设置失败。')
+  }
+
+  async function changeProxySetting(enabled: boolean) {
+    const activeProvider = settings.providers.find((provider) => provider.id === settings.activeProviderId)
+    const targetUrl = activeProvider?.baseUrl ?? baseUrl
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await syncSystemProxy(targetUrl, enabled)
+      setSettings((current) => ({ ...current, useSystemProxy: enabled }))
+      setNotice(enabled ? '模型服务将通过 Windows 系统代理访问。' : '模型服务已切换为直连或 PI_HTTP_PROXY 环境配置。')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '系统代理设置失败。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function discoverModels() {
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      if (settings.useSystemProxy) await syncSystemProxy(baseUrl, true)
+      const response = await fetchLocalApi(`${apiBase}/api/models/discover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ baseUrl, apiKey }),
+      })
+      const body = await response.json() as { models?: DiscoveredModel[]; error?: string }
+      if (!response.ok) throw new Error(body.error ?? '模型列表获取失败。')
+      setModels(body.models ?? [])
+      setActiveModelId(body.models?.[0]?.id ?? '')
+      setNotice(`已读取 ${body.models?.length ?? 0} 个模型。`)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '模型列表获取失败。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function saveProvider() {
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      if (settings.useSystemProxy) await syncSystemProxy(baseUrl, true)
+      const response = await fetch(`${apiBase}/api/models/providers`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: editingProviderId || undefined, name, baseUrl, api, apiKey, models, activeModelId }),
+      })
+      const body = await response.json() as ProviderSettingsResponse & { error?: string }
+      if (!response.ok) throw new Error(body.error ?? '模型服务保存失败。')
+      setSettings(body)
+      resetForm()
+      setNotice('模型服务已保存，当前模型已设为活动模型。')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '模型服务保存失败。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function selectModel(providerId: string, modelId: string) {
+    setError('')
+    try {
+      if (settings.useSystemProxy) {
+        const provider = settings.providers.find((item) => item.id === providerId)
+        if (provider) await syncSystemProxy(provider.baseUrl, true)
+      }
+      const response = await fetch(`${apiBase}/api/models/active`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providerId, modelId }),
+      })
+      const body = await response.json() as { error?: string }
+      if (!response.ok) throw new Error(body.error ?? '模型切换失败。')
+      setSettings((current) => ({ ...current, activeProviderId: providerId, activeModelId: modelId }))
+      setNotice('活动模型已切换。')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '模型切换失败。')
+    }
+  }
+
+  async function deleteProvider(provider: StoredProvider) {
+    if (!window.confirm(`删除模型服务“${provider.name}”？`)) return
+    setError('')
+    try {
+      const response = await fetch(`${apiBase}/api/models/providers/${encodeURIComponent(provider.id)}`, { method: 'DELETE' })
+      const body = await response.json() as ProviderSettingsResponse & { error?: string }
+      if (!response.ok) throw new Error(body.error ?? '模型服务删除失败。')
+      setSettings(body)
+      if (editingProviderId === provider.id) resetForm()
+      setNotice('模型服务已删除。')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '模型服务删除失败。')
+    }
+  }
+
+  function editProvider(provider: StoredProvider) {
+    setEditingProviderId(provider.id)
+    setName(provider.name)
+    setBaseUrl(provider.baseUrl)
+    setApi(provider.api)
+    setApiKey('')
+    setModels(provider.models)
+    setActiveModelId(settings.activeProviderId === provider.id ? settings.activeModelId : provider.models[0]?.id ?? '')
+    setError('')
+    setNotice('')
+  }
+
+  function resetForm() {
+    setEditingProviderId('')
+    setName('')
+    setBaseUrl('https://api.openai.com/v1')
+    setApi('openai-completions')
+    setApiKey('')
+    setModels([])
+    setActiveModelId('')
+  }
+
+  return (
+    <section className="model-settings-page">
+      <header className="editor-page-heading">
+        <div className="file-breadcrumb"><span>设置</span><span>/</span><strong>模型服务</strong></div>
+        <h1>AI 模型服务</h1>
+        <p>连接 OpenAI 兼容 API，并选择 Boardx 任务使用的模型。</p>
+      </header>
+
+      <section className="model-proxy-setting" aria-label="AI 服务网络">
+        <div className="model-proxy-copy"><strong>通过系统代理访问 AI 服务</strong><span>按当前模型服务地址解析 Windows 系统代理，适用于代理网络环境。</span></div>
+        <button className={`ide-toggle ${settings.useSystemProxy ? 'enabled' : ''}`} type="button" role="switch" aria-checked={settings.useSystemProxy} disabled={busy} onClick={() => void changeProxySetting(!settings.useSystemProxy)}><span />{settings.useSystemProxy ? '已开启' : '关闭'}</button>
+      </section>
+
+      {settings.legacyModel && <div className="legacy-model-note"><Server size={15} /><span>当前环境仍配置了旧模型 {settings.legacyModel.id}。添加并选择新服务后将使用新配置。</span></div>}
+
+      <section className="provider-list-section" aria-labelledby="configured-providers-title">
+        <div className="ide-section-heading"><h2 id="configured-providers-title">已配置服务</h2><button className="ide-action-button" onClick={() => { resetForm(); setNotice(''); setError('') }}><Plus size={14} />添加服务</button></div>
+        {settings.providers.length === 0 ? <div className="ide-empty-row">尚未添加模型服务。</div> : settings.providers.map((provider) => <article className={`provider-row ${settings.activeProviderId === provider.id ? 'active-provider' : ''}`} key={provider.id}>
+          <div className="provider-row-icon"><Server size={16} /></div>
+          <div className="provider-row-copy"><strong>{provider.name}</strong><span>{provider.baseUrl}</span><small>{provider.models.length} 个模型 · {provider.apiKeyConfigured ? 'API Key 已保存' : '需要 API Key'}</small></div>
+          <select aria-label={`${provider.name} 的活动模型`} value={settings.activeProviderId === provider.id ? settings.activeModelId : ''} onChange={(event) => void selectModel(provider.id, event.target.value)}>
+            <option value="" disabled>选择模型</option>
+            {provider.models.map((model) => <option value={model.id} key={model.id}>{model.name}</option>)}
+          </select>
+          <button className="ide-icon-button" title="编辑服务" aria-label={`编辑 ${provider.name}`} onClick={() => editProvider(provider)}><KeyRound size={14} /></button>
+          <button className="ide-icon-button danger" title="删除服务" aria-label={`删除 ${provider.name}`} onClick={() => void deleteProvider(provider)}><Trash2 size={14} /></button>
+        </article>)}
+      </section>
+
+      <section className="provider-editor" aria-labelledby="provider-editor-title">
+        <div className="ide-section-heading"><h2 id="provider-editor-title">{editingProviderId ? '编辑服务' : '添加 OpenAI 兼容服务'}</h2>{editingProviderId && <button className="ide-icon-button" title="取消编辑" aria-label="取消编辑" onClick={resetForm}><X size={15} /></button>}</div>
+        <div className="provider-form-grid">
+          <label>服务名称<input value={name} onChange={(event) => setName(event.target.value)} placeholder="例如：公司模型网关" /></label>
+          <label>API 类型<select value={api} onChange={(event) => setApi(event.target.value as CompatibleApi)}><option value="openai-completions">Chat Completions</option><option value="openai-responses">Responses</option></select></label>
+          <label className="provider-form-wide">Base URL<input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.example.com/v1" /></label>
+          <label className="provider-form-wide">API Key<input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={editingProviderId ? '留空以保留已保存的 Key' : '输入 API Key'} autoComplete="new-password" /></label>
+        </div>
+        <div className="provider-form-actions">
+          <button className="ide-secondary-button" disabled={busy || !baseUrl.trim() || !apiKey.trim()} onClick={() => void discoverModels()}>{busy ? <span className="spinner" /> : <RefreshCw size={14} />}{busy ? '处理中…' : '获取模型列表'}</button>
+          {models.length > 0 && <label className="active-model-field">活动模型<select value={activeModelId} onChange={(event) => setActiveModelId(event.target.value)}>{models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</select></label>}
+          <button className="ide-primary-button" disabled={busy || !name.trim() || !baseUrl.trim() || models.length === 0 || !activeModelId} onClick={() => void saveProvider()}><Check size={14} />保存并使用</button>
+        </div>
+        {error && <div className="ide-inline-error" role="alert">{error}</div>}
+        {notice && <div className="ide-inline-notice" role="status">{notice}</div>}
+      </section>
+      <p className="settings-footnote">API Key 由 Pi Runtime 凭据存储保管，不会保存在浏览器存储中。模型服务配置保存在本机用户数据目录。</p>
+    </section>
+  )
+}
+
+export default ModelSettings
+
+async function fetchLocalApi(url: string, init?: RequestInit): Promise<Response> {
+  let lastError: unknown
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      return await fetch(url, init)
+    } catch (error) {
+      lastError = error
+      if (attempt < 7) await new Promise((resolve) => window.setTimeout(resolve, 400))
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Pi Runtime 未连接。')
+}

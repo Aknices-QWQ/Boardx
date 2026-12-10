@@ -1,4 +1,4 @@
-# Forge Lab Architecture
+# Boardx Architecture
 
 ## Delivery sequence
 
@@ -30,3 +30,15 @@ The first command harness keeps the model loop in Pi and splits command executio
 4. React returns exit status and captured output to Pi. A denied, expired, or failed command becomes a tool error so the model can adjust its next step. The selected policy is stored in the WebView's local storage and synchronized with the runtime.
 
 This is an approval-gated local process runner, not an operating-system sandbox. An approved executable can still access files and services available to the desktop user. Workspace scoping applies to the process working directory, and stronger filesystem or network isolation requires an OS sandbox.
+
+## AI model providers
+
+The settings page manages OpenAI compatible providers and discovers model IDs through the OpenAI SDK. Pi Runtime registers the saved providers with `ModelRuntime` and stores API keys in its credential file under the Boardx user data directory. Provider metadata is kept separately and does not contain API keys. The existing `PI_API_BASE_URL`, `PI_API_KEY`, and `PI_MODEL_ID` variables remain a fallback when no settings page model is active.
+
+## IDE workbench
+
+The workbench uses a fixed activity bar, project and session sidebar, editor style page tabs, main workspace, and status bar. Panel dragging and floating windows are outside the current scope.
+
+## Windows EDA window pairing
+
+On Windows, the Tauri host locates or launches `lceda-pro.exe`, places the 嘉立创EDA main window to the left of Boardx at an approximately 2:1 width ratio, and follows Boardx moves and resizes. Minimize and restore state is mirrored between both windows. Other operating systems do not enable this native window pairing.

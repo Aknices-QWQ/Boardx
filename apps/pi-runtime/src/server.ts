@@ -1,12 +1,20 @@
 import 'dotenv/config'
 import cors from 'cors'
-import express from 'express'
-import { createAgentSession, ModelRuntime } from '@earendil-works/pi-coding-agent'
-import { ProxyAgent, setGlobalDispatcher } from 'undici'
+import express, { type Request, type Response } from 'express'
+import { createServer } from 'node:http'
+import { realpath, stat } from 'node:fs/promises'
+import { createAgentSession, type AgentSessionEvent } from '@earendil-works/pi-coding-agent'
+import { Agent, ProxyAgent, setGlobalDispatcher } from 'undici'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { connectMcpTools } from './mcp-tools.js'
 import { buildHardwareDesignGraph } from './hardware-design-graph.js'
+import { createLcscCatalogTool, searchLcscCatalog, type LcscCatalogRequest } from './lcsc-selection.js'
+import { completeLcscBrowserCommand, diagnoseLcscWebView, getLcscLoginStatus, resumeLcscLogin, takeLcscBrowserCommand } from './lcsc-browser-bridge.js'
+import { createSchematicTool, getSchematicEditResult, listSchematicReviews, resolveSchematicReview } from './easyeda-schematic.js'
+import { attachEasyedaExtensionBridge, getEasyedaExtensionStatus } from './easyeda-extension-bridge.js'
+import { createNgspiceTool } from './ngspice.js'
+import { getModelProxySettings, getModelSettings, listCompatibleModels, removeManagedProvider, resolveActiveModel, saveManagedProvider, setActiveModel, setModelProxySettings, type CompatibleApi, type DiscoveredModel } from './ai-models.js'
 import { createCommandTool, getApprovalMode, listPendingCommands, resolveCommand, setApprovalMode, type CommandExecutionResult } from './command-harness.js'
 import {
   DuckDuckGoResearchProvider,
@@ -20,60 +28,63 @@ import {
 
 const app = express()
 const port = Number(process.env.PI_RUNTIME_PORT ?? 4180)
+const httpServer = createServer(app)
+attachEasyedaExtensionBridge(httpServer)
+app.options('/api/easyeda/l2/discovery', (_request, response) => {
+  response.setHeader('Access-Control-Allow-Origin', '*')
+  response.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
+  response.setHeader('Access-Control-Allow-Private-Network', 'true')
+  response.sendStatus(204)
+})
+app.get('/api/easyeda/l2/discovery', (_request, response) => {
+  response.setHeader('Access-Control-Allow-Origin', '*')
+  response.setHeader('Access-Control-Allow-Private-Network', 'true')
+  response.setHeader('Cache-Control', 'no-store')
+  response.json({ service: 'boardx-easyeda-l2', protocol: 'websocket', version: 1, path: '/api/easyeda/l2' })
+})
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const workspace = resolve(process.env.AGENT_WORKSPACE ?? projectRoot)
-const proxyUrl = process.env.PI_HTTP_PROXY
-const mcp = await connectMcpTools(resolve(process.env.PI_MCP_CONFIG ?? projectRoot, '.mcp.json'), workspace)
-const commandTool = createCommandTool(workspace)
+const environmentProxyUrl = process.env.PI_HTTP_PROXY
+let activeDispatcher: Agent | ProxyAgent | undefined
 
-if (proxyUrl) setGlobalDispatcher(new ProxyAgent(proxyUrl))
-
-async function createSession() {
-  const baseUrl = process.env.PI_API_BASE_URL
-  const apiKey = process.env.PI_API_KEY
-  const modelId = process.env.PI_MODEL_ID
-  if (!baseUrl || !apiKey || !modelId) {
-    return createAgentSession({ cwd: workspace, customTools: [...mcp.tools, commandTool], excludeTools: ['bash', 'powershell'] })
-  }
-
-  const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false })
-  modelRuntime.registerProvider('custom-openai', {
-    name: 'OpenAI compatible endpoint',
-    baseUrl,
-    apiKey,
-    api: 'openai-responses',
-    headers: {
-      'x-openai-actor-authorization': process.env.PI_ACTOR_HEADER_VALUE ?? 'local-image-extension',
-    },
-    models: [{
-      id: modelId,
-      name: modelId,
-      api: 'openai-responses',
-      input: ['text'],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      reasoning: true,
-      contextWindow: 128000,
-      maxTokens: 8192,
-    }],
-  })
-  const model = modelRuntime.getModel('custom-openai', modelId)
-  if (!model) throw new Error('无法注册配置的 Pi 模型。')
-  return createAgentSession({ cwd: workspace, modelRuntime, model, customTools: [...mcp.tools, commandTool], excludeTools: ['bash', 'powershell'] })
+function applyModelProxy(useSystemProxy: boolean, systemProxyUrl: string | null) {
+  const proxyUrl = useSystemProxy ? systemProxyUrl : environmentProxyUrl
+  activeDispatcher = proxyUrl ? new ProxyAgent(proxyUrl) : new Agent()
+  setGlobalDispatcher(activeDispatcher)
 }
 
-async function runAgentPrompt(prompt: string) {
-  const { session } = await createSession()
+const initialProxySettings = await getModelProxySettings()
+applyModelProxy(initialProxySettings.useSystemProxy, initialProxySettings.systemProxyUrl)
+const mcp = await connectMcpTools(resolve(process.env.PI_MCP_CONFIG ?? projectRoot, '.mcp.json'), workspace)
+const commandTool = createCommandTool(workspace)
+const lcscCatalogTool = createLcscCatalogTool(`http://127.0.0.1:${port}`)
+const schematicTool = createSchematicTool()
+const ngspiceTool = createNgspiceTool()
+const toolLabels = new Map([...mcp.tools, commandTool, lcscCatalogTool, schematicTool, ngspiceTool].map((tool) => [tool.name, tool.label]))
+
+async function createSession(agentWorkspace = workspace) {
+  const commandTool = createCommandTool(agentWorkspace)
+  const sessionTools = [...mcp.tools, commandTool, lcscCatalogTool, schematicTool, ngspiceTool]
+  const selected = await resolveActiveModel()
+  if (!selected) {
+    return createAgentSession({ cwd: agentWorkspace, customTools: sessionTools, excludeTools: ['bash', 'powershell'] })
+  }
+  return createAgentSession({ cwd: agentWorkspace, modelRuntime: selected.modelRuntime, model: selected.model, customTools: sessionTools, excludeTools: ['bash', 'powershell'] })
+}
+
+async function runAgentPrompt(prompt: string, agentWorkspace = workspace, onEvent?: (event: unknown) => void) {
+  const { session } = await createSession(agentWorkspace)
+  const unsubscribe = onEvent ? session.subscribe((event) => onEvent(event)) : undefined
   try {
     await session.prompt(prompt)
     const text = session.getLastAssistantText()
     if (!text) throw new Error('Pi completed without returning assistant text.')
     return text
   } finally {
+    unsubscribe?.()
     session.dispose()
   }
 }
-
-const hardwareDesignGraph = buildHardwareDesignGraph(runAgentPrompt)
 
 app.use(cors({
   origin: ['http://127.0.0.1:1420', 'http://localhost:1420', 'tauri://localhost', 'http://tauri.localhost'],
@@ -133,8 +144,184 @@ app.put('/api/commands/settings', (request, response) => {
   response.json({ approvalMode: getApprovalMode() })
 })
 
+app.get('/api/models/providers', async (_request, response) => {
+  try {
+    response.json(await getModelSettings())
+  } catch (error) {
+    response.status(500).json({ error: error instanceof Error ? error.message : '无法读取模型服务设置。' })
+  }
+})
+
+app.put('/api/models/proxy', async (request, response) => {
+  const enabled = request.body?.useSystemProxy
+  const proxyUrl = request.body?.proxyUrl
+  if (typeof enabled !== 'boolean' || (proxyUrl !== null && proxyUrl !== undefined && typeof proxyUrl !== 'string')) {
+    response.status(400).json({ error: '系统代理设置格式无效。' })
+    return
+  }
+  try {
+    const settings = await setModelProxySettings(enabled, typeof proxyUrl === 'string' ? proxyUrl : null)
+    applyModelProxy(settings.useSystemProxy, enabled ? (typeof proxyUrl === 'string' ? proxyUrl : null) : null)
+    response.json(settings)
+  } catch (error) {
+    response.status(400).json({ error: error instanceof Error ? error.message : '无法保存系统代理设置。' })
+  }
+})
+
+app.post('/api/models/discover', async (request, response) => {
+  const baseUrl = typeof request.body?.baseUrl === 'string' ? request.body.baseUrl : ''
+  const apiKey = typeof request.body?.apiKey === 'string' ? request.body.apiKey : ''
+  try {
+    const models = await listCompatibleModels(baseUrl, apiKey)
+    response.json({ models })
+  } catch (error) {
+    response.status(502).json({ error: error instanceof Error ? error.message : '无法获取模型列表。' })
+  }
+})
+
+app.put('/api/models/providers', async (request, response) => {
+  const body = request.body as {
+    id?: unknown
+    name?: unknown
+    baseUrl?: unknown
+    api?: unknown
+    apiKey?: unknown
+    models?: unknown
+    activeModelId?: unknown
+  }
+  if (typeof body?.name !== 'string'
+    || typeof body.baseUrl !== 'string'
+    || (body.api !== 'openai-completions' && body.api !== 'openai-responses')
+    || !Array.isArray(body.models)
+    || typeof body.activeModelId !== 'string'
+    || (body.id !== undefined && typeof body.id !== 'string')
+    || (body.apiKey !== undefined && typeof body.apiKey !== 'string')) {
+    response.status(400).json({ error: '模型服务设置格式无效。' })
+    return
+  }
+  try {
+    const settings = await saveManagedProvider({
+      id: body.id as string | undefined,
+      name: body.name,
+      baseUrl: body.baseUrl,
+      api: body.api as CompatibleApi,
+      apiKey: body.apiKey as string | undefined,
+      models: body.models as DiscoveredModel[],
+      activeModelId: body.activeModelId,
+    })
+    response.json(settings)
+  } catch (error) {
+    response.status(400).json({ error: error instanceof Error ? error.message : '无法保存模型服务。' })
+  }
+})
+
+app.put('/api/models/active', async (request, response) => {
+  const providerId = typeof request.body?.providerId === 'string' ? request.body.providerId : ''
+  const modelId = typeof request.body?.modelId === 'string' ? request.body.modelId : ''
+  try {
+    response.json(await setActiveModel(providerId, modelId))
+  } catch (error) {
+    response.status(400).json({ error: error instanceof Error ? error.message : '无法切换活动模型。' })
+  }
+})
+
+app.delete('/api/models/providers/:id', async (request, response) => {
+  try {
+    response.json(await removeManagedProvider(request.params.id))
+  } catch (error) {
+    response.status(400).json({ error: error instanceof Error ? error.message : '无法删除模型服务。' })
+  }
+})
+
 app.get('/api/commands/pending', (_request, response) => {
   response.json({ commands: listPendingCommands() })
+})
+
+app.get('/api/selection/lcsc/commands', (_request, response) => {
+  response.json({ command: takeLcscBrowserCommand() })
+})
+
+app.post('/api/selection/lcsc/commands/:id/result', (request, response) => {
+  const error = typeof request.body?.error === 'string' ? request.body.error : undefined
+  const completed = completeLcscBrowserCommand(request.params.id, request.body?.result, error)
+  response.json({ completed })
+})
+
+app.get('/api/selection/lcsc/login-status', (_request, response) => {
+  response.json(getLcscLoginStatus())
+})
+
+app.get('/api/debug/lcsc-webview', async (_request, response) => {
+  try {
+    response.setHeader('Cache-Control', 'no-store')
+    response.json(await diagnoseLcscWebView())
+  } catch (error) {
+    response.status(503).json({
+      error: error instanceof Error ? error.message : '无法读取立创商城 WebView2 状态。',
+      loginTaskWaiting: getLcscLoginStatus().required,
+    })
+  }
+})
+
+app.post('/api/selection/lcsc/resume-login', (_request, response) => {
+  response.json({ resumed: resumeLcscLogin() })
+})
+
+app.post('/api/selection/lcsc', async (request, response) => {
+  if (!isLcscCatalogRequest(request.body)) {
+    response.status(400).json({ error: '立创商城分类请求格式无效。' })
+    return
+  }
+
+  try {
+    response.json({ result: await searchLcscCatalog(request.body) })
+  } catch (error) {
+    response.status(502).json({ error: error instanceof Error ? error.message : '立创商城分类检索失败。' })
+  }
+})
+
+app.get('/api/schematic/reviews', (_request, response) => {
+  response.json({ reviews: listSchematicReviews() })
+})
+
+app.post('/api/schematic/direct', async (request, response) => {
+  if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body)) {
+    response.status(400).json({ error: '原理图操作参数必须为 JSON 对象。' })
+    return
+  }
+  try {
+    const result = await schematicTool.execute('direct-l2-operation', request.body, new AbortController().signal, undefined, undefined as never)
+    const details = result.details as unknown
+    response.status(result.isError ? 400 : 200).json({ result: details, content: result.content })
+  } catch (error) {
+    response.status(400).json({ error: error instanceof Error ? error.message : 'L2 原理图操作失败。' })
+  }
+})
+
+app.get('/api/schematic/plugin-status', (_request, response) => {
+  response.json({ plugins: getEasyedaExtensionStatus() })
+})
+
+app.get('/api/schematic/requests/:requestId', (request, response) => {
+  const result = getSchematicEditResult(request.params.requestId)
+  if (!result) {
+    response.status(404).json({ error: '找不到该原理图提交结果。' })
+    return
+  }
+  response.json({ result })
+})
+
+app.post('/api/schematic/reviews/:reviewId/:decision', async (request, response) => {
+  const decision = request.params.decision
+  if (decision !== 'approve' && decision !== 'reject') {
+    response.status(404).json({ error: '未知的 Review 操作。' })
+    return
+  }
+  try {
+    response.json({ review: await resolveSchematicReview(request.params.reviewId, decision) })
+  } catch (error) {
+    response.status(409).json({ error: error instanceof Error ? error.message : '无法处理原理图 Review。' })
+  }
 })
 
 app.post('/api/commands/:id/resolve', (request, response) => {
@@ -211,6 +398,14 @@ app.post('/api/research/fetch', async (request, response) => {
 })
 
 app.post('/api/tasks', async (request, response) => {
+  await runPiTask(request, response, false)
+})
+
+app.post('/api/tasks/stream', async (request, response) => {
+  await runPiTask(request, response, true)
+})
+
+async function runPiTask(request: Request, response: Response, streaming: boolean) {
   const prompt = typeof request.body?.prompt === 'string' ? request.body.prompt.trim() : ''
   if (!prompt) {
     response.status(400).json({ error: '任务描述不能为空。' })
@@ -221,24 +416,55 @@ app.post('/api/tasks', async (request, response) => {
     return
   }
 
+  const agentWorkspace = await resolveAgentWorkspace(request.body?.workspacePath, response)
+  if (!agentWorkspace) return
+
   let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined
   let unsubscribe: (() => void) | undefined
+  let responseFinished = false
+  let clientDisconnected = false
+  const sendEvent = (event: Record<string, unknown>) => {
+    if (streaming && !responseFinished && !clientDisconnected) response.write(`${JSON.stringify(event)}\n`)
+  }
+
   try {
-    const created = await createSession()
+    const created = await createSession(agentWorkspace)
     session = created.session
     let streamedText = ''
     const eventTypes = new Set<string>()
+    const forwardEvent = createAgentEventForwarder(sendEvent, toolLabels)
     unsubscribe = session.subscribe((event) => {
       eventTypes.add(event.type)
       if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
         eventTypes.add(event.assistantMessageEvent.type)
         streamedText += event.assistantMessageEvent.delta
       }
+      forwardEvent(event)
     })
+
+    if (streaming) {
+      response.status(200)
+      response.set({
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'X-Accel-Buffering': 'no',
+        Connection: 'keep-alive',
+      })
+      response.flushHeaders()
+      sendEvent({ type: 'started', workspace: agentWorkspace })
+      response.on('close', () => {
+        if (!responseFinished) {
+          clientDisconnected = true
+          void session?.abort()
+        }
+      })
+    }
+
     await session.prompt([
-      '你是 Forge Lab 的自主硬件设计工程师。请根据任务在当前工作区内完成可验证的工作，能创建或修改文件时直接执行。',
+      `你是 Boardx 的自主硬件设计工程师。请根据任务在当前工作区内完成可验证的工作，能创建或修改文件时直接执行。当前项目工作路径为：${agentWorkspace}`,
       '涉及电气安全、器件额定值或仿真结果时，明确区分已验证事实与待验证假设，不得声称未运行的仿真已经通过。',
       '可使用 Pi 文件工具、必须经用户批准的 exec_command 工具，以及当前已连接的 MCP 工具。LangGraph 多 Agent 编排和 Temporal 长周期工作流仍在接入中。',
+      '调用工具前先用一句简短中文说明接下来要做什么，再调用工具。不要输出内部推理。',
       '',
       '用户任务：',
       prompt,
@@ -251,19 +477,103 @@ app.post('/api/tasks', async (request, response) => {
         stopReason: lastAssistant?.role === 'assistant' ? lastAssistant.stopReason : undefined,
         errorMessage: lastAssistant?.role === 'assistant' ? lastAssistant.errorMessage : undefined,
       })
-      throw new Error('Pi completed without returning assistant text.')
+      const errorMessage = lastAssistant?.role === 'assistant' ? lastAssistant.errorMessage : undefined
+      throw new Error(errorMessage ? `Pi 模型请求失败：${errorMessage}` : 'Pi completed without returning assistant text.')
     }
-    response.json({ text, workspace })
+    if (streaming) {
+      sendEvent({ type: 'done', text, workspace: agentWorkspace })
+      responseFinished = true
+      response.end()
+    } else {
+      response.json({ text, workspace: agentWorkspace })
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Pi Runtime 执行失败。'
-    response.status(502).json({ error: message })
+    if (streaming && response.headersSent) {
+      sendEvent({ type: 'error', error: message })
+      responseFinished = true
+      response.end()
+    } else {
+      response.status(502).json({ error: message })
+    }
   } finally {
     unsubscribe?.()
     session?.dispose()
   }
-})
+}
+
+function summarizeToolCommentary(commentary: string, toolName: string) {
+  const sentences = commentary.trim().split(/(?<=[。！？.!?])\s*/).filter(Boolean)
+  const summary = (sentences.at(-1) ?? '').replace(/\s+/g, ' ').trim().slice(0, 180)
+  return summary || `正在调用${toolName}`
+}
+
+function createAgentEventForwarder(sendEvent: (event: Record<string, unknown>) => void, labels: Map<string, string>, stage = '') {
+  let commentaryBuffer = ''
+  const toolCalls = new Map<string, { name: string; kind: 'tool' | 'command'; summary: string; args: unknown }>()
+
+  return (event: AgentSessionEvent) => {
+    if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
+      const delta = event.assistantMessageEvent.delta
+      commentaryBuffer += delta
+      sendEvent({ type: 'text_delta', delta })
+    }
+    if (event.type === 'tool_execution_start') {
+      const baseName = labels.get(event.toolName) ?? event.toolName
+      const name = stage ? `${stage} · ${baseName}` : baseName
+      const activity = {
+        id: event.toolCallId,
+        name,
+        kind: event.toolName === 'exec_command' ? 'command' : 'tool',
+        summary: summarizeToolCommentary(commentaryBuffer, baseName),
+        args: event.args,
+      } as const
+      commentaryBuffer = ''
+      toolCalls.set(event.toolCallId, activity)
+      sendEvent({ type: 'tool_start', activity: { ...activity, status: 'running' } })
+    }
+    if (event.type === 'tool_execution_update') {
+      if (toolCalls.has(event.toolCallId)) sendEvent({
+        type: 'tool_update',
+        id: event.toolCallId,
+        result: formatToolResult(event.partialResult),
+      })
+    }
+    if (event.type === 'tool_execution_end') {
+      const activity = toolCalls.get(event.toolCallId)
+      if (activity) sendEvent({
+        type: 'tool_end',
+        activity: {
+          ...activity,
+          status: event.isError ? 'failed' : 'completed',
+          result: formatToolResult(event.result),
+          durationMs: event.durationMs,
+        },
+      })
+    }
+  }
+}
+
+function formatToolResult(value: unknown) {
+  let result: string
+  try {
+    result = JSON.stringify(value, null, 2)
+  } catch {
+    result = String(value)
+  }
+  const maxLength = 12000
+  return result.length > maxLength ? `${result.slice(0, maxLength)}\n…（详情已截断）` : result
+}
 
 app.post('/api/designs', async (request, response) => {
+  await runDesignTask(request, response, false)
+})
+
+app.post('/api/designs/stream', async (request, response) => {
+  await runDesignTask(request, response, true)
+})
+
+async function runDesignTask(request: Request, response: Response, streaming: boolean) {
   const task = typeof request.body?.prompt === 'string' ? request.body.prompt.trim() : ''
   if (!task) {
     response.status(400).json({ error: '设计任务描述不能为空。' })
@@ -274,9 +584,46 @@ app.post('/api/designs', async (request, response) => {
     return
   }
 
+  const agentWorkspace = await resolveAgentWorkspace(request.body?.workspacePath, response)
+  if (!agentWorkspace) return
+
+  let responseFinished = false
+  let clientDisconnected = false
+  const sendEvent = (event: Record<string, unknown>) => {
+    if (streaming && !responseFinished && !clientDisconnected) response.write(`${JSON.stringify(event)}\n`)
+  }
+
   try {
-    const result = await hardwareDesignGraph.invoke({ task })
-    response.json({
+    if (streaming) {
+      response.status(200)
+      response.set({
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'X-Accel-Buffering': 'no',
+        Connection: 'keep-alive',
+      })
+      response.flushHeaders()
+      sendEvent({ type: 'started', workspace: agentWorkspace })
+      response.on('close', () => {
+        if (!responseFinished) clientDisconnected = true
+      })
+    }
+
+    const stageForwarders = new Map<string, (event: AgentSessionEvent) => void>()
+    const config = streaming ? {
+      configurable: {
+        agentEventObserver: (stage: string, event: unknown) => {
+          let forwardEvent = stageForwarders.get(stage)
+          if (!forwardEvent) {
+            forwardEvent = createAgentEventForwarder(sendEvent, toolLabels, stage)
+            stageForwarders.set(stage, forwardEvent)
+          }
+          forwardEvent(event as AgentSessionEvent)
+        },
+      },
+    } : undefined
+    const result = await buildHardwareDesignGraph((prompt, onEvent) => runAgentPrompt(prompt, agentWorkspace, onEvent)).invoke({ task }, config)
+    const responseBody = {
       text: result.review,
       stages: {
         requirements: result.requirements,
@@ -285,14 +632,39 @@ app.post('/api/designs', async (request, response) => {
         simulation: result.simulation,
         pcb: result.pcb,
       },
-    })
+    }
+    if (streaming) {
+      sendEvent({ type: 'done', ...responseBody, workspace: agentWorkspace })
+      responseFinished = true
+      response.end()
+    } else {
+      response.json(responseBody)
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : '多 Agent 设计流程执行失败。'
-    response.status(502).json({ error: message })
+    if (streaming && response.headersSent) {
+      sendEvent({ type: 'error', error: message })
+      responseFinished = true
+      response.end()
+    } else {
+      response.status(502).json({ error: message })
+    }
   }
-})
+}
 
-app.listen(port, '127.0.0.1', () => {
+async function resolveAgentWorkspace(value: unknown, response: Response) {
+  try {
+    const requestedPath = typeof value === 'string' && value.trim() ? value : workspace
+    const path = await realpath(requestedPath)
+    if (!(await stat(path)).isDirectory()) throw new Error('目标不是文件夹')
+    return path
+  } catch {
+    response.status(400).json({ error: '当前项目的 AI 工作路径不可用，请在项目菜单中重新设置。' })
+    return undefined
+  }
+}
+
+httpServer.listen(port, '127.0.0.1', () => {
   console.log(`Pi Runtime listening on http://127.0.0.1:${port}`)
   console.log(`Workspace: ${workspace}`)
 })
@@ -306,4 +678,30 @@ function isCommandExecutionResult(value: unknown): value is CommandExecutionResu
     && typeof result.timedOut === 'boolean'
     && result.stdout.length <= 16 * 1024
     && result.stderr.length <= 16 * 1024
+}
+
+function isLcscCatalogRequest(value: unknown): value is LcscCatalogRequest {
+  if (!value || typeof value !== 'object') return false
+  const request = value as Record<string, unknown>
+  if (!['list_categories', 'open_category', 'search'].includes(String(request.action))) return false
+  if (request.category !== undefined && (typeof request.category !== 'string' || request.category.length > 120)) return false
+  if (request.query !== undefined && (typeof request.query !== 'string' || request.query.length > 160)) return false
+  if (request.maxResults !== undefined && (!Number.isInteger(request.maxResults) || Number(request.maxResults) < 1 || Number(request.maxResults) > 20)) return false
+  if (request.filters !== undefined) {
+    if (!Array.isArray(request.filters) || request.filters.length > 12) return false
+    for (const filter of request.filters) {
+      if (!filter || typeof filter !== 'object') return false
+      const item = filter as Record<string, unknown>
+      if (typeof item.facet !== 'string' || item.facet.length < 1 || item.facet.length > 80) return false
+      if (typeof item.value === 'string' && item.value.length > 120) return false
+      if (typeof item.value !== 'string' && (!item.value || typeof item.value !== 'object')) return false
+      if (typeof item.value === 'object') {
+        const range = item.value as Record<string, unknown>
+        if ((range.min !== undefined && typeof range.min !== 'number')
+          || (range.max !== undefined && typeof range.max !== 'number')
+          || (range.min === undefined && range.max === undefined)) return false
+      }
+    }
+  }
+  return true
 }

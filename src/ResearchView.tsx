@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { ArrowUpRight, BookOpen, CircleAlert, ExternalLink, FileText, Globe2, LoaderCircle, Search, ShieldCheck } from 'lucide-react'
 
 type ResearchResult = {
@@ -28,9 +29,24 @@ type PlatformPreset = {
   detail: string
 }
 
+type LcscWebViewDiagnostic = {
+  windowFound: boolean
+  mainDomain: string
+  loginTaskWaiting: boolean | null
+  page: null | {
+    host: string
+    readyState: string
+    authenticationState?: 'authenticated' | 'login_required' | 'unknown'
+    loginPromptVisible: boolean
+    loginLinkVisible: boolean
+    accountLinkVisible: boolean
+    accountGreetingVisible: boolean
+  }
+}
+
 const platformPresets: PlatformPreset[] = [
   { id: 'taobao', name: '淘宝', url: 'https://www.taobao.com/', connection: 'direct', detail: '直连' },
-  { id: 'lcsc', name: '立创商城', url: 'https://www.lcsc.com/', connection: 'direct', detail: '直连' },
+  { id: 'lcsc', name: '立创商城', url: 'https://www.szlcsc.com/', connection: 'direct', detail: '直连' },
   { id: 'digikey', name: 'DigiKey', url: 'https://www.digikey.com/', connection: 'system', detail: '系统代理' },
   { id: 'mouser', name: 'Mouser', url: 'https://www.mouser.com/', connection: 'system', detail: '系统代理' },
   { id: 'ti', name: 'TI', url: 'https://www.ti.com/', connection: 'system', detail: '系统代理' },
@@ -45,6 +61,14 @@ const sourceKindLabels = {
 
 function providerLabel(provider: string) {
   return provider === 'tavily' ? 'Tavily Search' : '公开网页搜索'
+}
+
+function authenticationStateLabel(page: NonNullable<LcscWebViewDiagnostic['page']>) {
+  const state = page.authenticationState
+    ?? (page.accountLinkVisible && page.accountGreetingVisible
+      ? 'authenticated'
+      : page.loginPromptVisible && !page.accountLinkVisible ? 'login_required' : 'unknown')
+  return state === 'authenticated' ? '检测到已登录' : state === 'login_required' ? '页面要求登录' : '页面状态不足以判断'
 }
 
 type ResearchViewProps = { apiBase: string }
@@ -62,6 +86,9 @@ export default function ResearchView({ apiBase }: ResearchViewProps) {
   const [isSearching, setIsSearching] = useState(false)
   const [error, setError] = useState('')
   const [browserError, setBrowserError] = useState('')
+  const [openingUrl, setOpeningUrl] = useState('')
+  const [webViewDiagnostic, setWebViewDiagnostic] = useState<LcscWebViewDiagnostic | null>(null)
+  const [diagnosticBusy, setDiagnosticBusy] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -76,14 +103,52 @@ export default function ResearchView({ apiBase }: ResearchViewProps) {
     return () => { active = false }
   }, [apiBase])
 
+  useEffect(() => {
+    let active = true
+    let unlisten: (() => void) | undefined
+    void listen<{ message: string }>('research-popup-error', (event) => {
+      setBrowserError(`登录窗口打开失败：${event.payload.message}`)
+    }).then((stopListening) => {
+      if (active) unlisten = stopListening
+      else stopListening()
+    })
+    return () => {
+      active = false
+      unlisten?.()
+    }
+  }, [])
+
   async function openPlatform(url: string, connection: 'direct' | 'system') {
+    if (openingUrl) return
+    setOpeningUrl(url)
     setBrowserError('')
     try {
       await invoke('open_research_browser', { url, proxyMode: connection })
-    } catch {
-      if (!window.open(url, '_blank', 'noopener,noreferrer')) {
-        setBrowserError('无法打开平台页面。')
-      }
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause)
+      const fallbackOpened = window.open(url, '_blank', 'noopener,noreferrer')
+      setBrowserError(fallbackOpened
+        ? `WebView2 窗口打开失败（${detail}），已尝试使用系统浏览器。`
+        : `无法打开平台页面（${detail}）。`)
+    } finally {
+      setOpeningUrl('')
+    }
+  }
+
+  async function diagnoseLcscWebView() {
+    if (diagnosticBusy) return
+    setDiagnosticBusy(true)
+    setBrowserError('')
+    try {
+      const response = await fetch(`${apiBase}/api/debug/lcsc-webview`, { cache: 'no-store' })
+      const body = await response.json() as LcscWebViewDiagnostic & { error?: string }
+      if (!response.ok) throw new Error(body.error ?? '无法读取立创商城 WebView2 状态。')
+      setWebViewDiagnostic(body)
+    } catch (cause) {
+      setBrowserError(`WebView2 诊断失败：${cause instanceof Error ? cause.message : String(cause)}`)
+      setWebViewDiagnostic(null)
+    } finally {
+      setDiagnosticBusy(false)
     }
   }
 
@@ -164,18 +229,38 @@ export default function ResearchView({ apiBase }: ResearchViewProps) {
       <section className="platform-section" aria-labelledby="platform-heading">
         <div className="section-heading platform-heading">
           <div><h2 id="platform-heading">资料平台</h2><p>登录会话保存在本机 WebView2 配置中</p></div>
-          <span className="browser-badge"><Globe2 size={14} />WebView2</span>
+          <div className="platform-actions">
+            <button className="research-diagnostic-button" disabled={diagnosticBusy} onClick={() => void diagnoseLcscWebView()}>
+              {diagnosticBusy ? '正在检查…' : '诊断立创商城'}
+            </button>
+            <span className="browser-badge"><Globe2 size={14} />WebView2</span>
+          </div>
         </div>
         <div className="platform-list">
           {platformPresets.map((platform) => (
-            <button className="platform-item" key={platform.id} onClick={() => void openPlatform(platform.url, platform.connection)}>
+            <button className="platform-item" key={platform.id} disabled={Boolean(openingUrl)} onClick={() => void openPlatform(platform.url, platform.connection)}>
               <span className={`platform-symbol platform-${platform.id}`}><Globe2 size={16} /></span>
-              <span className="platform-copy"><strong>{platform.name}</strong><span>{platform.detail}</span></span>
+              <span className="platform-copy"><strong>{platform.name}</strong><span>{openingUrl === platform.url ? '正在打开…' : platform.detail}</span></span>
               <ExternalLink size={14} className="platform-open" />
             </button>
           ))}
         </div>
         {browserError && <div className="research-error" role="alert">{browserError}</div>}
+        {webViewDiagnostic && <div className="research-diagnostic" role="status">
+          <strong>立创商城 WebView2 诊断</strong>
+          <span>窗口：{webViewDiagnostic.windowFound ? '已创建' : '未创建'}</span>
+          <span>筛选任务：{webViewDiagnostic.loginTaskWaiting === null ? '状态不可用' : webViewDiagnostic.loginTaskWaiting ? '等待登录后继续' : '当前没有等待登录的任务'}</span>
+          {webViewDiagnostic.page && <>
+            <span>登录状态：{authenticationStateLabel(webViewDiagnostic.page)}</span>
+            <span>当前主机：{webViewDiagnostic.page.host}</span>
+            <span>页面：{webViewDiagnostic.page.readyState}</span>
+            <span>页面检测到登录提示：{webViewDiagnostic.page.loginPromptVisible ? '是' : '否'}</span>
+            <span>页面可见登录入口：{webViewDiagnostic.page.loginLinkVisible ? '是' : '否'}</span>
+            <span>账户链接：{webViewDiagnostic.page.accountLinkVisible ? '存在' : '未检测到'}</span>
+            <span>账户问候语：{webViewDiagnostic.page.accountGreetingVisible ? '存在' : '未检测到'}</span>
+          </>}
+          <span>诊断只返回页面主机名和登录状态标记，不读取 Cookie 或令牌。</span>
+        </div>}
       </section>
 
       <section className="research-search-section" aria-labelledby="search-heading">
@@ -229,7 +314,7 @@ export default function ResearchView({ apiBase }: ResearchViewProps) {
                         {fetchingUrl === result.url ? <LoaderCircle className="search-spinner" size={13} /> : <FileText size={13} />}
                         抓取正文
                       </button>
-                      <button className="result-open" onClick={() => void openPlatform(result.url, /(^|\.)(taobao|lcsc)\.com$/i.test(result.hostname) ? 'direct' : 'system')}>
+                      <button className="result-open" onClick={() => void openPlatform(result.url, /(^|\.)(taobao|lcsc|szlcsc)\.com$/i.test(result.hostname) ? 'direct' : 'system')}>
                       打开来源<ArrowUpRight size={14} />
                       </button>
                     </div>
@@ -239,7 +324,7 @@ export default function ResearchView({ apiBase }: ResearchViewProps) {
                   ) : (
                     <div className={`fetch-failure ${fetchOutcome.accessRequired ? 'needs-access' : ''}`}>
                       <span>{fetchOutcome.message}</span>
-                      {fetchOutcome.accessRequired && <button onClick={() => void openPlatform(result.url, /(^|\.)(taobao|lcsc)\.com$/i.test(result.hostname) ? 'direct' : 'system')}>打开页面登录<ArrowUpRight size={13} /></button>}
+                      {fetchOutcome.accessRequired && <button onClick={() => void openPlatform(result.url, /(^|\.)(taobao|lcsc|szlcsc)\.com$/i.test(result.hostname) ? 'direct' : 'system')}>打开页面登录<ArrowUpRight size={13} /></button>}
                     </div>
                   ))}
                 </div>

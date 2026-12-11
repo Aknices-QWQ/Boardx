@@ -16,6 +16,7 @@ import {
   FileText,
   FlaskConical,
   Layers3,
+  Link2,
   Microchip,
   MoreHorizontal,
   PanelLeft,
@@ -25,6 +26,8 @@ import {
   Send,
   Settings2,
   ShieldCheck,
+  Square,
+  Unlink,
   Workflow,
   X,
   Zap,
@@ -34,19 +37,32 @@ import ResearchView from './ResearchView'
 import ModelSettings from './ModelSettings'
 import SchematicReview from './SchematicReview'
 import { createEasyedaProject, getCurrentEasyedaProject, openEasyedaProject } from './easyeda-bridge'
-import { createProject, createSession, readActiveProjectId, readActiveSessionId, readProjects, saveActiveProjectId, saveActiveSessionId, saveProjects, type BoardxProject, type ChatTimelineItem, type DesignStages, type Run, type ToolActivity } from './project-store'
+import { createProject, createSession, readActiveProjectId, readActiveSessionId, readProjects, saveActiveProjectId, saveActiveSessionId, saveProjects, type BoardxProject, type ChatTimelineItem, type DesignSession, type DesignStages, type Run, type ToolActivity } from './project-store'
 type CommandRequest = { id: string; program: string; args: string[]; cwd: string; workspacePath: string; timeoutMs: number; createdAt: number }
 type CommandExecutionResult = { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }
 type ApprovalMode = 'manual' | 'auto_safe' | 'allow_all'
 type TaskStreamEvent =
   | { type: 'started'; workspace: string }
+  | { type: 'agent_ready' }
+  | { type: 'inserted'; text: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_start'; activity: ToolActivity }
   | { type: 'tool_update'; id: string; result: string }
   | { type: 'tool_end'; activity: ToolActivity }
-  | { type: 'done'; text: string; workspace: string; stages?: DesignStages }
+  | { type: 'done'; text: string; workspace: string; stopped?: boolean; stages?: DesignStages }
   | { type: 'error'; error: string }
 type LiveTask = { text: string; activities: ToolActivity[]; timeline: ChatTimelineItem[] }
+type QueuedMessage = { id: string; text: string }
+type MessageQueue = { messages: QueuedMessage[]; paused: boolean }
+type ChatReply = LiveTask & {
+  id: string
+  sessionId: string
+  prompt: string
+  connected: boolean
+  ready: boolean
+  stopRequested: boolean
+  insertion?: string
+}
 
 const API_BASE = import.meta.env.VITE_AGENT_API ?? 'http://127.0.0.1:4180'
 const TEMPORAL_API_BASE = import.meta.env.VITE_TEMPORAL_API ?? 'http://127.0.0.1:4181'
@@ -70,10 +86,11 @@ const starterPrompts = [
 ]
 
 function App() {
-  const [prompt, setPrompt] = useState('')
-  const [isRunning, setIsRunning] = useState(false)
-  const [pendingTask, setPendingTask] = useState('')
-  const [liveTask, setLiveTask] = useState<LiveTask | null>(null)
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [queues, setQueues] = useState<Record<string, MessageQueue>>({})
+  const queuesRef = useRef(queues)
+  const [activeReply, setActiveReply] = useState<ChatReply | null>(null)
+  const replyRef = useRef<ChatReply | null>(null)
   const [apiReady, setApiReady] = useState<boolean | null>(null)
   const [edaWindowLinked, setEdaWindowLinked] = useState<boolean | null>(null)
   const [projects, setProjects] = useState<BoardxProject[]>(readProjects)
@@ -82,7 +99,6 @@ function App() {
   const [showProjectMenu, setShowProjectMenu] = useState(false)
   const [projectBusy, setProjectBusy] = useState(false)
   const [projectError, setProjectError] = useState('')
-  const [executionMode, setExecutionMode] = useState<'single' | 'multi' | 'temporal'>('single')
   const [activeView, setActiveView] = useState('工作台')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [fontScale, setFontScale] = useState(readStoredFontScale)
@@ -99,6 +115,10 @@ function App() {
   const activeProject = projects.find((project) => project.id === activeProjectId) ?? projects[0]
   const activeSession = activeProject?.sessions.find((session) => session.id === activeSessionId) ?? activeProject?.sessions[0]
   const runs = activeSession?.runs ?? []
+  const prompt = activeSession ? drafts[activeSession.id] ?? '' : ''
+  const queue = activeSession ? queues[activeSession.id] : undefined
+  const liveReply = activeReply?.sessionId === activeSession?.id ? activeReply : null
+  const otherReplyRunning = Boolean(activeReply && !liveReply)
 
   useLayoutEffect(() => {
     document.documentElement.style.setProperty('--ui-font-scale', String(fontScale / 100))
@@ -122,7 +142,7 @@ function App() {
   useEffect(() => {
     const messages = chatMessagesRef.current
     if (messages) messages.scrollTop = messages.scrollHeight
-  }, [activeSession?.id, runs.length, pendingTask, isRunning, liveTask?.text, liveTask?.activities.length])
+  }, [activeSession?.id, runs.length, liveReply?.text, liveReply?.timeline.length, liveReply?.activities.length])
 
   useEffect(() => {
     if (!activeProject || initialProjectOpenedRef.current) return
@@ -136,6 +156,14 @@ function App() {
       setApiReady(response.ok)
     } catch {
       setApiReady(false)
+    }
+  }
+
+  async function setEdaWindowLink(enabled: boolean) {
+    try {
+      await invoke('set_eda_window_linked', { enabled })
+    } catch (cause) {
+      setProjectError(cause instanceof Error ? cause.message : '无法更改嘉立创EDA窗口联动状态。')
     }
   }
 
@@ -359,129 +387,209 @@ function App() {
     }
   }, [])
 
-  async function submitTask(value = prompt) {
-    const task = value.trim()
-    if (!task || isRunning || !activeProject || !activeSession) return
-    let workspacePath = activeProject.workspacePath
-    try {
-      workspacePath ??= await invoke<string>('prepare_project_workspace', { projectName: activeProject.name })
-      if (!activeProject.workspacePath) {
-        setProjects((current) => current.map((project) => project.id === activeProject.id ? { ...project, workspacePath } : project))
-      }
-    } catch (cause) {
-      setProjectError(cause instanceof Error ? cause.message : '无法准备 AI 工作路径。')
+  function changeDraft(sessionId: string, update: (current: string) => string) {
+    setDrafts((current) => ({ ...current, [sessionId]: update(current[sessionId] ?? '') }))
+  }
+
+  function changeQueue(sessionId: string, update: (current: MessageQueue) => MessageQueue) {
+    const next = update(queuesRef.current[sessionId] ?? { messages: [], paused: false })
+    queuesRef.current = { ...queuesRef.current, [sessionId]: next }
+    setQueues(queuesRef.current)
+  }
+
+  function publishReply(reply: ChatReply) {
+    setActiveReply({ ...reply, activities: [...reply.activities], timeline: reply.timeline.map((item) => ({ ...item })) })
+  }
+
+  function submitMessage(value = prompt) {
+    const text = value.trim()
+    if (!text || !activeProject || !activeSession) return
+    const sessionId = activeSession.id
+    const currentReply = replyRef.current
+    if (currentReply && currentReply.sessionId !== sessionId) return
+    if (text.length > 16000) {
+      setError('消息不能超过 16000 个字符。')
       return
     }
-    setPrompt(task)
-    setPendingTask(task)
-    setLiveTask({ text: '', activities: [], timeline: [] })
-    setIsRunning(true)
+    changeDraft(sessionId, (current) => current === value ? '' : current)
     setError('')
-    const projectId = activeProject.id
-    const sessionId = activeSession.id
-    const mode = executionMode
-    const streamState: LiveTask = { text: '', activities: [], timeline: [] }
-
-    function publishLiveTask() {
-      setLiveTask({
-        text: streamState.text,
-        activities: [...streamState.activities],
-        timeline: streamState.timeline.map((item) => ({ ...item })),
-      })
-    }
-
-    function appendText(delta: string) {
-      streamState.text += delta
-      const lastItem = streamState.timeline.at(-1)
-      if (lastItem?.type === 'text') lastItem.content += delta
-      else streamState.timeline.push({ type: 'text', content: delta })
-      publishLiveTask()
-    }
-
-    function updateActivity(activity: ToolActivity) {
-      const index = streamState.activities.findIndex((item) => item.id === activity.id)
-      if (index === -1) {
-        streamState.activities.push(activity)
-        streamState.timeline.push({ type: 'activity', activityId: activity.id })
-      }
-      else streamState.activities[index] = activity
-      publishLiveTask()
-    }
-
-    function saveRun(run: Run) {
-      setProjects((current) => current.map((project) => {
-        if (project.id !== projectId) return project
-        const session = project.sessions.find((item) => item.id === sessionId)
-        if (!session) return project
-        return { ...project, sessions: project.sessions.map((item) => item.id === sessionId ? {
-          ...item,
-          title: item.runs.length === 0 && item.title === '新会话' ? task.slice(0, 48) : item.title,
-          updatedAt: Date.now(),
-          runs: [run, ...item.runs],
-        } : item) }
+    const message = { id: crypto.randomUUID(), text }
+    if (currentReply) {
+      changeQueue(sessionId, (current) => ({
+        messages: [...current.messages, message],
+        paused: currentReply.stopRequested || (current.messages.length > 0 && current.paused),
       }))
+    } else {
+      void sendMessage(activeProject, activeSession, message)
     }
+  }
 
+  function sendNextQueued(project: BoardxProject, session: DesignSession) {
+    const current = queuesRef.current[session.id]
+    const message = current?.messages[0]
+    if (!message || current.paused || replyRef.current) return
+    changeQueue(session.id, (queue) => ({ ...queue, messages: queue.messages.slice(1) }))
+    void sendMessage(project, session, message)
+  }
+
+  function resumeQueue() {
+    if (!activeProject || !activeSession || replyRef.current) return
+    changeQueue(activeSession.id, (current) => ({ ...current, paused: false }))
+    sendNextQueued(activeProject, activeSession)
+  }
+
+  function stopCurrentReply() {
+    const reply = replyRef.current
+    if (!reply || reply.sessionId !== activeSession?.id || reply.stopRequested) return
+    reply.stopRequested = true
+    changeQueue(reply.sessionId, (current) => ({ ...current, paused: true }))
+    publishReply(reply)
+    if (reply.connected) void stopRuntimeReply(reply)
+  }
+
+  async function stopRuntimeReply(reply: ChatReply) {
     try {
-      const streaming = mode !== 'temporal'
-      const url = mode === 'temporal'
-        ? `${TEMPORAL_API_BASE}/workflows`
-        : `${API_BASE}${mode === 'multi' ? '/api/designs/stream' : '/api/tasks/stream'}`
-      const response = await fetch(url, {
+      const response = await fetch(`${API_BASE}/api/chat/replies/${reply.id}/stop`, { method: 'POST' })
+      if (!response.ok && response.status !== 404) throw new Error('停止请求失败，可以重试。')
+    } catch (cause) {
+      if (replyRef.current !== reply) return
+      reply.stopRequested = false
+      publishReply(reply)
+      setError(cause instanceof Error ? cause.message : '停止请求失败，可以重试。')
+    }
+  }
+
+  function restoreInsertion(reply: ChatReply) {
+    const text = reply.insertion
+    if (text === undefined) return
+    reply.insertion = undefined
+    changeDraft(reply.sessionId, (current) => current ? `${text}\n\n${current}` : text)
+  }
+
+  async function insertMessage() {
+    const reply = replyRef.current
+    const text = prompt.trim()
+    if (!text || !reply?.ready || reply.sessionId !== activeSession?.id || reply.insertion || reply.stopRequested) return
+    if (text.length > 16000) {
+      setError('消息不能超过 16000 个字符。')
+      return
+    }
+    reply.insertion = text
+    changeDraft(reply.sessionId, () => '')
+    publishReply(reply)
+    setError('')
+    try {
+      const response = await fetch(`${API_BASE}/api/chat/replies/${reply.id}/insert`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: task, workspacePath }),
+        body: JSON.stringify({ text }),
       })
-      let body: { text?: string; stages?: DesignStages; error?: string; workflow_id?: string; status?: string }
-      if (streaming) {
-        body = await consumeTaskStream(response, (event) => {
-          if (event.type === 'text_delta') appendText(event.delta)
-          if (event.type === 'tool_start' || event.type === 'tool_end') updateActivity(event.activity)
-          if (event.type === 'tool_update') {
-            const current = streamState.activities.find((item) => item.id === event.id)
-            if (current) updateActivity({ ...current, result: event.result })
-          }
-        })
-      } else {
-        body = await response.json() as typeof body
-        if (!response.ok) throw new Error(body.error ?? '任务执行失败')
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error ?? '插入消息失败。')
       }
-      const resultText = body.text ?? ''
-      const run: Run = {
-          id: crypto.randomUUID(),
-          prompt: task,
-          result: resultText || (mode === 'temporal' ? '工作流已提交，Temporal 正在执行 LangGraph 设计阶段。' : ''),
-          time: new Date().toLocaleTimeString(),
-          mode,
-          stages: body.stages,
-          workflowId: body.workflow_id,
-          status: body.status,
-          eventCursor: mode === 'temporal' ? 0 : undefined,
-          activities: streamState.activities.length ? [...streamState.activities] : undefined,
-          timeline: streamState.timeline.length ? [...streamState.timeline] : undefined,
-      }
-      saveRun(run)
-      setPrompt('')
-      setApiReady(true)
     } catch (cause) {
-      if (streamState.text || streamState.activities.length) {
-        saveRun({
-          id: crypto.randomUUID(),
-          prompt: task,
-          result: streamState.text,
-          time: new Date().toLocaleTimeString(),
-          mode,
-          status: 'failed',
-          activities: [...streamState.activities],
-          timeline: [...streamState.timeline],
-        })
+      if (replyRef.current !== reply || reply.insertion !== text) return
+      restoreInsertion(reply)
+      publishReply(reply)
+      setError(cause instanceof Error ? cause.message : '插入消息失败。')
+    }
+  }
+
+  async function sendMessage(project: BoardxProject, session: DesignSession, message: QueuedMessage) {
+    const reply: ChatReply = {
+      id: message.id, sessionId: session.id, prompt: message.text,
+      connected: false, ready: false, stopRequested: false,
+      text: '', activities: [], timeline: [],
+    }
+    replyRef.current = reply
+    publishReply(reply)
+    setError('')
+
+    let status: 'stopped' | 'failed' | undefined
+    let workspacePath = project.workspacePath
+    try {
+      workspacePath ??= await invoke<string>('prepare_project_workspace', { projectName: project.name })
+      if (!project.workspacePath) {
+        setProjects((current) => current.map((item) => item.id === project.id ? { ...item, workspacePath } : item))
       }
-      setError(cause instanceof Error ? cause.message : '无法连接 Pi Runtime')
-      setApiReady(false)
+      if (reply.stopRequested) {
+        status = 'stopped'
+      } else {
+        const response = await fetch(`${API_BASE}/api/tasks/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: reply.prompt, workspacePath, conversationId: session.id, replyId: reply.id,
+            previousConversation: previousConversationText(session.runs),
+          }),
+        })
+        const result = await consumeTaskStream(response, (event) => {
+          if (event.type === 'started') {
+            reply.connected = true
+            if (reply.stopRequested) void stopRuntimeReply(reply)
+          }
+          if (event.type === 'agent_ready') reply.ready = true
+          if (event.type === 'inserted') {
+            reply.insertion = undefined
+            reply.timeline.push({ type: 'user', content: event.text })
+          }
+          if (event.type === 'text_delta') {
+            reply.text += event.delta
+            const last = reply.timeline.at(-1)
+            if (last?.type === 'text') last.content += event.delta
+            else reply.timeline.push({ type: 'text', content: event.delta })
+          }
+          if (event.type === 'tool_start' || event.type === 'tool_end') {
+            const index = reply.activities.findIndex((item) => item.id === event.activity.id)
+            if (index === -1) {
+              reply.activities.push(event.activity)
+              reply.timeline.push({ type: 'activity', activityId: event.activity.id })
+            } else reply.activities[index] = event.activity
+          }
+          if (event.type === 'tool_update') {
+            const index = reply.activities.findIndex((item) => item.id === event.id)
+            if (index !== -1) reply.activities[index] = { ...reply.activities[index], result: event.result }
+          }
+          publishReply(reply)
+        })
+        if (!reply.text && result.text) reply.timeline.push({ type: 'text', content: result.text })
+        reply.text = result.text
+        if (result.stopped) status = 'stopped'
+        setApiReady(true)
+      }
+    } catch (cause) {
+      status = 'failed'
+      setError(cause instanceof Error ? cause.message : '无法连接 Pi Runtime。')
+      if (!reply.connected) void checkRuntime()
     } finally {
-      setLiveTask(null)
-      setPendingTask('')
-      setIsRunning(false)
+      if (reply.insertion) {
+        restoreInsertion(reply)
+        if (!status) setError('这条消息未能插入，已放回输入框。')
+      }
+      const run: Run = {
+        id: reply.id,
+        prompt: reply.prompt,
+        result: reply.text,
+        time: new Date().toLocaleTimeString(),
+        mode: 'single',
+        status,
+        activities: reply.activities.length ? reply.activities : undefined,
+        timeline: reply.timeline.length ? reply.timeline : undefined,
+      }
+      setProjects((current) => current.map((item) => item.id === project.id ? {
+        ...item,
+        sessions: item.sessions.map((chat) => chat.id === session.id ? {
+          ...chat,
+          title: chat.runs.length === 0 && chat.title === '新会话' ? message.text.slice(0, 48) : chat.title,
+          updatedAt: Date.now(),
+          runs: [run, ...chat.runs],
+        } : chat),
+      } : item))
+      replyRef.current = null
+      setActiveReply(null)
+      if (status) changeQueue(session.id, (current) => ({ ...current, paused: current.messages.length > 0 }))
+      else sendNextQueued({ ...project, workspacePath }, { ...session, runs: [run, ...session.runs] })
     }
   }
 
@@ -620,7 +728,6 @@ function App() {
     const session = createSession()
     setProjects((current) => current.map((project) => project.id === activeProject.id ? { ...project, sessions: [session, ...project.sessions] } : project))
     setActiveSessionId(session.id)
-    setPrompt('')
   }
 
   async function approveWorkflow(run: Run) {
@@ -804,8 +911,7 @@ function App() {
                 <div className="chat-info-grid">
                   <div><span>项目</span><strong>{activeProject.name}</strong></div>
                   <div><span>当前阶段</span><strong>需求分析</strong></div>
-                  <div><span>执行引擎</span><strong>Pi Runtime</strong></div>
-                  <div><span>后续编排</span><strong>LangGraph · Temporal</strong></div>
+                  <div><span>执行引擎</span><strong>Pi Agent</strong></div>
                 </div>
                 <div className="chat-pipeline" aria-label="设计流程">
                   {stages.map(({ label, state }, index) => <span className={state === 'ready' ? 'ready' : ''} key={label}><i>{state === 'ready' ? <Check size={10} /> : index + 1}</i>{label}</span>)}
@@ -815,57 +921,86 @@ function App() {
 
             <div className="chat-messages" ref={chatMessagesRef} aria-live="polite">
               {!activeSession && <div className="chat-empty-state"><FileText size={25} /><h2>先创建一个会话</h2><p>会话会保存在当前项目中。</p><button className="new-project-button" onClick={addSession}><Plus size={14} />新建会话</button></div>}
-              {activeSession && runs.length === 0 && !pendingTask && <div className="chat-empty-state"><div className="chat-empty-icon"><Bot size={20} /></div><h2>开始设计对话</h2><p>描述电路目标、约束或需要解决的问题。</p><div className="chat-suggestions">{starterPrompts.map((item) => <button key={item} onClick={() => void submitTask(item)} disabled={isRunning}>{item}<ArrowUpRight size={13} /></button>)}</div></div>}
+              {activeSession && runs.length === 0 && !liveReply && <div className="chat-empty-state"><div className="chat-empty-icon"><Bot size={20} /></div><h2>开始设计对话</h2><p>描述电路目标、约束或需要解决的问题。</p><div className="chat-suggestions">{starterPrompts.map((item) => <button key={item} onClick={() => submitMessage(item)} disabled={otherReplyRunning}>{item}<ArrowUpRight size={13} /></button>)}</div></div>}
               {[...runs].reverse().map((run) => <article className="chat-exchange" key={run.id}>
                 <div className="chat-user-message">{run.prompt}</div>
                 <div className="chat-assistant-message">
-                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong><time>{run.time}</time></div>
+                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong>{run.status === 'stopped' && <span className="chat-reply-status">已停止</span>}{run.status === 'failed' && <span className="chat-reply-status">回复失败</span>}<time>{run.time}</time></div>
                   {run.timeline?.length ? <ToolTimeline timeline={run.timeline} activities={run.activities ?? []} /> : <>
                     <div className="chat-response markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{run.result}</ReactMarkdown></div>
                     {run.activities && <ToolActivityList activities={run.activities} />}
                   </>}
-                  <details className="chat-run-details">
+                  {run.mode !== 'single' && <details className="chat-run-details">
                     <summary><span>任务详情</span><span>{runModeLabel(run.mode)}{run.status ? ` · ${workflowStatusLabel(run.status)}` : ''}</span><ChevronDown size={13} /></summary>
                     <div className="chat-run-detail-content">
                       <div className="chat-run-meta"><span>执行模式 <strong>{runModeLabel(run.mode)}</strong></span><span>时间 <strong>{run.time}</strong></span>{run.workflowId && <span>工作流 <strong>{run.workflowId}</strong></span>}</div>
                       {run.stages && <div className="chat-stage-results">{Object.entries(run.stages).map(([stage, value]) => <section key={stage}><strong>{stageLabel(stage)}</strong><p>{value}</p></section>)}</div>}
                       {run.mode === 'temporal' && run.status === 'awaiting_approval' && <button className="approve-design-button" onClick={() => void approveWorkflow(run)}><Check size={13} />批准设计结果</button>}
                     </div>
-                  </details>
+                  </details>}
                 </div>
               </article>)}
-              {pendingTask && <article className="chat-exchange pending-exchange">
-                <div className="chat-user-message">{pendingTask}</div>
+              {liveReply && <article className="chat-exchange">
+                <div className="chat-user-message">{liveReply.prompt}</div>
                 <div className="chat-assistant-message">
-                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong><span className="chat-thinking"><i />{lcscLoginMessage ? '等待立创商城登录' : '正在处理'}</span></div>
-                  {liveTask?.timeline.length ? <ToolTimeline timeline={liveTask.timeline} activities={liveTask.activities} live /> : null}
+                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong><span className="chat-thinking"><i />{liveReply.stopRequested ? '正在停止' : lcscLoginMessage ? '等待立创商城登录' : '正在回复'}</span></div>
+                  {liveReply.timeline.length > 0 && <ToolTimeline timeline={liveReply.timeline} activities={liveReply.activities} live />}
                   {lcscLoginMessage && <div className="chat-login-prompt" role="status"><strong>请登录立创商城</strong><p>{lcscLoginMessage}当前任务会在登录后继续。</p><div><button className="text-button" disabled={lcscLoginBusy} onClick={() => void openLcscLogin()}>{lcscLoginBusy ? '正在打开…' : '打开登录页面'}</button><button className="new-project-button" disabled={lcscLoginBusy} onClick={() => void resumeLcscTask()}>{lcscLoginBusy ? '请稍候…' : '我已登录，继续'}</button></div></div>}
                 </div>
               </article>}
-              {error && <div className="chat-error" role="alert">{error}<span>请确认 Pi Runtime 已启动并完成模型认证。</span></div>}
+              {error && <div className="chat-error" role="alert">{error}</div>}
             </div>
 
-            {activeSession && <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); void submitTask() }}>
-              <div className="chat-composer-toolbar">
-                <div className="mode-switch" role="group" aria-label="任务执行模式">
-                  <button type="button" className={executionMode === 'single' ? 'active' : ''} aria-pressed={executionMode === 'single'} disabled={isRunning} onClick={() => setExecutionMode('single')}><Bot size={13} />Pi Agent</button>
-                  <button type="button" className={executionMode === 'multi' ? 'active' : ''} aria-pressed={executionMode === 'multi'} disabled={isRunning} onClick={() => setExecutionMode('multi')}><Workflow size={13} />LangGraph</button>
-                  <button type="button" className={executionMode === 'temporal' ? 'active' : ''} aria-pressed={executionMode === 'temporal'} disabled={isRunning} onClick={() => setExecutionMode('temporal')}><Layers3 size={13} />Temporal</button>
+            {activeSession && <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submitMessage() }}>
+              {queue && queue.messages.length > 0 && <section className="chat-queue" aria-label="消息队列">
+                <div className="chat-queue-heading"><span>{queue.paused ? '队列已暂停' : '待发送消息'} · {queue.messages.length}</span>{queue.paused && <button className="chat-composer-action" type="button" disabled={Boolean(activeReply)} onClick={resumeQueue}>继续队列</button>}</div>
+                <ol>{queue.messages.map((message) => <li key={message.id}><span title={message.text}>{message.text}</span><button className="chat-composer-action" type="button" onClick={() => changeQueue(activeSession.id, (current) => ({ ...current, messages: current.messages.filter((item) => item.id !== message.id) }))}>撤回</button></li>)}</ol>
+              </section>}
+              <textarea value={prompt} onChange={(event) => changeDraft(activeSession.id, () => event.target.value)} onKeyDown={(event) => {
+                if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                  event.preventDefault()
+                  submitMessage()
+                }
+              }} placeholder="给 Boardx 发送消息…" aria-label="发送给 Boardx 的消息" rows={2} />
+              <div className="chat-composer-footer">
+                <span role="status">{otherReplyRunning ? '另一个会话正在回复' : liveReply?.insertion ? '等待插入当前回复' : liveReply ? 'Ctrl+Enter 排队' : 'Ctrl+Enter 发送'}</span>
+                <div className="chat-composer-actions">
+                  {liveReply && <>
+                    <button className="chat-composer-action" type="button" disabled={liveReply.stopRequested} onClick={stopCurrentReply}><Square size={11} />停止</button>
+                    <button className="chat-composer-action" type="button" disabled={!prompt.trim() || !liveReply.ready || liveReply.stopRequested || Boolean(liveReply.insertion)} onClick={() => void insertMessage()}>插入</button>
+                  </>}
+                  <button className="send-button" type="submit" disabled={!prompt.trim() || otherReplyRunning}><Send size={14} />{liveReply ? '排队' : '发送'}</button>
                 </div>
-                <span className="chat-composer-scope">{executionMode === 'temporal' ? '长周期任务' : executionMode === 'multi' ? '多阶段设计' : '项目工作区'}</span>
               </div>
-              <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} onKeyDown={(event) => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') void submitTask() }} placeholder="给 Boardx 发送消息…" aria-label="发送给 Boardx 的消息" rows={2} disabled={isRunning} />
-              <div className="chat-composer-footer"><span>Ctrl+Enter 发送</span><button className="send-button" type="submit" disabled={!prompt.trim() || isRunning}>{isRunning ? <span className="spinner" /> : <Send size={14} />}{isRunning ? '执行中' : '发送'}</button></div>
             </form>}
           </section>}
         </div>
-        <footer className="ide-status-bar"><span><i className={`status-dot ${apiReady ? 'online' : ''}`} />{apiReady ? 'Pi Runtime 已连接' : 'Pi Runtime 未连接'}</span><span>{activeProject?.name ?? '未选择项目'}</span><span><i className={`status-dot ${edaWindowLinked ? 'online' : ''}`} />嘉立创EDA窗口 {edaWindowLinked ? '已同步' : edaWindowLinked === false ? '未同步' : '连接中'}</span><span>{runs.length} 项会话记录</span></footer>
+        <footer className="ide-status-bar"><span><i className={`status-dot ${apiReady ? 'online' : ''}`} />{apiReady ? 'Pi Runtime 已连接' : 'Pi Runtime 未连接'}</span><span>{activeProject?.name ?? '未选择项目'}</span><button className="ide-status-link-button" type="button" aria-pressed={edaWindowLinked === true} aria-label={edaWindowLinked ? '停止窗口联动' : '开启窗口联动'} title={edaWindowLinked ? '停止窗口联动' : '开启窗口联动'} disabled={edaWindowLinked === null} onClick={() => void setEdaWindowLink(!edaWindowLinked)}>{edaWindowLinked ? <Unlink size={12} /> : <Link2 size={12} />}{edaWindowLinked === null ? '嘉立创EDA连接中' : edaWindowLinked ? '停止窗口联动' : '开启窗口联动'}</button><span>{runs.length} 项会话记录</span></footer>
       </main>
     </div>
   )
 }
 
 export default App
+
+function previousConversationText(runs: Run[]) {
+  const sections: string[] = []
+  let length = 0
+  for (const run of runs) {
+    const lines = [`用户：${run.prompt}`]
+    if (run.timeline?.length) {
+      for (const item of run.timeline) {
+        if (item.type === 'user') lines.push(`用户：${item.content}`)
+        if (item.type === 'text') lines.push(`Boardx：${item.content}`)
+      }
+    } else if (run.result) lines.push(`Boardx：${run.result}`)
+    const section = lines.join('\n')
+    sections.push(section)
+    length += section.length + 2
+    if (length >= 20000) break
+  }
+  return sections.reverse().join('\n\n').slice(-20000)
+}
 
 async function consumeTaskStream(response: Response, onEvent: (event: TaskStreamEvent) => void) {
   if (!response.ok) {
@@ -877,13 +1012,13 @@ async function consumeTaskStream(response: Response, onEvent: (event: TaskStream
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
-  let result: { text: string; stages?: DesignStages } | undefined
+  let result: Extract<TaskStreamEvent, { type: 'done' }> | undefined
 
   function handleLine(line: string) {
     if (!line.trim()) return
     const event = JSON.parse(line) as TaskStreamEvent
     if (event.type === 'error') throw new Error(event.error)
-    if (event.type === 'done') result = { text: event.text, stages: event.stages }
+    if (event.type === 'done') result = event
     onEvent(event)
   }
 
@@ -918,6 +1053,7 @@ function ToolTimeline({ timeline, activities, live = false }: { timeline: ChatTi
       if (item.type === 'text') {
         return item.content ? <div className="chat-response markdown-body" key={`text-${index}`}><ReactMarkdown remarkPlugins={[remarkGfm]}>{item.content}</ReactMarkdown></div> : null
       }
+      if (item.type === 'user') return <div className="chat-user-message chat-inserted-message" key={`user-${index}`}>{item.content}</div>
       const activity = activitiesById.get(item.activityId)
       return activity ? <div className="chat-tool-list" key={`activity-${item.activityId}`}><ToolActivityCard activity={activity} live={live} /></div> : null
     })}
@@ -925,6 +1061,7 @@ function ToolTimeline({ timeline, activities, live = false }: { timeline: ChatTi
 }
 
 function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: boolean }) {
+  const lcscResult = parseLcscCatalogResult(activity.result)
   return <details className="chat-tool-call">
     <summary>
       <span className={`chat-tool-status ${activity.status}`} />
@@ -935,10 +1072,157 @@ function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: bo
     </summary>
     <div className="chat-tool-detail">
       <div><span>输入参数</span><pre>{formatActivityValue(activity.args)}</pre></div>
-      {activity.result && <div><span>{activity.status === 'running' ? '当前输出' : '执行结果'}</span><pre>{activity.result}</pre></div>}
+      {lcscResult && <LcscCatalogResult result={lcscResult} />}
+      {activity.result && !lcscResult && <div><span>{activity.status === 'running' ? '当前输出' : '执行结果'}</span><pre>{activity.result}</pre></div>}
       {activity.durationMs !== undefined && <span className="chat-tool-duration">耗时 {(activity.durationMs / 1000).toFixed(2)} 秒</span>}
     </div>
   </details>
+}
+
+type LcscComponent = {
+  model: string
+  url: string
+  attributes: Record<string, string>
+  description: string
+  stock: string
+  priceTiers: Array<{ quantity: string; price: string }>
+  datasheetLinks: Array<{ title: string; url: string; hostname: string }>
+}
+
+type LcscCatalogResult = {
+  category?: { name?: string }
+  page?: { summary?: string; components?: LcscComponent[] }
+}
+
+function parseLcscCatalogResult(value?: string, depth = 0): LcscCatalogResult | null {
+  if (!value) return null
+  try {
+    const parsed = JSON.parse(value) as LcscCatalogResult & {
+      details?: unknown
+      content?: Array<{ text?: unknown }>
+    }
+    if (!Array.isArray(parsed.page?.components)) {
+      if (depth >= 2) return null
+      if (typeof parsed.details === 'string') return parseLcscCatalogResult(parsed.details, depth + 1)
+      if (parsed.details && typeof parsed.details === 'object') {
+        const details = parseLcscCatalogResult(JSON.stringify(parsed.details), depth + 1)
+        if (details) return details
+      }
+      const text = parsed.content?.find(item => typeof item.text === 'string')?.text
+      return typeof text === 'string' ? parseLcscCatalogResult(text, depth + 1) : null
+    }
+    return {
+      ...parsed,
+      page: {
+        ...parsed.page,
+        components: parsed.page.components.map(component => ({
+          ...component,
+          attributes: component.attributes ?? {},
+          description: component.description ?? '',
+          stock: component.stock ?? '',
+          priceTiers: component.priceTiers ?? [],
+          datasheetLinks: component.datasheetLinks ?? [],
+        })),
+      },
+    }
+  } catch {
+    return null
+  }
+}
+
+function LcscCatalogResult({ result }: { result: LcscCatalogResult }) {
+  const [selected, setSelected] = useState<LcscComponent | null>(null)
+  return <div className="lcsc-result-view">
+    <div className="lcsc-result-heading"><strong>{result.category?.name ?? '立创商城器件'}</strong><span>{result.page?.summary ?? (result.page?.components?.length ?? 0) + ' 个结果'}</span></div>
+    <div className="lcsc-result-list">
+      {(result.page?.components ?? []).map(component => <button className={'lcsc-result-item' + (selected?.url === component.url ? ' active' : '')} key={component.url} type="button" onClick={() => setSelected(component)}>
+        <span><strong>{component.model}</strong><small>{component.attributes.品牌 ?? ''} · {component.attributes.封装 ?? component.attributes.规格 ?? ''}</small></span>
+        <span className="lcsc-result-item-value">{component.attributes.额定电流 ?? component.attributes.电感值 ?? component.attributes.阻值 ?? ''}</span>
+      </button>)}
+    </div>
+    {selected && <LcscComponentDetail component={selected} onClose={() => setSelected(null)} />}
+  </div>
+}
+
+function LcscComponentDetail({ component, onClose }: { component: LcscComponent; onClose: () => void }) {
+  const [datasheets, setDatasheets] = useState(component.datasheetLinks)
+  const [loadingDatasheets, setLoadingDatasheets] = useState(false)
+  const [datasheetError, setDatasheetError] = useState('')
+  const [documentUrl, setDocumentUrl] = useState('')
+
+  async function openUrl(url: string) {
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      setDatasheetError('资料链接格式无效。')
+      return
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+      setDatasheetError('只支持安全的网页资料链接。')
+      return
+    }
+    try {
+      await invoke('open_research_browser', {
+        url: parsed.href,
+        proxyMode: /(^|\.)(?:lcsc|szlcsc)\.com$/i.test(parsed.hostname) ? 'direct' : 'system',
+      })
+    } catch (error) {
+      const opened = window.open(parsed.href, '_blank', 'noopener,noreferrer')
+      if (!opened) setDatasheetError(error instanceof Error ? error.message : '无法打开资料页面。')
+    }
+  }
+
+  async function findDatasheets() {
+    if (loadingDatasheets) return
+    setLoadingDatasheets(true)
+    setDatasheetError('')
+    try {
+      const response = await fetch(API_BASE + '/api/selection/lcsc/datasheets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: component.model, manufacturer: component.attributes.品牌 ?? '', productUrl: component.url }),
+      })
+      const body = await response.json() as { error?: string; productLinks?: typeof datasheets; searchResults?: Array<{ title: string; url: string; hostname: string }>; productPageError?: string; searchError?: string }
+      if (!response.ok) throw new Error(body.error ?? '数据手册查询失败。')
+      const links = [...(body.productLinks ?? []), ...(body.searchResults ?? []).map(item => ({ title: item.title, url: item.url, hostname: item.hostname }))]
+      setDatasheets([...new Map([...datasheets, ...links].map(link => [link.url, link])).values()])
+      if (!links.length) setDatasheetError(body.productPageError || body.searchError || '没有找到可用的数据手册。')
+    } catch (error) {
+      setDatasheetError(error instanceof Error ? error.message : '数据手册查询失败。')
+    } finally {
+      setLoadingDatasheets(false)
+    }
+  }
+
+  async function readDocument(url: string) {
+    setDocumentUrl(url)
+    try {
+      const response = await fetch(API_BASE + '/api/research/fetch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, query: component.model }),
+      })
+      const body = await response.json() as { result?: { content?: string; message?: string }; error?: string }
+      if (!response.ok || !body.result?.content) throw new Error(body.error ?? body.result?.message ?? '正文暂时不可读取。')
+      setDatasheetError(body.result.content.slice(0, 8000))
+    } catch (error) {
+      setDatasheetError(error instanceof Error ? error.message : '正文暂时不可读取。')
+    } finally {
+      setDocumentUrl('')
+    }
+  }
+
+  return <section className="lcsc-component-detail">
+    <div className="lcsc-component-detail-head"><strong>{component.model}</strong><button type="button" onClick={onClose}>关闭</button></div>
+    <div className="lcsc-component-attributes">{Object.entries(component.attributes).map(([key, value]) => <span key={key}><b>{key}</b>{value}</span>)}</div>
+    {component.stock && <p className="lcsc-component-stock">库存 {component.stock}</p>}
+    {component.description && <p className="lcsc-component-description">{component.description}</p>}
+    <div className="lcsc-component-actions"><button type="button" onClick={() => void openUrl(component.url)}><ArrowUpRight size={13} />打开商品页</button><button type="button" disabled={loadingDatasheets} onClick={() => void findDatasheets()}><FileText size={13} />{loadingDatasheets ? '查找中…' : '查找数据手册'}</button></div>
+    {component.priceTiers.length > 0 && <div className="lcsc-price-tiers"><span>价格梯度</span>{component.priceTiers.map(tier => <span key={tier.quantity}>{tier.quantity} {tier.price}</span>)}</div>}
+    {datasheets.length > 0 && <div className="lcsc-datasheets"><span>数据手册来源</span>{datasheets.map(link => <div key={link.url}><button type="button" onClick={() => void openUrl(link.url)}>{link.title}</button><button type="button" className="lcsc-read-document" disabled={documentUrl === link.url} onClick={() => void readDocument(link.url)}>{documentUrl === link.url ? '读取中…' : '读取正文'}</button><small>{link.hostname}</small></div>)}</div>}
+    {datasheetError && <pre className="lcsc-datasheet-content">{datasheetError}</pre>}
+  </section>
 }
 
 function toolStatusLabel(status: ToolActivity['status'], live: boolean) {

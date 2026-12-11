@@ -27,6 +27,8 @@ const EDA_WINDOW_EVENT: &str = "eda-window-link";
 const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 static LINKED: AtomicBool = AtomicBool::new(false);
+static LINK_REQUESTED: AtomicBool = AtomicBool::new(false);
+static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub fn is_linked() -> bool {
     LINKED.load(Ordering::Relaxed)
@@ -201,26 +203,57 @@ struct PairState {
 }
 
 pub fn start(app: AppHandle) {
+    set_linked(app, true);
+}
+
+pub fn set_linked(app: AppHandle, enabled: bool) {
+    LINK_REQUESTED.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        LINKED.store(false, Ordering::Relaxed);
+        emit_status(&app, false, String::new(), None);
+        return;
+    }
+
+    if LINKED.load(Ordering::Relaxed)
+        || WORKER_RUNNING
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+
     thread::spawn(move || {
         let eda = match ensure_eda_window(&app) {
             Some(window) => window,
-            None => return,
+            None => {
+                WORKER_RUNNING.store(false, Ordering::Relaxed);
+                return;
+            }
         };
         let boardx = match find_boardx_window() {
             Some(window) => window,
             None => {
                 emit_status(&app, false, "无法识别 Boardx 主窗口。".to_string(), None);
+                WORKER_RUNNING.store(false, Ordering::Relaxed);
                 return;
             }
         };
+
+        if !LINK_REQUESTED.load(Ordering::Relaxed) {
+            WORKER_RUNNING.store(false, Ordering::Relaxed);
+            return;
+        }
 
         if !is_visible(eda.handle) {
             unsafe { ShowWindow(to_hwnd(eda.handle), SW_SHOW) };
         }
         place_pair(boardx.handle, eda.handle);
-        LINKED.store(true, Ordering::Relaxed);
-        emit_status(&app, true, String::new(), Some(eda.title.clone()));
+        if LINK_REQUESTED.load(Ordering::Relaxed) {
+            LINKED.store(true, Ordering::Relaxed);
+            emit_status(&app, true, String::new(), Some(eda.title.clone()));
+        }
         watch_pair(app, boardx, eda);
+        WORKER_RUNNING.store(false, Ordering::Relaxed);
     });
 }
 
@@ -243,6 +276,9 @@ fn ensure_eda_window(app: &AppHandle) -> Option<NativeWindow> {
 
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     while Instant::now() < deadline {
+        if !LINK_REQUESTED.load(Ordering::Relaxed) {
+            return None;
+        }
         if let Some(window) = find_eda_window() {
             return Some(window);
         }
@@ -394,16 +430,35 @@ fn watch_pair(app: AppHandle, boardx: NativeWindow, eda: NativeWindow) {
         previous_eda_minimized: is_minimized(eda.handle),
         previous_boardx_rect: window_rect(boardx.handle).unwrap_or_default(),
     };
+    let mut was_link_requested = true;
     loop {
         if !is_window(state.boardx) || !is_window(state.eda) {
             LINKED.store(false, Ordering::Relaxed);
-            emit_status(
-                &app,
-                false,
-                "嘉立创EDA或 Boardx 窗口已关闭，窗口联动已停止。".to_string(),
-                None,
-            );
+            if LINK_REQUESTED.load(Ordering::Relaxed) {
+                emit_status(
+                    &app,
+                    false,
+                    "嘉立创EDA或 Boardx 窗口已关闭，窗口联动已停止。".to_string(),
+                    None,
+                );
+            }
             break;
+        }
+
+        let link_requested = LINK_REQUESTED.load(Ordering::Relaxed);
+        if !link_requested {
+            was_link_requested = false;
+            thread::sleep(WINDOW_POLL_INTERVAL);
+            continue;
+        }
+        if !was_link_requested || !LINKED.load(Ordering::Relaxed) {
+            place_pair(state.boardx, state.eda);
+            state.previous_boardx_minimized = is_minimized(state.boardx);
+            state.previous_eda_minimized = is_minimized(state.eda);
+            state.previous_boardx_rect = window_rect(state.boardx).unwrap_or_default();
+            LINKED.store(true, Ordering::Relaxed);
+            emit_status(&app, true, String::new(), Some(eda.title.clone()));
+            was_link_requested = true;
         }
 
         let boardx_minimized = is_minimized(state.boardx);

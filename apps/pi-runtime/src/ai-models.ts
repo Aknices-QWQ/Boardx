@@ -11,6 +11,7 @@ export type CompatibleApi = 'openai-completions' | 'openai-responses'
 export type DiscoveredModel = {
   id: string
   name: string
+  supportsImages?: boolean
 }
 
 export type ManagedProvider = {
@@ -97,15 +98,15 @@ export async function saveManagedProvider(input: {
   const baseUrl = normalizeBaseUrl(input.baseUrl)
   const apiKey = input.apiKey?.trim() ?? ''
   if (apiKey && !isAsciiApiKey(apiKey)) throw new Error('API Key 只能包含 ASCII 字符，请检查输入。')
-  const models = normalizeModels(input.models)
+  const settings = await readModelSettings()
+  const id = input.id?.trim() || `openai-${randomUUID()}`
+  const previous = settings.providers.find((provider) => provider.id === id)
+  const models = normalizeModels(input.models, previous?.models)
   if (!name || name.length > 80) throw new Error('服务名称必须为 1 到 80 个字符。')
   if (models.length === 0) throw new Error('请先获取至少一个模型。')
   if (!models.some((model) => model.id === input.activeModelId)) throw new Error('请选择有效的活动模型。')
   if (input.api !== 'openai-completions' && input.api !== 'openai-responses') throw new Error('请选择有效的 OpenAI 兼容 API 类型。')
 
-  const settings = await readModelSettings()
-  const id = input.id?.trim() || `openai-${randomUUID()}`
-  const previous = settings.providers.find((provider) => provider.id === id)
   const previousCredential = readStoredCredential(id, authPath)
   if (!apiKey && !previous) throw new Error('请填写 API Key。')
 
@@ -224,7 +225,7 @@ export async function resolveActiveModel(): Promise<{ modelRuntime: ModelRuntime
     apiKey,
     api: 'openai-responses',
     headers: { 'x-openai-actor-authorization': process.env.PI_ACTOR_HEADER_VALUE ?? 'local-image-extension' },
-    models: [modelDefinition({ id: modelId, name: modelId }, 'openai-responses')],
+    models: [modelDefinition({ id: modelId, name: modelId, supportsImages: process.env.PI_MODEL_SUPPORTS_IMAGES === 'true' }, 'openai-responses')],
   })
   const model = runtime.getModel('custom-openai', modelId)
   return model ? { modelRuntime: runtime, model } : undefined
@@ -254,11 +255,12 @@ function registerProvider(runtime: ModelRuntime, provider: ManagedProvider) {
 }
 
 function modelDefinition(model: DiscoveredModel, api: CompatibleApi) {
+  const input: Array<'text' | 'image'> = model.supportsImages === true ? ['text', 'image'] : ['text']
   return {
     id: model.id,
     name: model.name,
     api,
-    input: ['text'] as ('text')[],
+    input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     reasoning: false,
     contextWindow: 128000,
@@ -323,13 +325,16 @@ function isAsciiApiKey(value: unknown): value is string {
   return typeof value === 'string' && !/[^\x00-\x7F]/.test(value)
 }
 
-function normalizeModels(models: DiscoveredModel[]): DiscoveredModel[] {
+function normalizeModels(models: DiscoveredModel[], previousModels: DiscoveredModel[] = []): DiscoveredModel[] {
   if (!Array.isArray(models) || models.length > 500) throw new Error('模型列表无效。')
   const uniqueModels = new Map<string, DiscoveredModel>()
+  const previousCapabilities = new Map(previousModels.map(model => [model.id, model.supportsImages]))
   for (const item of models) {
     if (!item || typeof item.id !== 'string' || item.id.length > 200) continue
     const id = item.id.trim()
-    if (id && !uniqueModels.has(id)) uniqueModels.set(id, { id, name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 200) : id })
+    if (!id || uniqueModels.has(id)) continue
+    const supportsImages = typeof item.supportsImages === 'boolean' ? item.supportsImages : previousCapabilities.get(id) === true
+    uniqueModels.set(id, { id, name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 200) : id, supportsImages })
   }
   return [...uniqueModels.values()]
 }

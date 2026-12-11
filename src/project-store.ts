@@ -11,6 +11,7 @@ export type ToolActivity = {
 }
 export type ChatTimelineItem =
   | { type: 'text'; content: string }
+  | { type: 'user'; content: string }
   | { type: 'activity'; activityId: string }
 export type Run = {
   id: string

@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { Type, type Static } from '@sinclair/typebox'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { Agent, request as undiciRequest } from 'undici'
-import { callEasyedaExtension, isEasyedaExtensionConnected } from './easyeda-extension-bridge.js'
+import { invokeEasyedaCli } from './easyeda-cli.js'
+import { createSchematicImageResult, schematicImageScript, type ExportedSheet } from './easyeda-schematic-image.js'
 
 type Target = { projectUuid: string; sheetId: string }
 type Point = { x: number; y: number }
@@ -43,6 +43,7 @@ type Review = {
   requestId: string
   target?: Target
   kind?: 'schematic' | 'management'
+  managementProjectUuid?: string
   scopeLabel?: string
   managementOperations?: ManagedOperation[]
   managementBaseHash?: string
@@ -94,13 +95,24 @@ const managedOperationSchema = Type.Object({
 })
 
 const requestSchema = Type.Object({
-  action: Type.Union([Type.Literal('get_context'), Type.Literal('list_objects'), Type.Literal('get_simulation_netlist'), Type.Literal('get_connectivity'), Type.Literal('search_devices'), Type.Literal('preview_edits'), Type.Literal('preview_management'), Type.Literal('list_reviews')]),
-  target: Type.Optional(Type.Object({ projectUuid: Type.String(), sheetId: Type.String() })),
+  action: Type.Union([Type.Literal('read_image'), Type.Literal('get_context'), Type.Literal('list_objects'), Type.Literal('get_simulation_netlist'), Type.Literal('get_connectivity'), Type.Literal('search_devices'), Type.Literal('preview_edits'), Type.Literal('preview_management'), Type.Literal('list_reviews')]),
+  hotspot: Type.Optional(Type.Union([
+    Type.Object({ regionId: Type.String({ minLength: 1, maxLength: 30 }) }),
+    Type.Object({ designators: Type.Array(Type.String({ minLength: 1, maxLength: 80 }), { minItems: 1, maxItems: 30 }) }),
+    Type.Object({ label: Type.String({ minLength: 1, maxLength: 48 }) }),
+    Type.Object({ rectangle: Type.Object({
+      x: Type.Number({ minimum: 0, maximum: 1 }),
+      y: Type.Number({ minimum: 0, maximum: 1 }),
+      width: Type.Number({ exclusiveMinimum: 0, maximum: 1 }),
+      height: Type.Number({ exclusiveMinimum: 0, maximum: 1 }),
+    }) }),
+  ], { description: 'Optional detail region for read_image. Rectangle coordinates are fractions of the overview, measured from its top-left corner.' })),
   managementOperations: Type.Optional(Type.Array(managedOperationSchema, { minItems: 1, maxItems: 20 })),
   query: Type.Optional(Type.String()),
   pins: Type.Optional(Type.Array(Type.Object({ designator: Type.String(), pinNumber: Type.String() }), { maxItems: 100 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
   operations: Type.Optional(Type.Array(operationSchema, { minItems: 1, maxItems: 50 })),
+  target: Type.Optional(Type.Object({ projectUuid: Type.String(), sheetId: Type.String() })),
   grid: Type.Optional(Type.Object({ spacing: Type.Number({ exclusiveMinimum: 0 }), originX: Type.Optional(Type.Number()), originY: Type.Optional(Type.Number()) })),
   expectedConnectivity: Type.Optional(Type.Object({
     sameNet: Type.Optional(Type.Array(Type.Object({ from: Type.Object({ designator: Type.String(), pinNumber: Type.String() }), to: Type.Object({ designator: Type.String(), pinNumber: Type.String() }) }))),
@@ -114,7 +126,6 @@ type SchematicRequest = Static<typeof requestSchema>
 const reviews = new Map<string, Review>()
 const requestResults = new Map<string, Record<string, unknown>>()
 const MAX_REVIEWS = 40
-const localDispatcher = new Agent()
 let bridgeQueue = Promise.resolve()
 
 function asJsonLiteral(value: unknown) {
@@ -123,51 +134,29 @@ function asJsonLiteral(value: unknown) {
 
 async function executeOnEasyeda<T>(code: string, extensionRequest?: { method: string; params: unknown }): Promise<T> {
   const current = bridgeQueue.then(async () => {
-    if (extensionRequest && isEasyedaExtensionConnected()) return await callEasyedaExtension<T>(extensionRequest.method, extensionRequest.params)
-    return await runEasyedaCode<T>(code)
+    return await runEasyedaCode<T>(code, extensionRequest?.params)
   })
   bridgeQueue = current.then(() => undefined, () => undefined)
   return current
 }
 
-async function runEasyedaCode<T>(code: string): Promise<T> {
-  let bridgeUrl = ''
-  for (let port = 49620; port <= 49629; port += 1) {
-    try {
-      const response = await undiciRequest(`http://127.0.0.1:${port}/health`, { dispatcher: localDispatcher, signal: AbortSignal.timeout(500) })
-      if (response.statusCode < 200 || response.statusCode >= 300) continue
-      const health = await response.body.json() as { service?: string; edaConnected?: boolean }
-      if (health.service === 'easyeda-bridge' && health.edaConnected) {
-        bridgeUrl = `http://127.0.0.1:${port}`
-        break
-      }
-    } catch {
-      continue
-    }
-  }
-  if (!bridgeUrl) throw new Error('嘉立创 EDA 未连接。请确认 API Gateway 扩展已加载。')
-  const response = await undiciRequest(`${bridgeUrl}/execute`, {
-    method: 'POST',
-    dispatcher: localDispatcher,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code }),
-    signal: AbortSignal.timeout(45000),
-  })
-  const body = await response.body.json() as { success?: boolean; result?: T; error?: string }
-  if (response.statusCode < 200 || response.statusCode >= 300 || !body.success) throw new Error(body.error ?? '嘉立创 EDA 操作失败。')
-  return body.result as T
+async function runEasyedaCode<T>(code: string, params: unknown): Promise<T> {
+  const values = params && typeof params === 'object' ? params as Record<string, unknown> : undefined
+  const nestedTarget = values?.target && typeof values.target === 'object' ? values.target as Record<string, unknown> : undefined
+  const target = nestedTarget ?? values
+  return await invokeEasyedaCli<T>(code, target)
 }
 
 function getOperationScript(action: string, input: unknown) {
   const encodedInput = asJsonLiteral(input)
   if (action === 'current-context') {
-    return `const project=await eda.dmt_Project.getCurrentProjectInfo();if(!project?.uuid)throw new Error("嘉立创 EDA 当前没有打开工程。");const currentDocument=await eda.dmt_SelectControl.getCurrentDocumentInfo();const [boards,schematics,pages,pcbs,libraries]=await Promise.all([eda.dmt_Board.getAllBoardsInfo(),eda.dmt_Schematic.getAllSchematicsInfo(),eda.dmt_Schematic.getAllSchematicPagesInfo(),eda.dmt_Pcb.getAllPcbsInfo(),eda.lib_LibrariesList.getAllLibrariesList()]);const currentSchematic=await eda.dmt_Schematic.getCurrentSchematicInfo();const currentPage=await eda.dmt_Schematic.getCurrentSchematicPageInfo();const pageCandidates=(pages||[]).map(page=>({projectUuid:project.uuid,schematicUuid:page.parentSchematicUuid,sheetId:page.uuid,sheetName:page.name}));let target=null;let targetSource=null;if(currentDocument&&(String(currentDocument.documentType||"").toLowerCase().includes("schematic")||String(currentDocument.documentType||"").toLowerCase()==="sch")&&currentSchematic&&currentPage&&(!currentDocument.parentProjectUuid||currentDocument.parentProjectUuid===project.uuid)){target={projectUuid:project.uuid,sheetId:currentPage.uuid};targetSource="active-schematic-page"}else if(pageCandidates.length===1){target={projectUuid:project.uuid,sheetId:pageCandidates[0].sheetId};targetSource="single-page-fallback"}return {project:{uuid:project.uuid,friendlyName:project.friendlyName,name:project.name},currentDocument:currentDocument?{uuid:currentDocument.uuid,documentType:currentDocument.documentType,parentProjectUuid:currentDocument.parentProjectUuid,tabId:currentDocument.tabId}:null,currentBoard:await eda.dmt_Board.getCurrentBoardInfo(),currentSchematic:currentSchematic?{uuid:currentSchematic.uuid,name:currentSchematic.name}:null,currentPage:currentPage?{uuid:currentPage.uuid,name:currentPage.name,parentSchematicUuid:currentPage.parentSchematicUuid}:null,currentPcb:await eda.dmt_Pcb.getCurrentPcbInfo(),boards:boards||[],schematics:schematics||[],pages:pageCandidates,pcbs:pcbs||[],libraries:(libraries||[]).map(item=>({uuid:item.uuid,name:item.name,libraryType:item.libraryType,libraryUuid:item.libraryUuid})),projectLibraryUuid:await eda.lib_LibrariesList.getProjectLibraryUuid(),personalLibraryUuid:await eda.lib_LibrariesList.getPersonalLibraryUuid(),systemLibraryUuid:await eda.lib_LibrariesList.getSystemLibraryUuid(),favoriteLibraryUuid:await eda.lib_LibrariesList.getFavoriteLibraryUuid(),target,targetSource,selectionRequired:!target&&pageCandidates.length>0}`
+    return `const project=await eda.dmt_Project.getCurrentProjectInfo();if(!project?.uuid)throw new Error("嘉立创 EDA 当前没有打开工程。");const currentDocument=await eda.dmt_SelectControl.getCurrentDocumentInfo();const [boards,schematics,pages,pcbs,libraries]=await Promise.all([eda.dmt_Board.getAllBoardsInfo(),eda.dmt_Schematic.getAllSchematicsInfo(),eda.dmt_Schematic.getAllSchematicPagesInfo(),eda.dmt_Pcb.getAllPcbsInfo(),eda.lib_LibrariesList.getAllLibrariesList()]);const currentSchematic=await eda.dmt_Schematic.getCurrentSchematicInfo();const currentPage=await eda.dmt_Schematic.getCurrentSchematicPageInfo();const pageCandidates=(pages||[]).map(page=>({projectUuid:project.uuid,schematicUuid:page.parentSchematicUuid,sheetId:page.uuid,sheetName:page.name}));let target=null;let targetSource=null;if(currentPage&&currentDocument?.uuid===currentPage.uuid&&(!currentDocument.parentProjectUuid||currentDocument.parentProjectUuid===project.uuid)){target={projectUuid:project.uuid,sheetId:currentPage.uuid};targetSource="active-schematic-page"}else if(pageCandidates.length===1){target={projectUuid:project.uuid,sheetId:pageCandidates[0].sheetId};targetSource="single-page-fallback"}return {project:{uuid:project.uuid,friendlyName:project.friendlyName,name:project.name},currentDocument:currentDocument?{uuid:currentDocument.uuid,documentType:currentDocument.documentType,parentProjectUuid:currentDocument.parentProjectUuid,tabId:currentDocument.tabId}:null,currentBoard:await eda.dmt_Board.getCurrentBoardInfo(),currentSchematic:currentSchematic?{uuid:currentSchematic.uuid,name:currentSchematic.name}:null,currentPage:currentPage?{uuid:currentPage.uuid,name:currentPage.name,parentSchematicUuid:currentPage.parentSchematicUuid}:null,currentPcb:await eda.dmt_Pcb.getCurrentPcbInfo(),boards:boards||[],schematics:schematics||[],pages:pageCandidates,pcbs:pcbs||[],libraries:(libraries||[]).map(item=>({uuid:item.uuid,name:item.name,libraryType:item.libraryType,libraryUuid:item.libraryUuid})),projectLibraryUuid:await eda.lib_LibrariesList.getProjectLibraryUuid(),personalLibraryUuid:await eda.lib_LibrariesList.getPersonalLibraryUuid(),systemLibraryUuid:await eda.lib_LibrariesList.getSystemLibraryUuid(),favoriteLibraryUuid:await eda.lib_LibrariesList.getFavoriteLibraryUuid(),target,targetSource,selectionRequired:!target&&pageCandidates.length>0}`
   }
   if (action === 'list-objects') {
-    return `const input=JSON.parse(${encodedInput});const context=await (async()=>{const project=await eda.dmt_Project.getCurrentProjectInfo();if(!project?.uuid)throw new Error("嘉立创 EDA 当前没有打开工程。");const [boards,schematics,pages,pcbs]=await Promise.all([eda.dmt_Board.getAllBoardsInfo(),eda.dmt_Schematic.getAllSchematicsInfo(),eda.dmt_Schematic.getAllSchematicPagesInfo(),eda.dmt_Pcb.getAllPcbsInfo()]);const libraries=await eda.lib_LibrariesList.getAllLibrariesList();return {project,boards,schematics,pages,pcbs,libraries}})();const libraryUuids=[...new Set([await eda.lib_LibrariesList.getProjectLibraryUuid(),await eda.lib_LibrariesList.getPersonalLibraryUuid(),await eda.lib_LibrariesList.getSystemLibraryUuid(),await eda.lib_LibrariesList.getFavoriteLibraryUuid()].filter(Boolean))];const libraryResults=[];for(const libraryUuid of libraryUuids){const [devices,symbols,footprints]=await Promise.all([eda.lib_Device.search(input.query||"",libraryUuid,undefined,undefined,input.limit,1).catch(()=>[]),eda.lib_Symbol.search(input.query||"",libraryUuid,undefined,undefined,input.limit,1).catch(()=>[]),eda.lib_Footprint.search(input.query||"",libraryUuid,undefined,input.limit,1).catch(()=>[])]);libraryResults.push({libraryUuid,devices:(devices||[]).map(item=>({id:item.uuid,libraryUuid:item.libraryUuid,name:item.name,symbolUuid:item.symbolUuid,footprintUuid:item.footprintUuid})),symbols:(symbols||[]).map(item=>({id:item.uuid,libraryUuid:item.libraryUuid,name:item.name})),footprints:(footprints||[]).map(item=>({id:item.uuid,libraryUuid:item.libraryUuid,name:item.name}))})}return {...context,libraryResults}`
+    return `const input=JSON.parse(${encodedInput});const context=await (async()=>{const project=await eda.dmt_Project.getCurrentProjectInfo();if(!project?.uuid)throw new Error("嘉立创 EDA 当前没有打开工程。");if(input.target?.projectUuid&&input.target.projectUuid!==project.uuid)throw new Error("当前嘉立创 EDA 工程与目标工程不一致。");const [boards,schematics,pages,pcbs]=await Promise.all([eda.dmt_Board.getAllBoardsInfo(),eda.dmt_Schematic.getAllSchematicsInfo(),eda.dmt_Schematic.getAllSchematicPagesInfo(),eda.dmt_Pcb.getAllPcbsInfo()]);const libraries=await eda.lib_LibrariesList.getAllLibrariesList();return {project,boards,schematics,pages,pcbs,libraries}})();const libraryUuids=[...new Set([await eda.lib_LibrariesList.getProjectLibraryUuid(),await eda.lib_LibrariesList.getPersonalLibraryUuid(),await eda.lib_LibrariesList.getSystemLibraryUuid(),await eda.lib_LibrariesList.getFavoriteLibraryUuid()].filter(Boolean))];const libraryResults=[];for(const libraryUuid of libraryUuids){const [devices,symbols,footprints]=await Promise.all([eda.lib_Device.search(input.query||"",libraryUuid,undefined,undefined,input.limit,1).catch(()=>[]),eda.lib_Symbol.search(input.query||"",libraryUuid,undefined,undefined,input.limit,1).catch(()=>[]),eda.lib_Footprint.search(input.query||"",libraryUuid,undefined,input.limit,1).catch(()=>[])]);libraryResults.push({libraryUuid,devices:(devices||[]).map(item=>({id:item.uuid,libraryUuid:item.libraryUuid,name:item.name,symbolUuid:item.symbolUuid,footprintUuid:item.footprintUuid})),symbols:(symbols||[]).map(item=>({id:item.uuid,libraryUuid:item.libraryUuid,name:item.name})),footprints:(footprints||[]).map(item=>({id:item.uuid,libraryUuid:item.libraryUuid,name:item.name}))})}return {...context,libraryResults}`
   }
   if (action === 'management') {
-    return `const op=JSON.parse(${encodedInput});const project=await eda.dmt_Project.getCurrentProjectInfo();if(!project?.uuid)throw new Error("当前没有打开的嘉立创 EDA 工程。");let id;let name=op.name||op.objectId||"";if(op.objectType==="board"){const boards=await eda.dmt_Board.getAllBoardsInfo();const board=boards.find(item=>item.name===op.objectId||item.uuid===op.objectId);if(op.action!=="create"&&!board)throw new Error("找不到目标 Board。");if(op.action==="create")id=await eda.dmt_Board.createBoard(op.schematicUuid,op.pcbUuid);else if(op.action==="rename"){if(!op.newName)throw new Error("重命名 Board 必须提供新名称。");if(await eda.dmt_Board.modifyBoardName(board.name,op.newName))id=op.newName}else if(await eda.dmt_Board.deleteBoard(board.name))id=board.name}else if(op.objectType==="schematic"){if(op.action==="create")id=await eda.dmt_Schematic.createSchematic(op.boardName);else if(op.action==="rename"){if(await eda.dmt_Schematic.modifySchematicName(op.objectId,op.newName))id=op.objectId}else if(await eda.dmt_Schematic.deleteSchematic(op.objectId))id=op.objectId}else if(op.objectType==="page"){if(op.action==="create")id=await eda.dmt_Schematic.createSchematicPage(op.schematicUuid);else if(op.action==="rename"){if(await eda.dmt_Schematic.modifySchematicPageName(op.objectId,op.newName))id=op.objectId}else if(await eda.dmt_Schematic.deleteSchematicPage(op.objectId))id=op.objectId}else if(op.objectType==="pcb"){if(op.action==="create")id=await eda.dmt_Pcb.createPcb(op.boardName);else if(op.action==="rename"){if(await eda.dmt_Pcb.modifyPcbName(op.objectId,op.newName))id=op.objectId}else if(await eda.dmt_Pcb.deletePcb(op.objectId))id=op.objectId}else{const libraryUuid=op.libraryUuid||await eda.lib_LibrariesList.getProjectLibraryUuid();if(!libraryUuid)throw new Error("无法确定目标器件库 ID。");const api=op.objectType==="device"?eda.lib_Device:op.objectType==="symbol"?eda.lib_Symbol:eda.lib_Footprint;if(op.action==="create"){if(op.objectType==="device")id=await eda.lib_Device.create(libraryUuid,op.name,undefined,{symbol:op.symbolUuid&&op.symbolLibraryUuid?{uuid:op.symbolUuid,libraryUuid:op.symbolLibraryUuid}:undefined,footprint:op.footprintUuid&&op.footprintLibraryUuid?{uuid:op.footprintUuid,libraryUuid:op.footprintLibraryUuid}:undefined},op.description);else if(op.objectType==="symbol")id=await eda.lib_Symbol.create(libraryUuid,op.name,undefined,undefined,op.description);else id=await eda.lib_Footprint.create(libraryUuid,op.name,undefined,op.description)}else{const current=await api.get(op.objectId,libraryUuid);if(!current)throw new Error("找不到目标库对象。");name=current.name;if(op.action==="rename"){if(await api.modify(op.objectId,libraryUuid,op.newName))id=op.objectId}else if(await api.delete(op.objectId,libraryUuid))id=op.objectId}}if(!id)throw new Error("嘉立创 EDA 未能完成工程对象管理操作。");await eda.dmt_Project.waitForReady(project.uuid);return {action:op.action,objectType:op.objectType,id,name:op.action==="rename"?op.newName:name,projectUuid:project.uuid}`
+    return `const input=JSON.parse(${encodedInput});const op=input.operation;const project=await eda.dmt_Project.getCurrentProjectInfo();if(!project?.uuid)throw new Error("当前没有打开的嘉立创 EDA 工程。");if(input.projectUuid&&input.projectUuid!==project.uuid)throw new Error("当前嘉立创 EDA 工程与管理 Review 目标不一致。");let id;let name=op.name||op.objectId||"";if(op.objectType==="board"){const boards=await eda.dmt_Board.getAllBoardsInfo();const board=boards.find(item=>item.name===op.objectId||item.uuid===op.objectId);if(op.action!=="create"&&!board)throw new Error("找不到目标 Board。");if(op.action==="create")id=await eda.dmt_Board.createBoard(op.schematicUuid,op.pcbUuid);else if(op.action==="rename"){if(!op.newName)throw new Error("重命名 Board 必须提供新名称。");if(await eda.dmt_Board.modifyBoardName(board.name,op.newName))id=op.newName}else if(await eda.dmt_Board.deleteBoard(board.name))id=board.name}else if(op.objectType==="schematic"){if(op.action==="create")id=await eda.dmt_Schematic.createSchematic(op.boardName);else if(op.action==="rename"){if(await eda.dmt_Schematic.modifySchematicName(op.objectId,op.newName))id=op.objectId}else if(await eda.dmt_Schematic.deleteSchematic(op.objectId))id=op.objectId}else if(op.objectType==="page"){if(op.action==="create")id=await eda.dmt_Schematic.createSchematicPage(op.schematicUuid);else if(op.action==="rename"){if(await eda.dmt_Schematic.modifySchematicPageName(op.objectId,op.newName))id=op.objectId}else if(await eda.dmt_Schematic.deleteSchematicPage(op.objectId))id=op.objectId}else if(op.objectType==="pcb"){if(op.action==="create")id=await eda.dmt_Pcb.createPcb(op.boardName);else if(op.action==="rename"){if(await eda.dmt_Pcb.modifyPcbName(op.objectId,op.newName))id=op.objectId}else if(await eda.dmt_Pcb.deletePcb(op.objectId))id=op.objectId}else{const libraryUuid=op.libraryUuid||await eda.lib_LibrariesList.getProjectLibraryUuid();if(!libraryUuid)throw new Error("无法确定目标器件库 ID。");const api=op.objectType==="device"?eda.lib_Device:op.objectType==="symbol"?eda.lib_Symbol:eda.lib_Footprint;if(op.action==="create"){if(op.objectType==="device")id=await eda.lib_Device.create(libraryUuid,op.name,undefined,{symbol:op.symbolUuid&&op.symbolLibraryUuid?{uuid:op.symbolUuid,libraryUuid:op.symbolLibraryUuid}:undefined,footprint:op.footprintUuid&&op.footprintLibraryUuid?{uuid:op.footprintUuid,libraryUuid:op.footprintLibraryUuid}:undefined},op.description);else if(op.objectType==="symbol")id=await eda.lib_Symbol.create(libraryUuid,op.name,undefined,undefined,op.description);else id=await eda.lib_Footprint.create(libraryUuid,op.name,undefined,op.description)}else{const current=await api.get(op.objectId,libraryUuid);if(!current)throw new Error("找不到目标库对象。");name=current.name;if(op.action==="rename"){if(await api.modify(op.objectId,libraryUuid,op.newName))id=op.objectId}else if(await api.delete(op.objectId,libraryUuid))id=op.objectId}}if(!id)throw new Error("嘉立创 EDA 未能完成工程对象管理操作。");await eda.dmt_Project.waitForReady(project.uuid);return {action:op.action,objectType:op.objectType,id,name:op.action==="rename"?op.newName:name,projectUuid:project.uuid}`
   }
   if (action === 'simulation-netlist') {
     return `const input=JSON.parse(${encodedInput});const project=await eda.dmt_Project.getCurrentProjectInfo();if(project?.uuid!==input.projectUuid)throw new Error("当前嘉立创EDA工程与目标工程不一致。");const pages=await eda.dmt_Schematic.getAllSchematicPagesInfo();const page=pages.find(item=>item.uuid===input.sheetId);if(!page)throw new Error("目标原理图页不存在。");const tabId=await eda.dmt_EditorControl.openDocument(input.sheetId);if(!tabId)throw new Error("无法打开目标原理图页。");await new Promise(resolve=>setTimeout(resolve,250));const file=await eda.sch_ManufactureData.getSimulationNetlistFile("Boardx-simulation.cir","Ngspice");if(!file)throw new Error("嘉立创 EDA 未能导出 ngspice 仿真网表。");return {projectUuid:project.uuid,projectName:project.friendlyName||project.name||"",sheetId:page.uuid,sheetName:page.name,netlist:await file.text()}`
@@ -256,9 +245,9 @@ async function resolveSchematicTarget(inputTarget?: Target) {
   return { context, selectionRequired: true }
 }
 
-async function readManagedObjects(query = '', limit = 20) {
+async function readManagedObjects(query = '', limit = 20, target?: { projectUuid: string; sheetId?: string }) {
   const safeLimit = Math.min(50, Math.max(1, Math.floor(limit)))
-  return await executeOnEasyeda<Record<string, unknown>>(getOperationScript('list-objects', { query, limit: safeLimit }), { method: 'listObjects', params: { query, limit: safeLimit } })
+  return await executeOnEasyeda<Record<string, unknown>>(getOperationScript('list-objects', { query, limit: safeLimit }), { method: 'listObjects', params: { query, limit: safeLimit, target } })
 }
 
 async function resolveTargetOrSelection(target?: Target) {
@@ -742,8 +731,8 @@ function validateManagementOperation(operation: ManagedOperation) {
   if (operation.action === 'rename' && !operation.newName?.trim()) throw new Error('重命名操作必须提供新名称。')
 }
 
-async function createManagementReview(operations: ManagedOperation[]) {
-  const context = await readManagedObjects('', 50) as Record<string, any>
+async function createManagementReview(operations: ManagedOperation[], target?: Target) {
+  const context = await readManagedObjects('', 50, target) as Record<string, any>
   const changes = operations.map(operation => {
     validateManagementOperation(operation)
     const current = operation.action === 'create' ? undefined : findManagedObject(context, operation)
@@ -771,6 +760,7 @@ async function createManagementReview(operations: ManagedOperation[]) {
     reviewId: randomUUID(),
     requestId: randomUUID(),
     kind: 'management',
+    managementProjectUuid: String(project.uuid),
     scopeLabel: `${String(project.friendlyName ?? project.name ?? '嘉立创 EDA 工程')} 工程与库管理`,
     projectName: String(project.friendlyName ?? project.name ?? ''),
     sheetName: '',
@@ -806,7 +796,7 @@ export async function resolveSchematicReview(reviewId: string, decision: 'approv
     review.status = 'approved'
     let current: Record<string, unknown>
     try {
-      current = await readManagedObjects('', 50)
+      current = await readManagedObjects('', 50, review.managementProjectUuid ? { projectUuid: review.managementProjectUuid } : undefined)
     } catch (error) {
       review.status = 'pendingReview'
       throw error
@@ -821,7 +811,8 @@ export async function resolveSchematicReview(reviewId: string, decision: 'approv
     const failures: Array<{ index: number; error: string }> = []
     for (const [index, operation] of (review.managementOperations ?? []).entries()) {
       try {
-        const result = await executeOnEasyeda<Record<string, unknown>>(getOperationScript('management', operation), { method: 'applyManagement', params: { operation } })
+        const managementTarget = review.managementProjectUuid ? { projectUuid: review.managementProjectUuid } : undefined
+        const result = await executeOnEasyeda<Record<string, unknown>>(getOperationScript('management', { operation, projectUuid: review.managementProjectUuid }), { method: 'applyManagement', params: { operation, target: managementTarget } })
         applied.push({ index, ...result })
       } catch (error) {
         failures.push({ index, error: error instanceof Error ? error.message : '工程对象管理操作失败。' })
@@ -830,7 +821,7 @@ export async function resolveSchematicReview(reviewId: string, decision: 'approv
     }
     let resultingHash: string | undefined
     try {
-      const after = await readManagedObjects('', 50)
+      const after = await readManagedObjects('', 50, review.managementProjectUuid ? { projectUuid: review.managementProjectUuid } : undefined)
       resultingHash = createHash('sha256').update(JSON.stringify(after)).digest('hex')
       review.result = { applied, failures, resultingHash }
       review.status = failures.length === 0 && applied.length === (review.managementOperations?.length ?? 0) ? 'applied' : 'needsReconcile'
@@ -916,26 +907,35 @@ export function createSchematicTool(): ToolDefinition<typeof requestSchema> {
   return {
     name: 'schematic_operations',
     label: 'Schematic operations',
-    description: 'Read a 嘉立创 EDA schematic, search library devices, and prepare an explicit schematic edit for human review. Edits are not applied until the user approves them in the Boardx Schematic Review view.',
-    promptSnippet: 'Use schematic_operations to resolve the current 嘉立创 EDA project and page when target IDs are omitted. A single page is selected automatically, while multiple pages are returned for user selection. Use list_objects to read project and library IDs, and preview_management to review create, rename, and delete operations. Use preview_edits to prepare placement and routing changes. Never claim any write is applied before user approval and result readback.',
+    description: 'Read the current 嘉立创 EDA schematic as a rendered PNG, inspect exact edit context or connectivity, search devices, or prepare edits for Boardx Schematic Review.',
+    promptSnippet: 'For visual schematic reading, start with read_image. Without a hotspot it returns the page overview and a region index. Use read_image with a regionId, designators, visible section label, or normalized rectangle to inspect full-resolution details. For a large page, inspect the relevant regions and follow wires into adjacent regions as needed. Use get_context for exact coordinates when planning edits and get_connectivity for verified connections. All operations use the official lceda-pro CLI. If no active page can be resolved and several candidates are returned, ask the user to choose. Submit edits through preview_edits or preview_management and wait for approval and verification.',
     parameters: requestSchema,
-    execute: async (_toolCallId, input, _signal) => {
+    execute: async (_toolCallId, input, signal, _onUpdate, context) => {
       try {
         if (input.action === 'list_reviews') return asToolResult(listSchematicReviews())
         if (input.action === 'search_devices') {
           const query = input.query?.trim()
           if (!query || query.length > 120) throw new Error('器件搜索词长度需在 1 到 120 个字符之间。')
-          return asToolResult(await executeOnEasyeda<unknown[]>(getOperationScript('search', { query, limit: input.limit ?? 10 }), { method: 'searchDevices', params: { query, limit: input.limit ?? 10 } }))
+          return asToolResult(await executeOnEasyeda<unknown[]>(getOperationScript('search', { query, limit: input.limit ?? 10 }), { method: 'searchDevices', params: { query, limit: input.limit ?? 10, target: input.target } }))
         }
-        if (input.action === 'list_objects') return asToolResult(await readManagedObjects(input.query ?? '', input.limit ?? 20))
+        if (input.action === 'list_objects') return asToolResult(await readManagedObjects(input.query ?? '', input.limit ?? 20, input.target))
         if (input.action === 'preview_management') {
           if (!input.managementOperations?.length) throw new Error('请提供至少一个工程对象管理操作。')
-          return asToolResult(await createManagementReview(input.managementOperations as ManagedOperation[]))
+          return asToolResult(await createManagementReview(input.managementOperations as ManagedOperation[], input.target))
         }
+        if (input.action === 'read_image' && context?.model && !context.model.input.includes('image')) {
+          throw new Error('当前模型不支持图片输入。请在「设置 → 模型服务」为支持图片的模型启用「文本与图片」，或选择其他图片模型。')
+        }
+        signal?.throwIfAborted()
         const resolved = await resolveTargetOrSelection(input.target)
         if (resolved.selectionRequired) return asToolResult({ selectionRequired: true, context: resolved.context })
         const target = resolved.target
         if (!target) throw new Error('当前嘉立创 EDA 没有可用的原理图页目标。')
+        if (input.action === 'read_image') {
+          const sheet = await executeOnEasyeda<ExportedSheet>(schematicImageScript(target), { method: 'readImage', params: target })
+          signal?.throwIfAborted()
+          return createSchematicImageResult(sheet, target, input.hotspot)
+        }
         if (input.action === 'get_simulation_netlist') {
           return asToolResult(await getSchematicSimulationNetlist(target))
         }

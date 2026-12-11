@@ -456,3 +456,69 @@
 - 变化：将只读诊断暴露为本机 REST 连接器 `GET /api/debug/lcsc-webview`，资料检索页按钮也通过此连接器读取；组合账户链接、问候语和登录提示判断认证状态，并兼容旧版响应
 - 依据：用户澄清需要 Codex 直接连接和操作调试接口。通过 Node 连接器请求本机 Pi Runtime，返回页面 `readyState=complete`、主机 `www.szlcsc.com`、账户链接和问候语可见、登录提示不可见，Pi Runtime 登录等待为假。`npm run typecheck`、`npm run build` 和 `git diff --check` 通过
 - 操作者：Codex
+
+### 2026-12-11 | CHANGE-076
+- 对象：`REQ-017`，`.project/requirements.md` 和 `.project/project-state.md`；`DEC-013`，`.project/decisions.md`
+- 变化：新增已确认需求及界面按钮启停窗口联动的决策；需求等待实施命令
+- 依据：用户要求增加吸附到嘉立创EDA的按钮，明确选择窗口联动，并要求跳过需求草稿直接登记正式需求
+- 操作者：Codex
+
+### 2026-12-11 | CHANGE-077
+- 对象：`REQ-017`，`.project/requirements.md` 和 `.project/project-state.md`；`src/App.tsx`、`src/App.css`、`src-tauri/src/lib.rs`、`src-tauri/src/window_pair.rs`
+- 变化：需求状态“已确认” -> “已完成”；状态栏新增窗口联动按钮，窗口配对监视器支持暂停和恢复
+- 依据：用户当前指令明确发出 `执行REQ-017`。`npm run build`、`cargo check`、修改文件的 Rust 格式检查和 `git diff --check` 通过；Tauri 开发应用自动重建并运行
+- 操作者：Codex
+
+### 2026-12-11 | CHANGE-078
+- 对象：`REQ-012`，`.project/requirements.md` 和 `.project/project-state.md`；`DEC-014`，`.project/decisions.md`
+- 变化：修订实施中的 REQ-012，将嘉立创 EDA 官方 CLI 确认为操作入口，并保留 L2 操作能力和 Boardx Review；登记用户方案决策
+- 依据：用户明确确认使用嘉立创 EDA 提供的 CLI 操作 EDA，并确认保留既有 L2 操作和 Review 方案
+- 操作者：Codex
+
+### 2026-12-11 | CHANGE-079
+- 对象：`REQ-012`，`.project/requirements.md` 和 `.project/project-state.md`；`apps/pi-runtime/src/easyeda-cli.ts`、`apps/pi-runtime/src/easyeda-schematic.ts`、`apps/pi-runtime/src/server.ts`、`apps/easyeda-l2-extension/README.md`、`src/SchematicReview.tsx`
+- 变化：接入官方 CLI 会话枚举和 `invoke --code-file -` 调用；原理图和工程对象操作按目标工程/图页选择会话；移除 Runtime WebSocket 入口及插件状态查询；Review 页标注 CLI 操作方式。REQ-012 保持“实施中”，等待目标工程的客户端操作与 Review 回读验证
+- 依据：用户当前指令明确发出 `执行REQ-012`。Pi Runtime 类型检查、前端 `npm run build`、`git diff --check` 通过；本机嘉立创 EDA CLI `4.1.128.eafc08c8` 的会话列表、stdin 代码调用、EDA API 基础读取和脚本错误传递通过。唯一打开的 EDA 会话没有工程，未执行设计写入
+- 操作者：Codex
+
+### 2026-12-11 | CHANGE-080
+- 对象：`BUG-002`，`.project/bugs.md` 和 `.project/project-state.md`；`apps/pi-runtime/src/lcsc-browser-bridge.ts`、`apps/pi-runtime/src/lcsc-selection.ts`
+- 变化：新增 Bug 记录，修正商城登录判定、分类导航、商品卡片读取和枚举筛选提交。数值范围未获商城确认时返回错误。
+- 依据：用户明确要求修复立创商城无法查询。Windows 桌面版实测分类列表、商品卡片、精确关键词、零结果和封装筛选通过；Pi Runtime 类型检查和 3 项现有测试通过。
+- 操作者：Codex
+
+### 2026-12-11 | CHANGE-081
+- 对象：新增 `REQ-018`（`.project/requirements.md`）和 `DEC-015`（`.project/decisions.md`）；更新 `.project/project-state.md`
+- 变化：登记已确认的立创商城器件详情和数据手册查找需求及方案决策；需求等待明确执行命令
+- 依据：用户于 2026-12-11 确认器件详情与数据手册查找方案，并要求登记确认后的需求范围
+- 操作者：Codex
+
+### 2026-12-11 | CHANGE-082
+- 对象：新增 `REQ-019`（`.project/requirements.md`）和 `DEC-016`（`.project/decisions.md`）；更新 `.project/project-state.md`
+- 变化：登记 Pi Agent 聊天的停止、消息排队、插入功能，以及隐藏模式选择并统一由 Pi Agent 执行的决策；需求等待明确执行命令
+- 依据：用户明确确认 Pi Agent 首版范围和模式选择行为，并要求登记需求
+- 操作者：Codex
+
+### 2026-12-11 | CHANGE-083
+- 对象：`REQ-019`（`.project/requirements.md`）和 `.project/project-state.md`
+- 变化：补充连续对话、跨重开恢复和按聊天顺序展示的验收条件；状态由已确认改为实施中
+- 依据：用户要求将任务式交互改为连续对话，随后明确要求更新需求并发出 `执行REQ-019`
+- 操作者：Codex
+
+### 2026-12-12 | CHANGE-084
+- 对象：`REQ-019`（`.project/requirements.md`）和 `.project/project-state.md`；`src/App.tsx`、`src/App.css`、`src/project-store.ts`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/command-harness.ts`
+- 变化：实施中 -> 已完成。Pi Agent 使用按会话保存的连续上下文，新消息通过 Pi Agent 执行；聊天显示有序的用户消息、助手回复和工具调用，加入停止、消息排队和插入。
+- 依据：按 `执行REQ-019` 实施。前端生产构建、Pi Runtime 类型检查、3 项现有测试和本地模拟模型端到端验证通过；桌面开发实例已重新加载 Pi Runtime，确认回复控制接口可用。
+- 操作者：Codex
+
+### 2026-12-12 | CHANGE-085
+- 对象：`REQ-012`，`.project/requirements.md`、`.project/project-state.md`
+- 变化：扩展实施中的 `REQ-012`，加入原理图概览、热点 PNG 读取和模型图片输入能力。
+- 依据：用户明确确认范围并发出 `执行REQ-012`。
+- 操作者：Codex
+
+### 2026-12-12 | CHANGE-086
+- 对象：`REQ-012`，`.project/requirements.md`、`.project/project-state.md`；Pi Runtime 的原理图读取、工具结果和模型注册；Boardx 模型服务设置
+- 变化：完成概览、区域索引和热点 PNG 读取，可按区域编号、图面标签、位号和相对矩形取图；增加逐模型图片输入配置，纯文本模型返回能力提示；活动图页以 UUID 核验。REQ-012 保持实施中。
+- 依据：按 `执行REQ-012` 完成扩展。在真实 `core` 图页和多页导出上验证概览及四种热点。通过本地模拟 Chat Completions 和 Responses 验证请求中的 PNG，通过前端构建、Pi Runtime 类型检查和 3 项既有测试。
+- 操作者：Codex

@@ -3,7 +3,7 @@ import { Check, KeyRound, Plus, RefreshCw, Server, Trash2, X } from 'lucide-reac
 import { invoke } from '@tauri-apps/api/core'
 
 type CompatibleApi = 'openai-completions' | 'openai-responses'
-type DiscoveredModel = { id: string; name: string }
+type DiscoveredModel = { id: string; name: string; supportsImages?: boolean }
 
 type StoredProvider = {
   id: string
@@ -36,6 +36,7 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const selectedModel = models.find((model) => model.id === activeModelId)
 
   useEffect(() => {
     void refreshSettings()
@@ -93,8 +94,12 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
       })
       const body = await response.json() as { models?: DiscoveredModel[]; error?: string }
       if (!response.ok) throw new Error(body.error ?? '模型列表获取失败。')
-      setModels(body.models ?? [])
-      setActiveModelId(body.models?.[0]?.id ?? '')
+      const discovered = body.models ?? []
+      setModels((current) => {
+        const capabilities = new Map(current.map((model) => [model.id, model.supportsImages]))
+        return discovered.map((model) => ({ ...model, supportsImages: capabilities.get(model.id) ?? model.supportsImages }))
+      })
+      setActiveModelId((current) => discovered.some((model) => model.id === current) ? current : discovered[0]?.id ?? '')
       setNotice(`已读取 ${body.models?.length ?? 0} 个模型。`)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '模型列表获取失败。')
@@ -220,6 +225,10 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
           <label>API 类型<select value={api} onChange={(event) => setApi(event.target.value as CompatibleApi)}><option value="openai-completions">Chat Completions</option><option value="openai-responses">Responses</option></select></label>
           <label className="provider-form-wide">Base URL<input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} placeholder="https://api.example.com/v1" /></label>
           <label className="provider-form-wide">API Key<input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={editingProviderId ? '留空以保留已保存的 Key' : '输入 API Key'} autoComplete="new-password" /></label>
+          {selectedModel && <label className="provider-form-wide">{selectedModel.name} 的输入能力<select disabled={busy} value={selectedModel.supportsImages ? 'image' : 'text'} onChange={(event) => {
+            const supportsImages = event.target.value === 'image'
+            setModels((current) => current.map((model) => model.id === selectedModel.id ? { ...model, supportsImages } : model))
+          }}><option value="text">仅文本</option><option value="image">文本与图片</option></select></label>}
         </div>
         <div className="provider-form-actions">
           <button className="ide-secondary-button" disabled={busy || !baseUrl.trim() || !apiKey.trim()} onClick={() => void discoverModels()}>{busy ? <span className="spinner" /> : <RefreshCw size={14} />}{busy ? '处理中…' : '获取模型列表'}</button>

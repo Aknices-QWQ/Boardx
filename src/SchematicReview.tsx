@@ -24,8 +24,6 @@ type Review = {
   createdAt: string
   result?: Record<string, unknown>
 }
-type PluginStatus = { connected: boolean; connectedAt: string; extensionVersion: string | null }
-
 const statusLabels: Record<string, string> = {
   draft: '草稿',
   pendingReview: '待审阅',
@@ -104,7 +102,6 @@ function ChangeMap({ changes }: { changes: ReviewChange[] }) {
 
 export default function SchematicReview({ apiBase }: { apiBase: string }) {
   const [reviews, setReviews] = useState<Review[]>([])
-  const [plugin, setPlugin] = useState<PluginStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [busyId, setBusyId] = useState('')
   const [error, setError] = useState('')
@@ -115,9 +112,6 @@ export default function SchematicReview({ apiBase }: { apiBase: string }) {
       const body = await response.json() as { reviews?: Review[]; error?: string }
       if (!response.ok) throw new Error(body.error ?? '读取 Review 失败。')
       setReviews(body.reviews ?? [])
-      const pluginResponse = await fetch(`${apiBase}/api/schematic/plugin-status`)
-      const pluginBody = await pluginResponse.json() as { plugins?: PluginStatus[] }
-      setPlugin(pluginBody.plugins?.find(item => item.connected) ?? null)
       setError('')
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法连接 Pi Runtime。')
@@ -153,7 +147,7 @@ export default function SchematicReview({ apiBase }: { apiBase: string }) {
       <button className="schematic-review-refresh" onClick={() => void refresh()} disabled={loading}><RefreshCw size={14} />刷新</button>
     </header>
     {error && <div className="schematic-review-error" role="status"><CircleAlert size={15} /><span>{error}</span></div>}
-    <div className={`schematic-plugin-status ${plugin ? 'connected' : ''}`} role="status"><span className="status-dot" />{plugin ? `嘉立创 EDA L2 插件已连接 · v${plugin.extensionVersion ?? '未知'}` : 'L2 插件未连接，当前会通过 API Gateway 兼容通道调用'}</div>
+    <div className="schematic-plugin-status" role="status"><span className="status-dot" />嘉立创 EDA 操作通过官方 CLI 按会话调用</div>
     {loading && reviews.length === 0 ? <div className="schematic-review-placeholder">正在读取 Review…</div> : reviews.length === 0 ? <div className="schematic-review-placeholder">Agent 创建变更预览后会显示在这里。</div> : <div className="schematic-review-list">
       {reviews.map(review => <article key={review.reviewId} className="schematic-review-card">
         <header className="schematic-review-card-heading"><div><strong>{review.projectName}{review.kind === 'management' ? ` / ${review.scopeLabel ?? '工程对象管理'}` : ` / ${review.sheetName}`}</strong><span>{new Date(review.createdAt).toLocaleString()}</span></div><span className={`schematic-review-status ${review.status}`}>{statusLabels[review.status] ?? review.status}</span></header>

@@ -192,6 +192,20 @@ fn get_eda_window_link_status() -> bool {
 }
 
 #[tauri::command]
+fn set_eda_window_linked(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        window_pair::set_linked(app, enabled);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, enabled);
+        Err("嘉立创EDA窗口联动仅支持 Windows 桌面版。".to_string())
+    }
+}
+
+#[tauri::command]
 fn resolve_system_proxy_for_url(url: String) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
@@ -522,6 +536,7 @@ pub fn run() {
             lcsc_browser::hide_lcsc_login,
             execute_approved_command,
             get_eda_window_link_status,
+            set_eda_window_linked,
             resolve_system_proxy_for_url
         ])
         .setup(|app| {

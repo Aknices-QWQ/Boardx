@@ -36,8 +36,7 @@ export function executeLcscBrowserCommand(method: string, params: Record<string,
   })
 }
 
-export async function diagnoseLcscWebView() {
-  const expression = `JSON.stringify((() => {
+export const readLcscPageStateScript = `(() => {
     const body = document.body?.innerText || '';
     const visible = element => {
       const rectangle = element.getBoundingClientRect();
@@ -47,15 +46,18 @@ export async function diagnoseLcscWebView() {
     const loginLinkVisible = Array.from(document.querySelectorAll('a,button')).some(element =>
       visible(element) && /^(登录|请登录|登录\\s*\\/\\s*注册)$/.test((element.innerText || '').trim())
     );
-    const accountLinkVisible = Boolean(document.querySelector('a[href*=\"/member/center\"],a[href*=\"/member/workbench\"]'));
+    const accountLinkVisible = Boolean(document.querySelector('a[href*="/member/center"],a[href*="/member/workbench"]'));
     const accountGreetingVisible = /您好[，,]?/.test(body);
-    const loginPromptVisible = /请先登录|登录后继续|请登录/.test(body);
-    const authenticationState = accountLinkVisible && accountGreetingVisible
-      ? 'authenticated'
-      : loginPromptVisible && !accountLinkVisible
-        ? 'login_required'
-        : 'unknown';
+    const loginRoute = /\\/(?:login|signin|sign-in)(?:[./]|$)/i.test(location.pathname);
+    const loginDialog = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open]'))
+      .some(element => visible(element) && /登录|安全验证|验证码/.test(element.innerText || ''));
+    const loginPromptVisible = loginRoute || loginDialog || (!accountLinkVisible
+      && /请先登录|登录后继续|登录后查看|请完成安全验证|请进行人机验证/.test(body));
+    const authenticationState = loginPromptVisible ? 'login_required'
+      : accountLinkVisible && accountGreetingVisible ? 'authenticated'
+      : 'unknown';
     return {
+      url: location.href,
       host: location.hostname,
       readyState: document.readyState,
       authenticationState,
@@ -64,9 +66,11 @@ export async function diagnoseLcscWebView() {
       accountLinkVisible,
       accountGreetingVisible
     };
-  })())`;
+  })()`
+
+export async function diagnoseLcscWebView() {
   const page = await executeLcscBrowserCommand('Runtime.evaluate', {
-    expression,
+    expression: `JSON.stringify((({ url, ...diagnostics }) => diagnostics)(${readLcscPageStateScript}))`,
     returnByValue: true,
     awaitPromise: true,
   });
@@ -79,6 +83,7 @@ export async function diagnoseLcscWebView() {
     page: JSON.parse(page) as {
       host: string
       readyState: string
+      authenticationState: 'authenticated' | 'login_required' | 'unknown'
       loginPromptVisible: boolean
       loginLinkVisible: boolean
       accountLinkVisible: boolean

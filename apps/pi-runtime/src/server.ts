@@ -3,16 +3,15 @@ import cors from 'cors'
 import express, { type Request, type Response } from 'express'
 import { createServer } from 'node:http'
 import { realpath, stat } from 'node:fs/promises'
-import { createAgentSession, type AgentSessionEvent } from '@earendil-works/pi-coding-agent'
+import { createAgentSession, getAgentDir, SessionManager, type AgentSessionEvent } from '@earendil-works/pi-coding-agent'
 import { Agent, ProxyAgent, setGlobalDispatcher } from 'undici'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { connectMcpTools } from './mcp-tools.js'
 import { buildHardwareDesignGraph } from './hardware-design-graph.js'
-import { createLcscCatalogTool, searchLcscCatalog, type LcscCatalogRequest } from './lcsc-selection.js'
+import { createLcscCatalogTool, findLcscProductDatasheetLinks, searchLcscCatalog, type LcscCatalogRequest } from './lcsc-selection.js'
 import { completeLcscBrowserCommand, diagnoseLcscWebView, getLcscLoginStatus, resumeLcscLogin, takeLcscBrowserCommand } from './lcsc-browser-bridge.js'
 import { createSchematicTool, getSchematicEditResult, listSchematicReviews, resolveSchematicReview } from './easyeda-schematic.js'
-import { attachEasyedaExtensionBridge, getEasyedaExtensionStatus } from './easyeda-extension-bridge.js'
 import { createNgspiceTool } from './ngspice.js'
 import { getModelProxySettings, getModelSettings, listCompatibleModels, removeManagedProvider, resolveActiveModel, saveManagedProvider, setActiveModel, setModelProxySettings, type CompatibleApi, type DiscoveredModel } from './ai-models.js'
 import { createCommandTool, getApprovalMode, listPendingCommands, resolveCommand, setApprovalMode, type CommandExecutionResult } from './command-harness.js'
@@ -24,24 +23,12 @@ import {
   type ResearchPlan,
   type ResearchPlanner,
   type ResearchQuery,
+  type ResearchResult,
 } from './research.js'
 
 const app = express()
 const port = Number(process.env.PI_RUNTIME_PORT ?? 4180)
 const httpServer = createServer(app)
-attachEasyedaExtensionBridge(httpServer)
-app.options('/api/easyeda/l2/discovery', (_request, response) => {
-  response.setHeader('Access-Control-Allow-Origin', '*')
-  response.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
-  response.setHeader('Access-Control-Allow-Private-Network', 'true')
-  response.sendStatus(204)
-})
-app.get('/api/easyeda/l2/discovery', (_request, response) => {
-  response.setHeader('Access-Control-Allow-Origin', '*')
-  response.setHeader('Access-Control-Allow-Private-Network', 'true')
-  response.setHeader('Cache-Control', 'no-store')
-  response.json({ service: 'boardx-easyeda-l2', protocol: 'websocket', version: 1, path: '/api/easyeda/l2' })
-})
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const workspace = resolve(process.env.AGENT_WORKSPACE ?? projectRoot)
 const environmentProxyUrl = process.env.PI_HTTP_PROXY
@@ -62,14 +49,14 @@ const schematicTool = createSchematicTool()
 const ngspiceTool = createNgspiceTool()
 const toolLabels = new Map([...mcp.tools, commandTool, lcscCatalogTool, schematicTool, ngspiceTool].map((tool) => [tool.name, tool.label]))
 
-async function createSession(agentWorkspace = workspace) {
+async function createSession(agentWorkspace = workspace, sessionManager?: SessionManager) {
   const commandTool = createCommandTool(agentWorkspace)
   const sessionTools = [...mcp.tools, commandTool, lcscCatalogTool, schematicTool, ngspiceTool]
   const selected = await resolveActiveModel()
   if (!selected) {
-    return createAgentSession({ cwd: agentWorkspace, customTools: sessionTools, excludeTools: ['bash', 'powershell'] })
+    return createAgentSession({ cwd: agentWorkspace, sessionManager, customTools: sessionTools, excludeTools: ['bash', 'powershell'] })
   }
-  return createAgentSession({ cwd: agentWorkspace, modelRuntime: selected.modelRuntime, model: selected.model, customTools: sessionTools, excludeTools: ['bash', 'powershell'] })
+  return createAgentSession({ cwd: agentWorkspace, sessionManager, modelRuntime: selected.modelRuntime, model: selected.model, customTools: sessionTools, excludeTools: ['bash', 'powershell'] })
 }
 
 async function runAgentPrompt(prompt: string, agentWorkspace = workspace, onEvent?: (event: unknown) => void) {
@@ -280,6 +267,57 @@ app.post('/api/selection/lcsc', async (request, response) => {
   }
 })
 
+app.post('/api/selection/lcsc/datasheets', async (request, response) => {
+  const model = typeof request.body?.model === 'string' ? request.body.model.trim() : ''
+  const manufacturer = typeof request.body?.manufacturer === 'string' ? request.body.manufacturer.trim() : ''
+  const rawProductUrl = typeof request.body?.productUrl === 'string' ? request.body.productUrl.trim() : ''
+  let productUrl: URL
+  try {
+    productUrl = new URL(rawProductUrl)
+  } catch {
+    response.status(400).json({ error: '器件商品页地址无效。' })
+    return
+  }
+  if (!model || model.length > 160 || manufacturer.length > 120
+    || productUrl.protocol !== 'https:' || productUrl.hostname !== 'item.szlcsc.com'
+    || !/^\/\d+\.html$/.test(productUrl.pathname) || productUrl.username || productUrl.password || productUrl.port) {
+    response.status(400).json({ error: '数据手册查询参数无效。' })
+    return
+  }
+
+  let productLinks: Awaited<ReturnType<typeof findLcscProductDatasheetLinks>> = []
+  let productPageError = ''
+  try {
+    productLinks = await findLcscProductDatasheetLinks(productUrl.href, model)
+  } catch (error) {
+    productPageError = error instanceof Error ? error.message : '无法读取立创商城商品页资料。'
+  }
+
+  let searchResults: ResearchResult[] = []
+  let searchError = ''
+  if (!productLinks.length) {
+    try {
+      searchResults = await researchProvider.search({
+        query: model + ' datasheet PDF',
+        manufacturer: manufacturer || undefined,
+      })
+      searchResults = searchResults.filter(result =>
+        /datasheet|data[- ]?sheet|规格书|数据手册|\\.pdf(?:[?#]|$)/i.test(
+          result.title + ' ' + result.url + ' ' + result.snippet,
+        ))
+    } catch (error) {
+      searchError = error instanceof Error ? error.message : '数据手册搜索暂时不可用。'
+    }
+  }
+  response.json({
+    productLinks,
+    searchResults,
+    productPageError,
+    searchError,
+    fetchAvailable: Boolean(researchFetcher),
+  })
+})
+
 app.get('/api/schematic/reviews', (_request, response) => {
   response.json({ reviews: listSchematicReviews() })
 })
@@ -296,10 +334,6 @@ app.post('/api/schematic/direct', async (request, response) => {
   } catch (error) {
     response.status(400).json({ error: error instanceof Error ? error.message : 'L2 原理图操作失败。' })
   }
-})
-
-app.get('/api/schematic/plugin-status', (_request, response) => {
-  response.json({ plugins: getEasyedaExtensionStatus() })
 })
 
 app.get('/api/schematic/requests/:requestId', (request, response) => {
@@ -405,6 +439,52 @@ app.post('/api/tasks/stream', async (request, response) => {
   await runPiTask(request, response, true)
 })
 
+type ActiveReply = {
+  conversationId: string
+  session?: Awaited<ReturnType<typeof createSession>>['session']
+  stopRequested: boolean
+}
+const activeReplies = new Map<string, ActiveReply>()
+const chatIdPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/
+
+function stopReply(reply: ActiveReply) {
+  reply.stopRequested = true
+  void reply.session?.abort().catch((error: unknown) => console.error('Pi abort failed:', error))
+}
+
+app.post('/api/chat/replies/:id/stop', (request, response) => {
+  const reply = activeReplies.get(request.params.id)
+  if (!reply) {
+    response.status(404).json({ error: '当前回复已结束。' })
+    return
+  }
+  if (!reply.stopRequested) stopReply(reply)
+  response.status(202).end()
+})
+
+app.post('/api/chat/replies/:id/insert', async (request, response) => {
+  const text = typeof request.body?.text === 'string' ? request.body.text.trim() : ''
+  if (!text || text.length > 16000) {
+    response.status(400).json({ error: '插入消息需要包含 1 至 16000 个字符。' })
+    return
+  }
+  const reply = activeReplies.get(request.params.id)
+  if (!reply?.session?.isStreaming || reply.stopRequested) {
+    response.status(409).json({ error: '当前回复已结束或正在停止，可以直接发送这条消息。' })
+    return
+  }
+  try {
+    const disposition = await reply.session.steer(text)
+    if (disposition !== 'queued' || reply.stopRequested || activeReplies.get(request.params.id) !== reply) {
+      response.status(409).json({ error: '这条消息未能插入当前回复。' })
+      return
+    }
+    response.status(202).end()
+  } catch (error) {
+    response.status(422).json({ error: error instanceof Error ? error.message : '插入消息失败。' })
+  }
+})
+
 async function runPiTask(request: Request, response: Response, streaming: boolean) {
   const prompt = typeof request.body?.prompt === 'string' ? request.body.prompt.trim() : ''
   if (!prompt) {
@@ -416,10 +496,22 @@ async function runPiTask(request: Request, response: Response, streaming: boolea
     return
   }
 
-  const agentWorkspace = await resolveAgentWorkspace(request.body?.workspacePath, response)
-  if (!agentWorkspace) return
+  const { conversationId, replyId, previousConversation } = request.body ?? {}
+  let reply: ActiveReply | undefined
+  if (streaming && (conversationId !== undefined || replyId !== undefined)) {
+    if (typeof conversationId !== 'string' || !chatIdPattern.test(conversationId) || typeof replyId !== 'string' || !chatIdPattern.test(replyId)) {
+      response.status(400).json({ error: '无效的聊天会话或回复 ID。' })
+      return
+    }
+    if (activeReplies.has(replyId) || [...activeReplies.values()].some((active) => active.conversationId === conversationId)) {
+      response.status(409).json({ error: '这个会话已经有一条回复正在生成。' })
+      return
+    }
+    reply = { conversationId, stopRequested: false }
+    activeReplies.set(replyId, reply)
+  }
 
-  let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined
+  let session: ActiveReply['session']
   let unsubscribe: (() => void) | undefined
   let responseFinished = false
   let clientDisconnected = false
@@ -427,21 +519,17 @@ async function runPiTask(request: Request, response: Response, streaming: boolea
     if (streaming && !responseFinished && !clientDisconnected) response.write(`${JSON.stringify(event)}\n`)
   }
 
-  try {
-    const created = await createSession(agentWorkspace)
-    session = created.session
-    let streamedText = ''
-    const eventTypes = new Set<string>()
-    const forwardEvent = createAgentEventForwarder(sendEvent, toolLabels)
-    unsubscribe = session.subscribe((event) => {
-      eventTypes.add(event.type)
-      if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
-        eventTypes.add(event.assistantMessageEvent.type)
-        streamedText += event.assistantMessageEvent.delta
-      }
-      forwardEvent(event)
-    })
+  if (streaming) response.on('close', () => {
+    if (responseFinished) return
+    clientDisconnected = true
+    if (reply) stopReply(reply)
+    else void session?.abort().catch((error: unknown) => console.error('Pi abort failed:', error))
+  })
 
+  try {
+    const agentWorkspace = await resolveAgentWorkspace(request.body?.workspacePath, response)
+    if (!agentWorkspace || clientDisconnected) return
+    let streamedText = ''
     if (streaming) {
       response.status(200)
       response.set({
@@ -452,42 +540,83 @@ async function runPiTask(request: Request, response: Response, streaming: boolea
       })
       response.flushHeaders()
       sendEvent({ type: 'started', workspace: agentWorkspace })
-      response.on('close', () => {
-        if (!responseFinished) {
-          clientDisconnected = true
-          void session?.abort()
-        }
-      })
     }
 
-    await session.prompt([
-      `你是 Boardx 的自主硬件设计工程师。请根据任务在当前工作区内完成可验证的工作，能创建或修改文件时直接执行。当前项目工作路径为：${agentWorkspace}`,
-      '涉及电气安全、器件额定值或仿真结果时，明确区分已验证事实与待验证假设，不得声称未运行的仿真已经通过。',
-      '可使用 Pi 文件工具、必须经用户批准的 exec_command 工具，以及当前已连接的 MCP 工具。LangGraph 多 Agent 编排和 Temporal 长周期工作流仍在接入中。',
-      '调用工具前先用一句简短中文说明接下来要做什么，再调用工具。不要输出内部推理。',
-      '',
-      '用户任务：',
-      prompt,
-    ].join('\n'))
-    const text = session.getLastAssistantText() || streamedText
-    if (!text) {
-      const lastAssistant = [...session.messages].reverse().find((message) => message.role === 'assistant')
-      console.error('Pi returned no text.', {
-        events: [...eventTypes],
-        stopReason: lastAssistant?.role === 'assistant' ? lastAssistant.stopReason : undefined,
-        errorMessage: lastAssistant?.role === 'assistant' ? lastAssistant.errorMessage : undefined,
+    if (!reply?.stopRequested) {
+      const chatDirectory = resolve(getAgentDir(), 'boardx-chats')
+      const sessionManager = reply ? SessionManager.open(resolve(chatDirectory, `${reply.conversationId}.jsonl`), chatDirectory, agentWorkspace) : undefined
+      const hasContext = sessionManager?.getEntries().some((entry) => entry.type === 'message')
+      const { session: createdSession } = await createSession(agentWorkspace, sessionManager)
+      session = createdSession
+      if (clientDisconnected) return
+      if (reply) reply.session = session
+      let initialMessageSeen = false
+      let assistantText = ''
+      const forwardEvent = createAgentEventForwarder(sendEvent, toolLabels)
+      unsubscribe = session.subscribe((event) => {
+        if (event.type === 'agent_start' && reply) {
+          if (reply.stopRequested) stopReply(reply)
+          else sendEvent({ type: 'agent_ready' })
+        }
+        if (event.type === 'message_start' && event.message.role === 'user' && reply) {
+          if (initialMessageSeen) {
+            const text = typeof event.message.content === 'string' ? event.message.content : event.message.content
+              .flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')
+            sendEvent({ type: 'inserted', text })
+          }
+          initialMessageSeen = true
+        }
+        if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
+          streamedText += event.assistantMessageEvent.delta
+        }
+        if (event.type === 'message_end' && event.message.role === 'assistant') {
+          assistantText = event.message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')
+        }
+        forwardEvent(event)
       })
-      const errorMessage = lastAssistant?.role === 'assistant' ? lastAssistant.errorMessage : undefined
-      throw new Error(errorMessage ? `Pi 模型请求失败：${errorMessage}` : 'Pi completed without returning assistant text.')
+
+      const history = reply && !hasContext && typeof previousConversation === 'string' ? previousConversation.slice(-20000) : ''
+      if (!reply?.stopRequested) {
+        try {
+          await session.prompt(hasContext ? prompt : [
+            `你是 Boardx 的硬件设计助手。根据用户需求在当前工作区内完成可验证的工作。当前项目工作路径为：${agentWorkspace}`,
+            '涉及电气安全、器件额定值或仿真结果时，明确区分已验证事实与待验证假设，不得声称未运行的仿真已经通过。',
+            '可使用 Pi 文件工具、经用户批准的 exec_command 工具，以及当前已连接的 MCP 工具。',
+            '调用工具前先用一句简短中文说明接下来要做什么，再调用工具。不要输出内部推理。',
+            history ? `以下是本会话中已经发生的旧对话，供继续交流时参考：\n${history}\n` : '',
+            `用户消息：\n${prompt}`,
+          ].join('\n'))
+        } catch (error) {
+          if (!reply?.stopRequested) throw error
+        }
+      }
+      const lastAssistant = session.messages.findLast((message) => message.role === 'assistant')
+      if (reply?.stopRequested && lastAssistant?.stopReason === 'aborted' && assistantText) {
+        // Pi omits aborted assistant messages from the next model request.
+        // Keep the text the user saw in context without replaying incomplete tool calls.
+        sessionManager?.appendMessage({
+          ...lastAssistant,
+          content: lastAssistant.content.filter((part) => part.type === 'text'),
+          stopReason: 'stop',
+          errorMessage: undefined,
+        })
+      }
+      if (clientDisconnected) return
+      if (!reply?.stopRequested && (lastAssistant?.stopReason === 'error' || (!assistantText && !streamedText))) {
+        const errorMessage = lastAssistant?.errorMessage
+        throw new Error(errorMessage ? `Pi 模型请求失败：${errorMessage}` : 'Pi completed without returning assistant text.')
+      }
+      if (!streamedText) streamedText = assistantText
     }
     if (streaming) {
-      sendEvent({ type: 'done', text, workspace: agentWorkspace })
+      sendEvent({ type: 'done', text: streamedText, workspace: agentWorkspace, stopped: reply?.stopRequested })
       responseFinished = true
       response.end()
     } else {
-      response.json({ text, workspace: agentWorkspace })
+      response.json({ text: streamedText, workspace: agentWorkspace })
     }
   } catch (error) {
+    if (clientDisconnected) return
     const message = error instanceof Error ? error.message : 'Pi Runtime 执行失败。'
     if (streaming && response.headersSent) {
       sendEvent({ type: 'error', error: message })
@@ -499,6 +628,7 @@ async function runPiTask(request: Request, response: Response, streaming: boolea
   } finally {
     unsubscribe?.()
     session?.dispose()
+    if (reply) activeReplies.delete(replyId)
   }
 }
 
@@ -513,6 +643,7 @@ function createAgentEventForwarder(sendEvent: (event: Record<string, unknown>) =
   const toolCalls = new Map<string, { name: string; kind: 'tool' | 'command'; summary: string; args: unknown }>()
 
   return (event: AgentSessionEvent) => {
+    if (event.type === 'message_start' && event.message.role === 'user') commentaryBuffer = ''
     if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
       const delta = event.assistantMessageEvent.delta
       commentaryBuffer += delta
@@ -557,7 +688,12 @@ function createAgentEventForwarder(sendEvent: (event: Record<string, unknown>) =
 function formatToolResult(value: unknown) {
   let result: string
   try {
-    result = JSON.stringify(value, null, 2)
+    result = JSON.stringify(value, (_key, item) => {
+      if (item?.type === 'image' && typeof item.data === 'string') {
+        return { type: item.type, mimeType: item.mimeType }
+      }
+      return item
+    }, 2)
   } catch {
     result = String(value)
   }

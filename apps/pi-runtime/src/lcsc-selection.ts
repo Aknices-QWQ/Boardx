@@ -1,7 +1,7 @@
 import { Agent, request as undiciRequest } from 'undici'
 import { Type } from '@sinclair/typebox'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { executeLcscBrowserCommand, pauseForLcscLogin } from './lcsc-browser-bridge.js'
+import { executeLcscBrowserCommand, pauseForLcscLogin, readLcscPageStateScript } from './lcsc-browser-bridge.js'
 
 type CategoryLink = {
   name: string
@@ -11,6 +11,13 @@ type CategoryLink = {
 
 type FilterValue = string | { min?: number; max?: number }
 type FilterSelection = { facet: string; value: FilterValue }
+type FilterResult = FilterSelection & { applied: boolean; error?: string; availableOptions?: string[] }
+export type LcscDatasheetLink = { title: string; url: string; hostname: string }
+const filterResultLabels: Record<string, string[]> = {
+  '品牌归属地': ['品牌归属地'],
+  '电阻类型': ['电阻类型'],
+  '封装/规格': ['封装', '规格'],
+}
 
 export type LcscCatalogRequest = {
   action: 'list_categories' | 'open_category' | 'search'
@@ -85,58 +92,44 @@ async function evaluate<T>(connection: BoardxWebViewConnection, expression: stri
 
 async function waitFor<T>(
   connection: BoardxWebViewConnection,
+  url: string,
   read: () => Promise<T | undefined>,
-  timeoutMs = 30_000,
-  resumeUrl = CATALOG_URL,
+  timeoutMessage = 'Boardx 立创商城 WebView2 页面加载超时。',
+  restoreSearch?: () => Promise<void>,
 ) {
-  const deadline = Date.now() + timeoutMs
+  let deadline = Date.now() + 30_000
   while (Date.now() < deadline) {
+    let state: { url: string; readyState: string; authenticationState: string }
     try {
-      const state = await evaluatePageState(connection)
-      if (requiresLogin(state)) {
-        await pauseForLcscLogin()
-        await connection.command('Page.navigate', { url: resumeUrl })
-        continue
-      }
-      const value = await read()
-      if (value !== undefined) return value
+      state = await evaluate<{ url: string; readyState: string; authenticationState: string }>(
+        connection, readLcscPageStateScript,
+      )
     } catch {
-      // Retry while the category page is navigating or hydrating.
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      continue
+    }
+    if (state.readyState === 'complete' && state.authenticationState === 'login_required') {
+      await pauseForLcscLogin()
+      await connection.command('Page.navigate', { url })
+      await restoreSearch?.()
+      deadline = Date.now() + 30_000
+    } else if (state.url === url && state.readyState === 'complete') {
+      try {
+        const value = await read()
+        if (value !== undefined) return value
+      } catch {
+        // Retry while the category results are navigating or hydrating.
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, 250))
   }
-  throw new Error('Boardx 立创商城 WebView2 页面加载超时。')
-}
-
-async function evaluatePageState(connection: BoardxWebViewConnection) {
-  return evaluate<{
-    url: string
-    title: string
-    readyState: string
-    text: string
-  }>(connection, `(() => ({
-    url: location.href,
-    title: document.title,
-    readyState: document.readyState,
-    text: (document.body?.innerText || '').slice(0, ${MAX_PAGE_TEXT_LENGTH})
-  }))()`)
-}
-
-function requiresLogin(state: { url: string; text: string }) {
-  return /您好[，,]?\s*请\s*登录|请先登录|登录后继续/.test(state.text)
-    || /\/(?:login|signin|sign-in)(?:\/|$)/i.test(new URL(state.url).pathname)
+  throw new Error(timeoutMessage)
 }
 
 async function navigateToCatalog(connection: BoardxWebViewConnection) {
   await connection.command('Page.navigate', { url: CATALOG_URL })
-  await waitFor(connection, async () => {
-    const state = await evaluatePageState(connection)
-    return state.url === CATALOG_URL
-      && state.readyState === 'complete'
-      && await evaluate<boolean>(connection, "!!document.querySelector('#global-search-input')")
-      ? state
-      : undefined
-  })
+  await waitFor(connection, CATALOG_URL, async () =>
+    (await readCategories(connection, '', 1)).length ? true : undefined)
 }
 
 function normalizeCategoryName(value: string) {
@@ -153,7 +146,7 @@ async function readCategories(connection: BoardxWebViewConnection, query = '', m
       .map(anchor => {
         const name = (anchor.innerText || '').trim().replace(/（[\\d,]+）$/, '');
         const url = new URL(anchor.href);
-        const id = url.pathname.match(/^\\/catalog\\/(\\d+)\\.html$/)?.[1];
+        const id = url.hostname === ${JSON.stringify(CATEGORY_HOST)} && url.pathname.match(/^\\/catalog\\/(\\d+)\\.html$/)?.[1];
         return { name, id, url: id ? 'https://' + url.host + url.pathname : '' };
       })
       .filter(category => category.name && category.id && category.url)
@@ -176,17 +169,16 @@ async function openCategory(connection: BoardxWebViewConnection, requestedCatego
       .map(anchor => {
         const name = (anchor.innerText || '').trim().replace(/（[\\d,]+）$/, '');
         const url = new URL(anchor.href);
-        const id = url.pathname.match(/^\\/catalog\\/(\\d+)\\.html$/)?.[1];
-        return { anchor, category: { name, id, url: id ? 'https://' + url.host + url.pathname : '' } };
+        const id = url.hostname === ${JSON.stringify(CATEGORY_HOST)} && url.pathname.match(/^\\/catalog\\/(\\d+)\\.html$/)?.[1];
+        return { name, id, url: id ? 'https://' + url.host + url.pathname : '' };
       })
-      .filter(item => item.category.name && item.category.id && item.category.url);
-    const exact = categories.filter(item => normalize(item.category.name) === requested);
-    const matching = exact.length ? exact : categories.filter(item => normalize(item.category.name).includes(requested));
+      .filter(category => category.name && category.id && category.url);
+    const unique = Array.from(new Map(categories.map(category => [category.id, category])).values());
+    const exact = unique.filter(category => normalize(category.name) === requested);
+    const matching = exact.length ? exact : unique.filter(category => normalize(category.name).includes(requested));
     if (matching.length === 0) return { status: 'missing', candidates: [] };
-    if (matching.length > 1) return { status: 'ambiguous', candidates: matching.slice(0, 12).map(item => item.category) };
-    const selected = matching[0];
-    selected.anchor.click();
-    return { status: 'opened', selected: selected.category };
+    if (matching.length > 1) return { status: 'ambiguous', candidates: matching.slice(0, 12) };
+    return { status: 'opened', selected: matching[0] };
   })()`)
 
   if (selection.status !== 'opened' || !selection.selected) {
@@ -197,16 +189,7 @@ async function openCategory(connection: BoardxWebViewConnection, requestedCatego
     return { error: message, candidates }
   }
 
-  await waitFor(connection, async () => {
-    const state = await evaluatePageState(connection)
-    const url = new URL(state.url)
-    return url.hostname === CATEGORY_HOST
-      && /^\/catalog\/\d+\.html$/.test(url.pathname)
-      && state.readyState === 'complete'
-      ? state
-      : undefined
-  }, 30_000, selection.selected.url)
-  await new Promise((resolve) => setTimeout(resolve, 1_200))
+  await connection.command('Page.navigate', { url: selection.selected.url })
   return { category: selection.selected }
 }
 
@@ -216,14 +199,20 @@ async function readCategorySnapshot(connection: BoardxWebViewConnection, maxResu
     url: string
     title: string
     summary: string
-    authenticationRequired: boolean
     facets: Array<{ name: string; options: string[]; hasSearch: boolean; hasRange: boolean }>
-    components: Array<{ model: string; url: string; visibleText: string }>
+    components: Array<{
+      model: string
+      url: string
+      attributes: Record<string, string>
+      description: string
+      stock: string
+      priceTiers: Array<{ quantity: string; price: string }>
+      datasheetLinks: LcscDatasheetLink[]
+      visibleText: string
+    }>
     visibleText: string
   }>(connection, `(() => {
     const visibleText = (document.body?.innerText || '').trim().slice(0, ${MAX_PAGE_TEXT_LENGTH});
-    const authenticationRequired = /您好[，,]?\\s*请\\s*登录|请先登录|登录后继续/.test(visibleText)
-      || /\\/(?:login|signin|sign-in)(?:\\/|$)/i.test(location.pathname);
     const filterBar = Array.from(document.querySelectorAll('ul'))
       .find(list => list.className.includes('overflow-x-auto') && list.querySelector('h2'));
     const facets = Array.from(filterBar?.querySelectorAll('h2') || [])
@@ -246,28 +235,133 @@ async function readCategorySnapshot(connection: BoardxWebViewConnection, maxResu
       })
       .filter(Boolean);
     const components = [];
-    if (!authenticationRequired) {
-      const links = Array.from(document.querySelectorAll('a[href*="item.szlcsc.com/"]')).slice(0, 80);
-      const seen = new Set();
-      for (const link of links) {
-        const model = (link.innerText || '').trim();
-        const url = new URL(link.href);
-        const cleanUrl = 'https://' + url.host + url.pathname;
-        if (!model || seen.has(cleanUrl)) continue;
-        seen.add(cleanUrl);
-        let card = link;
-        for (let depth = 0; card && depth < 8; depth++, card = card.parentElement) {
-          const text = (card.innerText || '').trim();
-          if (text.includes('编号') && (text.includes('价格梯度') || text.includes('近30天最低价')) && text.includes('库存')) {
-            components.push({ model, url: cleanUrl, visibleText: text.slice(0, 4500) });
-            break;
-          }
-        }
-        if (components.length >= ${limit}) break;
+    const seen = new Set();
+    for (const card of document.querySelectorAll('section[class*="__MainCard"]')) {
+      const link = card.querySelector('dl dd a[href*="item.szlcsc.com/"]');
+      const model = link?.innerText.trim();
+      if (!model || !link.getClientRects().length) continue;
+      const url = new URL(link.href);
+      if (url.hostname !== 'item.szlcsc.com') continue;
+      const cleanUrl = url.origin + url.pathname;
+      if (seen.has(cleanUrl)) continue;
+      seen.add(cleanUrl);
+      const visibleText = card.innerText.trim().slice(0, 4500);
+      const lines = visibleText.split('\n').map(line => line.trim()).filter(Boolean);
+      const attributeNames = ['品牌','封装','类目','编号','电感值','电容值','阻值','电阻类型','精度','额定电流','饱和电流(Isat)','直流电阻(DCR)','功率','耐压','频率','工作温度','引脚数','磁芯'];
+      const attributes = {};
+      for (let index = 0; index < lines.length - 1; index++) {
+        if (attributeNames.includes(lines[index]) && !attributes[lines[index]]) attributes[lines[index]] = lines[index + 1];
       }
+      const descriptionLine = lines.find(line => line.startsWith('描述'));
+      const description = descriptionLine?.replace(/^描述\\s*/, '') || '';
+      const inventoryLine = lines.find(line => line.includes('嘉立创库存'));
+      const stock = inventoryLine?.replace('嘉立创库存', '').trim() || '';
+      const priceTiers = [];
+      for (let index = 0; index < lines.length - 1; index++) {
+        if (/^\\d+\\+$/.test(lines[index]) && /^￥[\\d.]+$/.test(lines[index + 1])) {
+          priceTiers.push({ quantity: lines[index], price: lines[index + 1] });
+        }
+      }
+      const datasheetLinks = [];
+      const seenDocuments = new Set();
+      for (const anchor of card.querySelectorAll('a[href]')) {
+        try {
+          const documentUrl = new URL(anchor.href);
+          const title = (anchor.innerText || anchor.title || anchor.getAttribute('aria-label') || '').trim();
+          const clue = title + ' ' + documentUrl.href;
+          const decodedClue = decodeURIComponent(clue).toLocaleLowerCase();
+          const productId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
+          const belongsToProduct = decodedClue.includes(model.toLocaleLowerCase())
+            || (Boolean(productId) && documentUrl.pathname.includes('/' + productId + '.html'));
+          if (!['http:', 'https:'].includes(documentUrl.protocol)
+            || documentUrl.username || documentUrl.password
+            || !/数据手册|规格书|datasheet|data[- ]?sheet|\\.pdf(?:[?#]|$)/i.test(clue)
+            || !belongsToProduct
+            || seenDocuments.has(documentUrl.href)) continue;
+          seenDocuments.add(documentUrl.href);
+          datasheetLinks.push({ title: title || '数据手册', url: documentUrl.href, hostname: documentUrl.hostname });
+        } catch {
+          // Ignore malformed document links.
+        }
+      }
+      components.push({ model, url: cleanUrl, attributes, description, stock, priceTiers, datasheetLinks, visibleText });
+      if (components.length >= ${limit}) break;
     }
     const summary = visibleText.match(/自营结果数[^\\n]*/)?.[0] || '';
-    return { url: location.href, title: document.title, summary, authenticationRequired, facets, components, visibleText };
+    return { url: location.href, title: document.title, summary, facets, components, visibleText };
+  })()`)
+}
+
+export async function findLcscProductDatasheetLinks(productUrl: string, productModel = ''): Promise<LcscDatasheetLink[]> {
+  let url: URL
+  try {
+    url = new URL(productUrl)
+  } catch {
+    throw new Error('立创商城商品页地址无效。')
+  }
+  if (url.protocol !== 'https:' || url.hostname !== 'item.szlcsc.com'
+    || !/^\/\d+\.html$/.test(url.pathname) || url.username || url.password || url.port) {
+    throw new Error('只允许读取立创商城商品详情页。')
+  }
+  const productId = url.pathname.match(/\/(\d+)\.html$/)?.[1]
+
+  return withSearchLock(async () => {
+    const { connection } = await connectToCatalogPage()
+    const normalizedUrl = url.origin + url.pathname
+    await connection.command('Page.navigate', { url: normalizedUrl })
+    return waitFor(connection, normalizedUrl, async () => {
+      await new Promise(resolve => setTimeout(resolve, 600))
+      return evaluate<LcscDatasheetLink[]>(connection, `(() => {
+        const links = [];
+        const seen = new Set();
+        const candidates = [
+          ...Array.from(document.querySelectorAll('a[href]')).map(element => ({
+            url: element.href,
+            title: (element.innerText || element.title || element.getAttribute('aria-label') || '').trim()
+          })),
+          ...Array.from(document.querySelectorAll('iframe[src],embed[src]')).map(element => ({
+            url: element.src,
+            title: (element.title || element.getAttribute('aria-label') || '').trim()
+          }))
+        ];
+        for (const candidate of candidates) {
+          try {
+            const url = new URL(candidate.url);
+            const clue = candidate.title + ' ' + url.href;
+            const decodedClue = decodeURIComponent(clue).toLocaleLowerCase();
+            const belongsToProduct = productModel
+              ? decodedClue.includes(productModel.toLocaleLowerCase())
+                || (Boolean(productId) && url.pathname.includes('/' + productId + '.html'))
+              : Boolean(productId) && url.pathname.includes('/' + productId + '.html');
+            if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password
+              || !/数据手册|规格书|datasheet|data[- ]?sheet|\\.pdf(?:[?#]|$)/i.test(clue)
+              || !belongsToProduct
+              || seen.has(url.href)) continue;
+            seen.add(url.href);
+            links.push({ title: candidate.title || '数据手册', url: url.href, hostname: url.hostname });
+            if (links.length >= 12) break;
+          } catch {
+            // Ignore malformed or non-web links.
+          }
+        }
+        return links;
+      })()`)
+    }, '立创商城商品页暂时无法读取数据手册链接。')
+  })
+}
+
+async function scrollCategoryResults(connection: BoardxWebViewConnection) {
+  await evaluate<boolean>(connection, `(() => {
+    if (!document.body) return false;
+    const text = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (text.nextNode()) {
+      const node = text.currentNode;
+      if (node.textContent.trim().startsWith('自营结果数') && node.parentElement?.getClientRects().length) {
+        node.parentElement.scrollIntoView({ block: 'start', behavior: 'instant' });
+        return true;
+      }
+    }
+    return false;
   })()`)
 }
 
@@ -288,47 +382,32 @@ async function pressEnter(connection: BoardxWebViewConnection) {
   await connection.command('Input.dispatchKeyEvent', {
     type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13,
   })
-  await connection.command('Input.dispatchKeyEvent', {
-    type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13,
-  })
 }
 
-async function applyFilter(connection: BoardxWebViewConnection, filter: FilterSelection) {
+async function applyFilter(connection: BoardxWebViewConnection, filter: FilterSelection): Promise<FilterResult> {
   const facetLiteral = JSON.stringify(filter.facet.trim())
 
   if (typeof filter.value !== 'string') {
-    const minValue = filter.value.min === undefined ? '' : String(filter.value.min)
-    const maxValue = filter.value.max === undefined ? '' : String(filter.value.max)
-    const rangeResult = await evaluate<{ found: boolean; minimum: boolean; maximum: boolean }>(connection, `(() => {
-      const heading = Array.from(document.querySelectorAll('h2')).find(item => (item.innerText || '').trim() === ${facetLiteral});
-      const group = heading?.parentElement?.parentElement;
-      const min = group?.querySelector('input[placeholder="最小值"]');
-      const max = group?.querySelector('input[placeholder="最大值"]');
-      if (!min || !max) return { found: false, minimum: false, maximum: false };
-      return { found: true, minimum: min === document.activeElement, maximum: max === document.activeElement };
-    })()`)
-    if (!rangeResult.found) return { facet: filter.facet, applied: false, error: '此类别没有对应的数值范围筛选器。' }
-    const rangeInputs = await evaluate<string[]>(connection, `(() => {
-      const heading = Array.from(document.querySelectorAll('h2')).find(item => (item.innerText || '').trim() === ${facetLiteral});
-      const group = heading?.parentElement?.parentElement;
-      return Array.from(group?.querySelectorAll('input[placeholder="最小值"],input[placeholder="最大值"]') || [])
-        .map(input => input.placeholder);
-    })()`)
-    for (let index = 0; index < rangeInputs.length; index += 1) {
-      const value = index === 0 ? minValue : maxValue
-      const placeholder = rangeInputs[index]
-      const placeholderLiteral = JSON.stringify(placeholder)
-      const inputExpression = `(() => { const heading = Array.from(document.querySelectorAll('h2')).find(item => (item.innerText || '').trim() === ${facetLiteral}); return heading?.parentElement?.parentElement?.querySelector('input[placeholder=' + ${placeholderLiteral} + ']') ?? null; })()`
-      await typeIntoInput(connection, inputExpression, value)
+    const { min, max } = filter.value
+    for (const [placeholder, value] of [['最小值', min], ['最大值', max]] as const) {
+      if (value === undefined) continue
+      const selector = JSON.stringify(`input[placeholder="${placeholder}"]`)
+      const inputExpression = `(() => {
+        const heading = Array.from(document.querySelectorAll('h2')).find(item => (item.innerText || '').trim() === ${facetLiteral});
+        return heading?.parentElement?.parentElement?.querySelector(${selector});
+      })()`
+      if (!await typeIntoInput(connection, inputExpression, String(value))) {
+        return { facet: filter.facet, value: filter.value, applied: false, error: '此类别没有对应的数值范围筛选器。' }
+      }
     }
     await pressEnter(connection)
-    await new Promise((resolve) => setTimeout(resolve, 700))
-    return { facet: filter.facet, value: filter.value, applied: true }
+    await evaluate(connection, 'document.activeElement?.blur() ?? null')
+    return confirmFacetSelection(connection, filter)
   }
 
   const valueLiteral = JSON.stringify(filter.value.trim())
   const firstAttempt = await clickFacetOption(connection, facetLiteral, valueLiteral)
-  if (firstAttempt.clicked) return { facet: filter.facet, value: filter.value, applied: true }
+  if (firstAttempt.clicked) return confirmFacetSelection(connection, filter)
   if (!firstAttempt.hasSearch) {
     return { facet: filter.facet, value: filter.value, applied: false, availableOptions: firstAttempt.options }
   }
@@ -343,7 +422,33 @@ async function applyFilter(connection: BoardxWebViewConnection, filter: FilterSe
   if (!searchedAttempt.clicked) {
     return { facet: filter.facet, value: filter.value, applied: false, availableOptions: searchedAttempt.options }
   }
-  return { facet: filter.facet, value: filter.value, applied: true }
+  return confirmFacetSelection(connection, filter)
+}
+
+async function confirmFacetSelection(connection: BoardxWebViewConnection, filter: FilterSelection) {
+  const prefix = JSON.stringify(`${filter.facet.trim()}=`)
+  const value = JSON.stringify(typeof filter.value === 'string' ? filter.value.trim() : filter.value)
+  const deadline = Date.now() + 2_000
+  while (Date.now() < deadline) {
+    const selected = await evaluate<boolean>(connection, `(() => {
+      const prefix = ${prefix};
+      const value = ${value};
+      return (document.body?.innerText || '').split('\\n').map(line => line.trim()).some(line => {
+        if (!line.startsWith(prefix)) return false;
+        const label = line.slice(prefix.length);
+        if (typeof value === 'string') return label === value;
+        const bounds = label.match(/-?\\d+(?:\\.\\d+)?/g)?.map(Number) ?? [];
+        if (value.min !== undefined && value.max !== undefined) {
+          return bounds.length === 2 && bounds[0] === value.min && bounds[1] === value.max;
+        }
+        return bounds.length === 1 && bounds[0] === (value.min ?? value.max);
+      });
+    })()`)
+    if (selected) return { facet: filter.facet, value: filter.value, applied: true }
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  return { facet: filter.facet, value: filter.value, applied: false,
+    error: '商城页面未确认该筛选条件。' }
 }
 
 async function clickFacetOption(connection: BoardxWebViewConnection, facetLiteral: string, valueLiteral: string) {
@@ -354,7 +459,15 @@ async function clickFacetOption(connection: BoardxWebViewConnection, facetLitera
     const options = Array.from(group.querySelectorAll('li[title],li'));
     const option = options.find(item => (item.getAttribute('title') || item.innerText || '').trim() === ${valueLiteral});
     if (option) {
-      option.click();
+      // The virtual list selects on mouseup after tracking mousedown for dragging.
+      option.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const { left, top, width, height } = option.getBoundingClientRect();
+      const mouse = { bubbles: true, cancelable: true, view: window, button: 0, clientX: left + width / 2, clientY: top + height / 2 };
+      option.dispatchEvent(new MouseEvent('mousedown', { ...mouse, buttons: 1 }));
+      setTimeout(() => {
+        option.dispatchEvent(new MouseEvent('mouseup', mouse));
+        option.click();
+      }, 50);
       return { clicked: true, hasSearch: Boolean(group.querySelector('input[placeholder="搜索筛选条件"]')), options: [] };
     }
     return {
@@ -386,32 +499,84 @@ async function runCatalogRequest(request: LcscCatalogRequest) {
     const opened = await openCategory(connection, category)
     if ('error' in opened) return opened
 
-    let page = await readCategorySnapshot(connection, request.maxResults ?? 10)
-    if (page.authenticationRequired) {
-      await pauseForLcscLogin()
-      await connection.command('Page.navigate', { url: opened.category.url })
-      await waitFor(connection, async () => {
-        const state = await evaluatePageState(connection)
-        const url = new URL(state.url)
-        return url.hostname === CATEGORY_HOST && /^\/catalog\/\d+\.html$/.test(url.pathname)
-          ? state
-          : undefined
-      }, 30_000, opened.category.url)
-      page = await readCategorySnapshot(connection, request.maxResults ?? 10)
-      if (page.authenticationRequired) throw new Error('立创商城登录状态尚未生效，请完成登录后重试。')
-    }
+    const maxResults = request.maxResults ?? 10
+    const readResults = (restoreSearch?: () => Promise<void>) => waitFor(connection, opened.category.url, async () => {
+      const page = await readCategorySnapshot(connection, maxResults)
+      if (page.components.length || /自营结果数\s*0\s*$/.test(page.summary)) return page
+      await scrollCategoryResults(connection)
+      return undefined
+    }, '无法读取立创商城分类结果，请稍后重试。', restoreSearch)
+    const initialPage = await readResults()
 
-    const filters: Array<Record<string, unknown>> = []
-    for (const filter of request.filters ?? []) filters.push(await applyFilter(connection, filter))
-    const failedFilter = filters.find((filter) => filter.applied !== true)
-    if (failedFilter) {
-      return { ...opened, filters, error: `未能应用筛选条件“${String(failedFilter.facet)}”。请先读取该分类的可用筛选项。` }
+    const query = request.action === 'search' ? request.query?.trim() : undefined
+    const refineSearch = async () => {
+      const filters = []
+      for (const filter of request.filters ?? []) filters.push(await applyFilter(connection, filter))
+      const failedFilter = filters.find((filter) => !filter.applied)
+      if (failedFilter) {
+        const reason = failedFilter.error ?? '请先读取该分类的可用筛选项。'
+        return { filters, error: `未能应用筛选条件“${failedFilter.facet}”。${reason}` }
+      }
+      if (filters.length) {
+        const submitted = await evaluate<boolean>(connection, `(() => {
+          const button = Array.from(document.querySelectorAll('button')).find(element =>
+            element.innerText.trim() === '应用筛选' && element.getClientRects().length);
+          if (!button) return false;
+          if (!button.disabled) button.click();
+          return true;
+        })()`)
+        if (!submitted) return { filters, error: '商城页面没有可用的“应用筛选”按钮。' }
+        await new Promise(resolve => setTimeout(resolve, 1_000))
+      }
+      if (query) await searchWithinCategory(connection, query)
+      return { filters }
     }
-    if (request.action === 'search' && request.query?.trim()) {
-      await searchWithinCategory(connection, request.query.trim())
-    }
-    page = await readCategorySnapshot(connection, request.maxResults ?? 10)
-    return { ...opened, filters, page }
+    if (!request.filters?.length && !query) return { ...opened, filters: [], page: initialPage }
+
+    let refined = await refineSearch()
+    if (refined.error) return { ...opened, ...refined }
+    const page = await waitFor(
+      connection,
+      opened.category.url,
+      async () => {
+        const currentPage = await readCategorySnapshot(connection, maxResults)
+        const matchingFilters = refined.filters.every((filter, index) => {
+          if (typeof filter.value !== 'string') return true
+          const requestedFilter = request.filters?.[index]
+          const requestedValue = typeof requestedFilter?.value === 'string' ? requestedFilter.value.trim() : ''
+          return requestedValue === filter.value.trim()
+            && currentPage.visibleText.split('\n')
+              .some(line => line.trim() === filter.facet + '=' + requestedValue)
+        })
+        const matchingQuery = !query || currentPage.components.some(component =>
+          component.model.toLocaleLowerCase().includes(query.toLocaleLowerCase())
+          || component.visibleText.toLocaleLowerCase().includes(query.toLocaleLowerCase())
+        )
+        const matchingProducts = refined.filters.every(filter => {
+          const value = filter.value
+          if (typeof value !== 'string') return true
+          const labels = filterResultLabels[filter.facet] ?? [filter.facet]
+          return currentPage.components.every(component => {
+            const lines = component.visibleText.split('\n').map(line => line.trim())
+            const labelIndex = lines.findIndex(line => labels.includes(line))
+            return labelIndex >= 0 && lines[labelIndex + 1] === value.trim()
+          })
+        })
+        const hasResults = currentPage.components.length > 0 || /自营结果数\s*0\s*$/.test(currentPage.summary)
+        if (!matchingFilters || !matchingProducts || !matchingQuery || !hasResults) {
+          await scrollCategoryResults(connection)
+          return undefined
+        }
+        return currentPage
+      },
+      '立创商城未返回与筛选条件匹配的器件结果，请调整条件后重试。',
+      async () => {
+      await readResults()
+      refined = await refineSearch()
+      if (refined.error) throw new Error(refined.error)
+      },
+    )
+    return { ...opened, ...refined, page }
   })
 }
 
@@ -422,6 +587,43 @@ export async function searchLcscCatalog(request: LcscCatalogRequest) {
   if (request.query && request.query.length > 160) throw new Error('分类内搜索词不能超过 160 个字符。')
   if ((request.filters?.length ?? 0) > MAX_FILTERS) throw new Error(`一次最多应用 ${MAX_FILTERS} 个筛选条件。`)
   return runCatalogRequest(request)
+}
+
+function compactLcscCatalogResult(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  const result = value as Record<string, unknown>
+  const page = result.page
+  if (!page || typeof page !== 'object' || Array.isArray(page)) return result
+  const pageResult = page as Record<string, unknown>
+  const facets = Array.isArray(pageResult.facets) ? pageResult.facets.map(facet => {
+    if (!facet || typeof facet !== 'object' || Array.isArray(facet)) return facet
+    const value = facet as Record<string, unknown>
+    return { ...value, options: Array.isArray(value.options) ? value.options.slice(0, 12) : [] }
+  }) : []
+  const components = Array.isArray(pageResult.components) ? pageResult.components.map(component => {
+    if (!component || typeof component !== 'object' || Array.isArray(component)) return component
+    const value = component as Record<string, unknown>
+    return {
+      model: value.model,
+      url: value.url,
+      attributes: value.attributes ?? {},
+      description: value.description ?? '',
+      stock: value.stock ?? '',
+      priceTiers: value.priceTiers ?? [],
+      datasheetLinks: value.datasheetLinks ?? [],
+    }
+  }) : []
+  return {
+    category: result.category,
+    filters: result.filters ?? [],
+    page: {
+      url: pageResult.url,
+      title: pageResult.title,
+      summary: pageResult.summary,
+      facets,
+      components,
+    },
+  }
 }
 
 export function createLcscCatalogTool(apiBase: string): ToolDefinition<typeof catalogParameters> {
@@ -440,17 +642,19 @@ export function createLcscCatalogTool(apiBase: string): ToolDefinition<typeof ca
           signal,
           dispatcher: directDispatcher,
         })
-        const body = await response.body.json() as { error?: string; result?: unknown }
-        if (response.statusCode < 200 || response.statusCode >= 300) {
+        const body = await response.body.json() as { error?: string; result?: { error?: string } & Record<string, unknown> }
+        const error = body.error ?? body.result?.error
+        if (error || response.statusCode < 200 || response.statusCode >= 300) {
           return {
-            content: [{ type: 'text', text: body.error ?? '立创商城分类检索失败。' }],
+            content: [{ type: 'text', text: error ?? '立创商城分类检索失败。' }],
             details: body,
             isError: true,
           }
         }
+        const result = compactLcscCatalogResult(body.result)
         return {
-          content: [{ type: 'text', text: JSON.stringify(body.result, null, 2) }],
-          details: body.result,
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          details: result,
         }
       } catch (error) {
         return {

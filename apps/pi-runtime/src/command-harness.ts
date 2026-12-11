@@ -70,19 +70,19 @@ export function createCommandTool(workspace: string): ToolDefinition<typeof comm
         createdAt: Date.now(),
       }
       const decision = await new Promise<{ result?: CommandExecutionResult; error?: string }>((settle) => {
+        if (signal?.aborted) {
+          settle({ error: 'Command request was cancelled.' })
+          return
+        }
+        const cancel = () => void resolveCommand(request.id, { error: 'Command request was cancelled.' })
         const timer = setTimeout(() => {
-          pending.delete(request.id)
-          settle({ error: 'Command approval expired.' })
+          resolveCommand(request.id, { error: 'Command approval expired.' })
         }, APPROVAL_TIMEOUT_MS)
-        pending.set(request.id, { request, settle, timer })
-        signal?.addEventListener('abort', () => {
-          const entry = pending.get(request.id)
-          if (entry) {
-            clearTimeout(entry.timer)
-            pending.delete(request.id)
-            settle({ error: 'Command request was cancelled.' })
-          }
-        }, { once: true })
+        pending.set(request.id, { request, timer, settle: (value) => {
+          signal?.removeEventListener('abort', cancel)
+          settle(value)
+        } })
+        signal?.addEventListener('abort', cancel, { once: true })
       })
 
       if (decision.error) return { content: [{ type: 'text', text: decision.error }], details: {}, isError: true }

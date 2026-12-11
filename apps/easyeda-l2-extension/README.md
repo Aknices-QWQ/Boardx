@@ -1,5 +1,7 @@
 # Boardx Schematic L2 Extension
 
+> This extension's WebSocket transport is retained for reference. Current Boardx versions use the official `lceda-pro` CLI directly and do not require this extension to operate on schematics.
+
 This EasyEDA extension provides Boardx Pi Runtime with an allowlisted WebSocket API for project and library management, schematic context, device search, simulation netlists, and reviewed schematic operations.
 
 ## Build

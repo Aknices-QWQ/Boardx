@@ -114,7 +114,8 @@ function sourceKindFor(hostname: string): ResearchSourceKind {
   return 'other'
 }
 
-async function getSystemProxyUrl() {
+export async function getSystemProxyUrl(refresh = false) {
+  if (refresh) systemProxyUrl = undefined
   if (!systemProxyUrl) {
     systemProxyUrl = (async () => {
       let proxyUrl = ''
@@ -256,11 +257,11 @@ export class TavilyResearchProvider implements ResearchProvider, ResearchFetcher
   readonly id = 'tavily'
   private readonly client
 
-  constructor(apiKey: string) {
-    this.client = getSystemProxyUrl().then((systemProxy) => {
+  constructor(apiKey: string, proxy?: string | null) {
+    this.client = (proxy === undefined ? getSystemProxyUrl(true) : Promise.resolve(proxy)).then((systemProxy) => {
       const http = process.env.TAVILY_HTTP_PROXY ?? systemProxy
       const https = process.env.TAVILY_HTTPS_PROXY ?? systemProxy
-      const proxies = http || https ? { http, https } : undefined
+      const proxies = http || https ? { http: http ?? undefined, https: https ?? undefined } : undefined
       return tavily({ apiKey, ...(proxies ? { proxies } : {}) })
     })
   }
@@ -275,6 +276,7 @@ export class TavilyResearchProvider implements ResearchProvider, ResearchFetcher
     const responses = await Promise.all(targets.map((target) => client.search(target.query, {
       searchDepth: 'advanced',
       maxResults: 4,
+      timeout: 10,
       includeAnswer: false,
       includeRawContent: false,
       ...(target.domain ? { includeDomains: [target.domain] } : {}),
@@ -318,6 +320,21 @@ export class TavilyResearchProvider implements ResearchProvider, ResearchFetcher
       message,
     }
   }
+}
+
+export function normalizeResearchResults(items: { title?: unknown; url?: unknown; snippet?: unknown }[]): ResearchResult[] {
+  const results = new Map<string, ResearchResult>()
+  for (const item of items.slice(0, 12)) {
+    if (!item || typeof item.title !== 'string' || typeof item.url !== 'string') continue
+    const url = URL.parse(item.url)
+    if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue
+    results.set(url.href, {
+      title: item.title.slice(0, 300), url: url.href, hostname: url.hostname,
+      snippet: typeof item.snippet === 'string' ? item.snippet.slice(0, 1200) : '',
+      sourceKind: sourceKindFor(url.hostname), evidenceStatus: 'search_snippet_unverified',
+    })
+  }
+  return [...results.values()]
 }
 
 export function parseResearchPlan(value: string): ResearchTarget[] {

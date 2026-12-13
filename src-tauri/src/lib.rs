@@ -10,6 +10,7 @@ use tauri::webview::PageLoadEvent;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod lcsc_browser;
+mod research_search;
 mod pi_runtime;
 mod webview_profile;
 #[cfg(windows)]
@@ -532,6 +533,8 @@ pub fn run() {
             move_project_workspace,
             open_research_browser,
             lcsc_browser::execute_lcsc_browser_command,
+            research_search::execute_research_search,
+            research_search::research_proxy_state,
             lcsc_browser::open_lcsc_login,
             lcsc_browser::hide_lcsc_login,
             execute_approved_command,

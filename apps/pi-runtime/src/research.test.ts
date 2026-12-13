@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
+import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { DuckDuckGoResearchProvider } from './research.js'
+import { ResearchRouting } from './research-routing.js'
+import { ResearchSettings } from './research-settings.js'
+import { completeResearchCommand, takeResearchCommand } from './research-browser.js'
 
 const originalFetch = globalThis.fetch
 
@@ -70,4 +74,37 @@ test('unwraps Yahoo result links and keeps only the planned manufacturer domain'
   assert.equal(results.length, 1)
   assert.equal(results[0].hostname, 'www.ti.com')
   assert.equal(results[0].snippet, 'Official TPS62130 data sheet from Texas Instruments.')
+})
+
+test('Agent search reports missing keys, falls back to domestic results, and skips cached failures until network changes', async () => {
+  const routing = new ResearchRouting(new ResearchSettings(), new ResearchSettings(undefined, 'jina'))
+  const requests: string[] = []
+  takeResearchCommand(false)
+  const bridge = setInterval(() => {
+    const command = takeResearchCommand(true)
+    if (!command) return
+    requests.push(command.service)
+    const result = command.service === 'bing'
+      ? { results: [{ title: 'NE555', url: 'https://www.ti.com/product/NE555', snippet: 'Timer datasheet' }], proxy: null }
+      : { results: [], proxy: null, error: command.service === 'duckduckgo' ? 'network' : 'challenge_timeout' }
+    completeResearchCommand(command.id, result)
+  }, 5)
+  try {
+    const tool = routing.tool()
+    const context = {} as Parameters<ToolDefinition['execute']>[4]
+    const response = await tool.execute('test', { query: 'NE555 datasheet' }, undefined, undefined, context)
+    const first = JSON.parse(response.content[0].type === 'text' ? response.content[0].text : '{}')
+    assert.equal(first.provider, 'bing')
+    assert.equal(first.results[0].sourceKind, 'manufacturer')
+    assert.match(first.attempts[0].reason, /未配置 API Key/)
+    assert.ok(first.attempts.some((attempt: { reason: string }) => attempt.reason.includes('超时')))
+    assert.deepEqual(requests, ['duckduckgo', 'baidu', 'bing'])
+    await routing.search({ query: 'NE556 datasheet' })
+    assert.deepEqual(requests.slice(3), ['bing'])
+    routing.updateProxy({ revision: 'new-proxy', enabled: true })
+    await routing.search({ query: 'NE556 datasheet' })
+    assert.deepEqual(requests.slice(4), ['duckduckgo', 'baidu', 'bing'])
+  } finally {
+    clearInterval(bridge)
+  }
 })

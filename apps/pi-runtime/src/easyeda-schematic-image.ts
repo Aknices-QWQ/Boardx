@@ -1,4 +1,5 @@
 import { inflateRawSync } from 'node:zlib'
+import { readMarkersScript } from './schematic-markers.js'
 import { crop, PhotonImage, resize, SamplingFilter } from '@silvia-odwyer/photon-node'
 
 type Bounds = { minX: number; minY: number; maxX: number; maxY: number }
@@ -23,16 +24,42 @@ export function schematicImageScript(target: Target) {
   return `const target = JSON.parse(${JSON.stringify(JSON.stringify(target))});
 const project = await eda.dmt_Project.getCurrentProjectInfo();
 if (project?.uuid !== target.projectUuid) throw new Error('嘉立创 EDA 当前工程与目标不一致。');
-const pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
-const page = pages.find(item => item.uuid === target.sheetId);
-if (!page) throw new Error('目标原理图页不存在。');
-const activePageId = async () => (await eda.dmt_SelectControl.getCurrentDocumentInfo())?.uuid;
-if (await activePageId() !== page.uuid) {
-  const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
-  if (!tabId || !await eda.dmt_EditorControl.activateDocument(tabId)) throw new Error('无法激活目标原理图页。');
+const page = await eda.dmt_Schematic.getSchematicPageInfo(target.sheetId);
+if (page?.uuid !== target.sheetId) throw new Error('目标原理图页不存在。');
+const current = () => eda.dmt_SelectControl.getCurrentDocumentInfo();
+const activePageId = async () => (await current())?.uuid;
+const original = await current();
+const switched = original?.uuid !== page.uuid;
+if (switched && !original?.tabId) throw new Error('无法恢复当前文档，不能切换图页读取。');
+try {
+  if (switched) {
+    const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
+    if (!tabId) throw new Error('无法打开目标原理图页。');
+    if (eda.dmt_EditorControl.waitForDocumentReady && !await eda.dmt_EditorControl.waitForDocumentReady(tabId, 5000)) {
+      throw new Error('目标原理图页未就绪。');
+    }
+    if (!await eda.dmt_EditorControl.activateDocument(tabId)) throw new Error('无法激活目标原理图页。');
+  }
+  if (await activePageId() !== page.uuid) throw new Error('无法确认目标原理图页已激活。');
+  const markers = await (${readMarkersScript})();
+  if (!markers.length) return await exportPage();
+  const tabId = (await current())?.tabId;
+  const editor = eda.dmt_EditorControl;
+  if (!tabId || await activePageId() !== page.uuid || !await editor.removeIndicatorMarkers(tabId)) throw Error('无法隔离临时彩框。');
+  try {
+    return await exportPage();
+  } finally {
+    for (const {shape,color} of markers) {
+      if (!await editor.generateIndicatorMarkers([shape],{...color,alpha:1},2,false,tabId)) throw Error('导出后未能恢复临时彩框。');
+    }
+  }
+} finally {
+  if (switched && (!await eda.dmt_EditorControl.activateDocument(original.tabId) || await activePageId() !== original.uuid)) {
+    throw new Error('无法恢复读取前的活动文档。');
+  }
 }
-if (await activePageId() !== page.uuid) throw new Error('无法确认目标原理图页已激活。');
 
+async function exportPage() {
 const primitives = await Promise.all([
   eda.sch_PrimitiveComponent.getAll(), eda.sch_PrimitiveWire.getAll(),
   eda.sch_PrimitiveRectangle.getAll(), eda.sch_PrimitiveText.getAll(),
@@ -62,7 +89,7 @@ const labels = await namedBounds(textItems, item => item.getState_Content());
 const frames = (await Promise.all(rectangleItems.map(getBounds))).filter(Boolean);
 if (await activePageId() !== page.uuid) throw new Error('读取期间活动图页已切换，请重试。');
 
-function selectEntry(bytes) {
+function selectEntry(bytes, pages, schematicName) {
   if (bytes[0] === 137 && bytes[1] === 80) return { bytes, method: 0 };
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const word = offset => view.getUint16(offset, true);
@@ -85,7 +112,7 @@ function selectEntry(bytes) {
   }
   const pageNames = pages.filter(item => item.name === page.name);
   const candidates = matches.length > 1 || pageNames.length > 1
-    ? matches.filter(item => page.parentSchematicName && item.name.startsWith('SCH_' + page.parentSchematicName + '_'))
+    ? matches.filter(item => schematicName && item.name.startsWith('SCH_' + schematicName + '_'))
     : matches;
   if (candidates.length !== 1) throw new Error('无法在 PNG 导出包中唯一定位图页「' + page.name + '」。');
   const { entry, method, length } = candidates[0];
@@ -105,17 +132,42 @@ function base64(bytes) {
   }
   return output;
 }
+const metadata = { sheetName: page.name, bounds, components, labels, frames };
+// Reserve room for UTF-8 metadata, base64 expansion and the CLI JSON envelope.
+const byteLimit = Math.floor((3950000 - JSON.stringify(metadata).length * 3) / 4) * 3;
+let singlePage;
+try {
+  const file = await eda.sch_ManufactureData.getExportDocumentFile?.('Boardx-schematic', 'PNG', undefined, 'Current Schematic Page');
+  if (file?.size && file.size <= byteLimit) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes.length <= byteLimit) singlePage = bytes;
+  }
+} catch {
+  // Older editors or unsupported export settings use the legacy export below.
+}
+if (await activePageId() !== page.uuid) throw new Error('导出期间活动图页已切换，请重试。');
+if (singlePage?.length >= 24 && singlePage[0] === 137 && singlePage[1] === 80) {
+  const header = new DataView(singlePage.buffer);
+  const width = header.getUint32(16);
+  const height = header.getUint32(20);
+  if (width && height && width * height <= 40_000_000) {
+    return { ...metadata, png: { data: base64(singlePage), method: 0 } };
+  }
+}
+
+const pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+const schematicName = (await eda.dmt_Schematic.getSchematicInfo(page.parentSchematicUuid))?.name;
 for (const width of [4096, 3072, 2048]) {
   const file = await eda.sch_ManufactureData.getPngFile('Boardx-schematic', { width });
   if (!file?.size) throw new Error('嘉立创 EDA 未返回原理图 PNG。');
   if (await activePageId() !== page.uuid) throw new Error('导出期间活动图页已切换，请重试。');
-  const entry = selectEntry(new Uint8Array(await file.arrayBuffer()));
-  // Leave room for metadata and base64 expansion under the Runtime's 4 MB CLI limit.
-  if (entry.bytes.length <= 2700000) {
-    return { sheetName: page.name, bounds, components, labels, frames, png: { data: base64(entry.bytes), method: entry.method } };
+  const entry = selectEntry(new Uint8Array(await file.arrayBuffer()), pages, schematicName);
+  if (entry.bytes.length <= byteLimit) {
+    return { ...metadata, png: { data: base64(entry.bytes), method: entry.method } };
   }
 }
-throw new Error('目标图页 PNG 超出 CLI 返回大小限制。');`
+throw new Error('目标图页 PNG 超出 CLI 返回大小限制。');
+}`
 }
 
 type PixelRect = { left: number; top: number; right: number; bottom: number }

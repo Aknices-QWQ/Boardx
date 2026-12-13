@@ -2,6 +2,42 @@
 
 本日志按时间追加。每个状态或实质记录变更都应有可定位的条目。
 
+### 2026-12-13 | CHANGE-141
+- 对象：`REQ-027`、`LOCK-010`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：REQ-027 已确认 -> 实施中；取得独占实施锁 `LOCK-010`。
+- 依据：用户当前指令明确写出 `执行REQ-027`。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-124
+- 对象：`BUG-005`，`.project/bugs.md`；`apps/pi-runtime/src/easyeda-cli.ts`、`apps/pi-runtime/src/ask-user.ts`、`apps/pi-runtime/src/server.ts`；`.project/project-state.md`
+- 变化：新增并修复；多个已识别嘉立创 EDA 会话现在通过 Boardx `ask_user` 单选询问目标，选择后继续原 CLI 操作；并发任务的选择回调按调用上下文隔离
+- 依据：用户当前指令明确要求修复“没有触发让用户指定”的 Bug；Pi Runtime 类型检查和 20 项测试通过
+- 操作者：Codex
+
+### 2026-12-12 | CHANGE-125
+- 对象：新增 `REQ-030`（`.project/requirements.md`）；新增 `DEC-024`（`.project/decisions.md`）；更新 `REQ-010`（`.project/requirements.md`）和 `.project/project-state.md`
+- 变化：新增已确认需求与决策：接入附件 lcsc-agent 全部 13 个 MCP 工具并归为一个工具组，优先承接立创商城请求；保留现有 WebView2 检索实现但默认关闭；不创建 Git 分支。同步更新 `REQ-010`，注明其 WebView2 实现保留但默认关闭，并由 `REQ-030` 约束启用行为。等待 `执行REQ-030`。
+- 依据：用户明确确认接入所有工具、统一放在一个工具组、商城请求优先使用该组，并保留但默认关闭 WebView2 实现；明确要求不创建分支。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-126
+- 对象：`REQ-025`、`REQ-030`、`LOCK-002`、`LOCK-006`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：按用户明确指示释放 `REQ-025` 的 `LOCK-002`，将 `REQ-025` 标记为暂停；按当前指令 `执行REQ-030` 将需求置为实施中并取得 `LOCK-006`。
+- 依据：用户明确要求“解锁LOCK-002”，随后明确发出 `执行REQ-030`；`REQ-025` 未完成工作暂停，避免遗留锁阻塞获准的 `REQ-030` 实施。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-127
+- 对象：`REQ-030`、`LOCK-006`、`apps/pi-runtime/src/mcp-tools.ts`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/agent-policy.ts`、`src/LcscSettings.tsx`、`src/App.tsx`、`.project/project-state.md`
+- 变化：REQ-030 实施中 -> 已完成；新增独立立创商城 MCP 客户端和 `mcp__lcsc` 单一工具组，设置页保存并校验 API Key；13 个工具按服务端 schema 动态注册；WebView2 检索默认关闭并可在设置中显式启用；释放 LOCK-006。
+- 依据：用户当前指令明确执行 `REQ-030`；Pi Runtime 类型检查、20 项测试、前端生产构建和差异检查通过。未配置有效 API Key，真实服务端 tools/list 活体验证待用户配置后执行。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-128
+- 对象：`REQ-012`、`REQ-030`、`.project/project-state.md`
+- 变化：修正更新 REQ-030 时误改的 REQ-012 状态，恢复为实施中；REQ-030 从已完成更正为实施中，保留 LOCK-006 已释放的记录。
+- 依据：REQ-012 依 CHANGE-108 仍在实施中；REQ-030 真实服务端连接、工具及业务调用尚未验证，schema 不匹配状态处理尚需核实。
+- 操作者：OpenCode
+
 ### 2026-12-05 | CHANGE-001
 - 对象：工作流规则及 `.project/` 初始化
 - 变化：新增
@@ -522,3 +558,387 @@
 - 变化：完成概览、区域索引和热点 PNG 读取，可按区域编号、图面标签、位号和相对矩形取图；增加逐模型图片输入配置，纯文本模型返回能力提示；活动图页以 UUID 核验。REQ-012 保持实施中。
 - 依据：按 `执行REQ-012` 完成扩展。在真实 `core` 图页和多页导出上验证概览及四种热点。通过本地模拟 Chat Completions 和 Responses 验证请求中的 PNG，通过前端构建、Pi Runtime 类型检查和 3 项既有测试。
 - 操作者：Codex
+
+### 2026-12-12 | CHANGE-087
+- 对象：工作区记忆迁移；新增 `.opencode/opencode.jsonc`、`.opencode/skills/intent-analysis/SKILL.md`、`.opencode/skills/solution-evaluation/SKILL.md`、`.opencode/skills/requirement-engineering/SKILL.md`、`.opencode/skills/implementation/SKILL.md`；根目录 `AGENTS.md`
+- 变化：将 Codex 创建的工作区记忆迁移为 OpenCode V2 原生结构——技能复制到 `.opencode/skills/` 并在 `opencode.jsonc` 显式登记 `AGENTS.md` 指令来源；`AGENTS.md` 技能路由路径由 `.agents/skills/` 改为 `.opencode/skills/`；原 `.agents/skills/` 保留为兼容副本
+- 依据：用户于 2026-12-12 选择“迁到 .opencode/ 原生目录”并保留 `.agents/`
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-088
+- 对象：根目录 `AGENTS.md`
+- 变化：新增“网络访问约定”小节，规定对 GitHub 的默认访问使用系统代理
+- 依据：用户于 2026-12-12 要求将该记忆写入当前工作区并确认一并写入
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-089
+- 对象：新增 `REQ-020`（`.project/requirements.md`）；更新 `.project/project-state.md`
+- 变化：登记已确认的聊天图片展示需求，状态为“已确认”，等待明确执行命令
+- 依据：用户于 2026-12-12 明确要求将传入 AI 的图片展示在聊天框中，并直接要求登记需求
+- 操作者：Codex
+
+### 2026-12-12 | CHANGE-090
+- 对象：`REQ-020`，`.project/requirements.md` 和 `.project/project-state.md`
+- 变化：已确认 -> 实施中
+- 依据：用户明确发出 `执行REQ-020`
+- 操作者：Codex
+
+### 2026-12-12 | CHANGE-091
+- 对象：`REQ-020`，`.project/requirements.md`、`.project/project-state.md`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/chat-images.ts`、`src/App.tsx`、`src/App.css`、`src/project-store.ts`、`src/chat-image-store.ts`
+- 变化：实施中 -> 已完成。聊天按模型请求顺序展示图片预览，通过本地存储恢复历史图片，预览不可用时显示占位。
+- 依据：按 `执行REQ-020` 实施。前端生产构建、Pi Runtime 类型检查和 3 项既有测试通过。真实 EDA 图页与模拟模型验证概览和热点图的请求内容及纯文本能力提示，生产前端浏览器验证实时顺序、历史恢复、占位及窄窗口布局。
+- 操作者：Codex
+
+### 2026-12-12 | CHANGE-092
+- 对象：新增 `REQ-021`（`.project/requirements.md`）；更新 `.project/project-state.md`
+- 变化：新增正式需求，状态为“已确认”，等待明确的 `执行REQ-021` 命令
+- 依据：用户要求先优化现有查询，再增加批量和链式调用，并确认通用查询需求，覆盖用户读图和 AI 画图上下文，明确不使用专用 `TraceKind` 电路枚举
+- 操作者：Codex
+
+### 2026-12-12 | CHANGE-093
+- 对象：`REQ-021`，`.project/requirements.md` 和 `.project/project-state.md`
+- 变化：已确认 -> 实施中
+- 依据：用户明确发出 `执行REQ-021`，要求先优化现有单次读取，再实现批量和链式查询。
+- 操作者：Codex
+
+### 2026-12-12 | CHANGE-094
+- 对象：`REQ-021`、`apps/pi-runtime/src/schematic-query*.ts`、`schematic-netlist.ts`、`easyeda-schematic.ts`、`easyeda-cli.ts`
+- 变化：单次连通性接入 Protel2 网络块索引，同名块独立。新增共享快照、字段投影、批量状态、类型化对象与路径引用、跨页遍历、证据回查、局部几何和库引脚。现有 Review 回读复用网络块索引。
+- 验证：Universal PSU 300 返回 `C11-1 → VIN`、`C11-2 → GND`，核实 `R29/R54/R71/R72` 四个 2.2 Ω 串阻、`PWM1A/B`、`PWM2A/B`、`RUN` 和 `CLR_N`。C11 局部查询取得引脚 `920,2810`、库符号两脚和候选位置 `988,2810`，候选位置创建现有 Review 预览后拒绝。隔离 Pi Runtime HTTP 路径通过实例 ID 查询、图片来源回查、无效引用及快照过期检查。Runtime 类型检查与 7 项测试通过。
+- 度量：十页五步链式请求实测约 31.3 秒，1 次工具调用、2 次 CLI 命令、68 次 EDA API 调用。证据回查命中缓存，0 次 CLI 和 EDA API 调用。同份机器结果紧凑 JSON 5,999 字节、2,269 个 `o200k_base` token，TOON 7,269 字节、2,497 个 token。供对照的原始整页 `get_context.details` 为 98,241 个 token，内容范围不同。C11 旧单次查询和新查询分别使用 3 和 2 次 CLI 命令。引脚状态、正确网名与证据使模型文本从 319 字节、110 个 token 增至 645 字节、206 个 token。
+- 待验证：嘉立创 CLI 区域读取实测返回空数组，当前几何查询按目标图页、图元类别采集后过滤。现有 Ngspice 导出仍无有效网表。真实写入和应用后回读待按 `REQ-012` 审批验证。原理图连接证据无法确定 PWM 死区、频率及固件启动时序。
+- 操作者：Codex
+
+### 2026-12-12 | CHANGE-095
+- 对象：`DREQ-006`（`.project/requirement-drafts.md`）；新增 `REQ-022`（`.project/requirements.md`）；新增 `DEC-017`（`.project/decisions.md`）；更新 `.project/project-state.md`
+- 变化：`DREQ-006` 待确认 -> 已转正式并关联 `REQ-022`；登记 Boardx 开发管理 CLI 的 `boardx-dev` 命令、Boardx 开发栈范围、当前用户 PATH、安装时绑定工作区、四项操作、进程归属保护和字符画要求。REQ-022 等待明确执行命令。
+- 依据：用户于 2026-12-12 确认 CLI 需求草稿及其中的范围选择，并补充 Boardx 字符画要求；本次仅进行需求和决策登记。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-096
+- 对象：`REQ-012`（`.project/requirements.md`），`.project/project-state.md`
+- 变化：新增已确认的临时范围调整。隐藏 Review 入口，停用预览、审批和应用，保留原理图只读查询和现有 Review 实现。等待 `执行REQ-012`。
+- 依据：用户要求暂时关闭 Review 并留待后续开发，随后明确确认上述范围。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-097
+- 对象：`REQ-012`、`.project/requirements.md`、`.project/project-state.md`、`shared/schematic-review.ts`、`src/App.tsx`、`apps/pi-runtime/src/easyeda-schematic.ts`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/ngspice.ts`、`apps/pi-runtime/src/hardware-design-graph.ts`
+- 变化：临时关闭范围从已确认变为已实施。共享开关隐藏 Review 入口，从 Agent 工具中移除 Review 操作，拒绝旧 API 的预览、审批、应用和结果查询请求。保留只读工具和 Review 实现。`REQ-012` 整体仍为实施中。
+- 依据：用户发出 `执行REQ-012`。前端生产构建、Pi Runtime 类型检查、14 项既有测试、浏览器入口检查和本地 HTTP 拒绝检查通过。开发版 Pi Runtime 已重新加载。只读工具与 HTTP 入口仍可用，本轮没有活动的嘉立创 EDA CLI 会话可用于实图回归。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-098
+- 对象：新增 `REQ-023`（`.project/requirements.md`），更新 `.project/project-state.md`
+- 变化：新增已确认需求，限定内置 Agent 本地空间用于当前项目文件、代码与 Boardx 仿真，禁止无关操作、其他 EDA 通道和用自绘图片交付原理图；保留嘉立创 EDA 原图读取与聊天预览，要求指令和工具执行共同约束。等待 `执行REQ-023`，尚未实施。
+- 依据：用户要求增加约束，在助手列明范围并请求确认及登记后回复“继续执行”。根据仓库的一般需求启动门槛，该回复支持登记上述需求，但不替代具体的 `执行<REQ-ID>` 命令。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-099
+- 对象：`REQ-023`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/hardware-design-graph.ts`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：REQ-023 已确认 -> 已完成；按用户更正将原工具强制约束改为仅系统提示词约束。增加 Boardx Agent 追加系统提示词，覆盖新会话、恢复会话和设计流程阶段，明确本地项目用途、允许写项目代码、仅使用嘉立创 EDA、不得用图片替代原理图成果，并保留现有文件、命令、MCP 和仿真能力。同步修正原理图及 PCB 阶段中与约束冲突的 MCP 提示。
+- 依据：用户发出 `执行REQ-023`，随后明确要求“只对提示词限制，因为有的时候我的 agent 还要写代码什么的”。原工具强制隔离范围由此被本次提示词范围取代，保留 `CHANGE-098` 记录原始范围。
+- 验证：Pi Runtime 类型检查及 14 项现有测试通过。通过实际 Pi SDK 创建新会话和带旧消息的恢复会话，确认系统提示词包含项目代码、EDA、图片交付和当前 Review 状态约束，且保留 read/write/edit/exec_command/schematic_operations/ngspice_simulate 工具定义。本轮未调用真实模型验证行为遵循，未进行真实 EDA 或仿真运行；未改动前端和工具实现。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-100
+- 对象：`REQ-022`、`scripts/boardx-dev.ps1`、`scripts/boardx-dev-runner.ps1`、`scripts/Install-Boardx-Dev.ps1`、`package.json`、`README.md`、`.project/project-state.md`
+- 变化：REQ-022 已确认 -> 实施中。新增 `boardx-dev` PowerShell CLI、运行器和当前用户安装/卸载脚本；配置工作区绑定、PATH 更新、带令牌的进程归属验证及 Boardx 字符画，提供状态、启动、停止和重启。安装入口加入互斥、UTF-8 控制台设置和可逆 PATH 移除。补充 `npm run dev:install-cli` 和 README 使用说明。
+- 验证：三个 PowerShell 脚本语法解析、定向 `git diff --check`、隔离 CLI 生命周期及隔离安装/重复安装/卸载用例通过。命令已绑定当前工作区并加入当前用户 PATH；从仓库外目录的已安装 shim 查询状态成功。实机启动后确认 runner、Tauri app.exe 和 Vite 1420 端口；`status` 显示 CLI 管理，`restart` 更换 runner/app PID，`stop` 结束 Tauri/Vite 进程树并移除状态记录。Pi Runtime 的 4180 端口在停止前后保持运行。已有外部 Tauri 窗口时 `start`、`stop`、`restart` 返回退出码 3 且不干预该进程。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-101
+- 对象：`REQ-021`、`apps/pi-runtime/src/schematic-query-source.ts`、`apps/pi-runtime/src/easyeda-schematic.ts`、`apps/pi-runtime/src/easyeda-schematic-image.ts`、`apps/pi-runtime/src/schematic-query.test.ts`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：REQ-021 保持实施中；补充实图查询范围、页签恢复和原生/回退 PNG 对比结果，增加非原理图活动文档回退、无效页查询和原生 PNG 超限回退回归测试。原生 PNG 字节数组长度现二次核验，避免文件大小元数据不符时越过 CLI 输出限制。
+- 依据：用户于 2026-12-12 发出 `执行REQ-021`。Universal PSU 300 实测覆盖活动页、显式图页和跨页查询，以及上下文、连通性、概览图、热点图和目标页恢复。当前 11 页原理图的活动页查询约 3.4 秒、9 次 EDA API 调用；显式页约 5.4 秒、14 次调用；跨页约 9.4 秒、84 次调用。`功率级` 原生 PNG 6039×6075、2,796,335 字节，旧回退 4096×4120、2,393,664 字节，坐标元数据相同，热点像素映射差异小于 1 像素。Pi Runtime 15 项测试、类型检查、前端生产构建和 `git diff --check` 通过。
+- 待处理：嘉立创 EDA 区域 API 对实图已知图元范围返回空数组，局部几何仍需按页采集后过滤；历史单独导出超时后续未复现但诱因未确认。真实写入及应用后回读仍待 `REQ-012` 恢复 Review 后验证，因此不将 REQ-021 标为完成。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-102
+- 对象：`REQ-022`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：实施中 -> 已完成。记录 PATH 安装、工作区绑定、隔离生命周期和安装器验证，以及实机 Boardx 开发栈启停、重启和外部进程保护结果。
+- 依据：REQ-022 全部验收项完成。实测 CLI 管理的 Tauri/Vite 启动、状态、重启和停止；Pi Runtime 端口保持在线，外部实例保护通过。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-103
+- 对象：`REQ-012`、`DEC-018`、`shared/schematic-review.ts`、`apps/pi-runtime/src/easyeda-schematic.ts`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/hardware-design-graph.ts`、`apps/pi-runtime/src/ngspice.ts`、`src/SchematicReview.tsx`、`.project` 项目记录
+- 变化：恢复原理图 Review；注册独立 `schematic_write`，批准后应用、核验并保存目标图页；工程和库对象管理继续暂停。
+- 依据：用户选择“执行REQ-012，新增写入工具”。
+- 验证：前端构建、Runtime 类型检查、15 项现有测试通过。Pi SDK 新会话和续聊工具检查通过，运行中服务已重载。真实图页网络符号预览后拒绝；模拟通过器件放置、引脚连线、网表核验、保存成功/失败、拒绝、过期及切页保护场景。真实写入与保存待用户批准具体改动后验证。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-104
+- 对象：新增 `REQ-024`（`.project/requirements.md`）、`DEC-019`（`.project/decisions.md`），更新 `.project/project-state.md`
+- 变化：新增已确认需求和已决定方案。设置与 AI 模型服务合并为同一入口并提供分类导航；Tavily 支持密钥配置、实际检索测试、保存、移除和即时生效；停止读取 Tavily API Key 环境配置，不迁移或删除既有 `.env` 值。保留未配置时的公开搜索回退。实施状态为等待 `执行REQ-024`。
+- 依据：用户于 2026-12-12 明确选择“需要测试、需要导航、不保留 env”，并对助手列明的完整范围回复“同意”。本阶段仅登记需求和方案决策。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-105
+- 对象：BUG-003、apps/pi-runtime/src/easyeda-schematic.ts、apps/pi-runtime/src/schematic-query.test.ts、.project/bugs.md、.project/project-state.md
+- 变化：新增 BUG-003 并标记已修复；只读工具将全空或全空白 target 按未指定处理，不完整或类型错误目标返回参数提示；补充最小调用示例和无关字段说明，增加回归测试。
+- 依据：用户报告正确连接仍报工程不一致，诊断确认会话传入空目标后明确要求“修改”。
+- 验证：Runtime 类型检查及 16 项测试通过；当前 Runtime 的真实 HTTP 工具入口对 111 / P1 验证省略、全空、空白和有效目标成功，部分目标提示参数不完整，错误工程仍拒绝。未修改 EDA 设计；占位字段生成来源未确定。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-106
+- 对象：REQ-024、.project/requirements.md、.project/project-state.md、src/App.tsx、src/App.css、src/ResearchSettings.tsx、src/ResearchView.tsx、apps/pi-runtime/src/research-settings.ts、apps/pi-runtime/src/server.ts、README.md
+- 变化：REQ-024 从等待执行变为代码实施完成、部分实测待验。合并设置入口与内部导航，接入 Tavily 本机凭据保存/移除/真实搜索测试接口，按请求获取即时配置，不读取 Tavily API Key 环境变量。保留既有模型与应用设置。后续新增工具、网络与 Jina 范围仅讨论，未实施。
+- 依据：用户明确指令“执行REQ-024”。
+- 验证：前端构建、Runtime 类型检查及既有测试通过；隔离验证覆盖环境变量不启用、重建实例恢复、移除恢复、并发写入、状态脱敏、测试错误脱敏和真实 HTTP 设置接口。浏览器确认模型与 Tavily 设置显示。Lint 通过并报告既有警告。未使用用户密钥发起有效密钥联网测试；桌面窄窗口待实测。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-107
+- 对象：新增 REQ-025、DEC-020，更新 .project/requirements.md、.project/decisions.md、.project/project-state.md
+- 变化：从新增范围讨论转为独立已确认需求，登记 Agent 联网检索工具、Tavily/Jina 配置与来源选择、系统代理 WebView2 DuckDuckGo 和百度/必应中国回退、连通性缓存与网络代理设置。等待执行命令，未实施新增业务代码。
+- 依据：用户先后提出检索与网络能力，在助手列明完整范围并请求确认新增后回复“新增”。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-109
+- 对象：新增 `REQ-026`（`.project/requirements.md`），更新 `.project/project-state.md`
+- 变化：新增已确认需求，定义 Agent 询问用户工具、自由填写/单选/多选、输入框上方问题卡片、逐题修改、最终补充说明和确认后继续当前任务；实施状态为等待 `执行REQ-026`。
+- 依据：用户提出增加类似 Codex 的询问工具并列明交互范围，随后回复“可”确认需求整理结果。本阶段仅登记需求，未实施业务代码。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-108
+- 对象：`REQ-012`、`DEC-018`、新增 `DEC-021`、`.project/requirements.md`、`.project/decisions.md`、`.project/project-state.md`、`shared/schematic-review.ts`、Pi Runtime 的原理图工具、服务注册与 Agent 提示词。
+- 变化：由用户批准后应用改为 `schematic_write` 直接写入、回读核验和保存。关闭 Review 界面、预览及审批入口，保留写入结果回查。工程和库对象管理继续暂停。`DEC-018` 由 `DEC-021` 取代，`REQ-012` 保持实施中。
+- 依据：用户确认取消审批并明确指示“确认并执行REQ-012”。
+- 验证：Runtime 类型检查、16 项既有测试、前端构建和目标文件差异检查通过。运行中的 Runtime 已注册 `schematic_write`，旧审批接口返回 HTTP 409。模拟验证覆盖直接写入、图元核验、保存、结果回查、部分写入、核验失败、保存失败和预检过期。真实 EDA 图页的直接写入及保存仍待验证。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-110
+- 对象：`REQ-026`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：`REQ-026` 保持已确认、等待执行。补充关键规格缺失或冲突时必须先核对资料、询问并等待答复的约束，以及空白 DC/DC 图页不得按猜测规格检索、选型或改图的验收场景。
+- 依据：用户指出 P1 空白不应成为自定降压规格的依据，随后对将该约束加入 `REQ-026` 的建议回复“加”。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-111
+- 对象：新增 `.project/locks.md`、`DEC-022`（`.project/decisions.md`）；根目录 `AGENTS.md`；`.project/README.md`；`.project/project-state.md`
+- 变化：新增 REQ 实施状态锁——实施中 REQ 须在 `locks.md` 登记持有者，锁存续期间其他 agent 不得修改该 REQ 范围内的代码与记录；新增锁记录文件、决策记录、工作流规则、文件用途说明和项目摘要更新
+- 依据：用户于 2026-12-12 要求“增加状态锁，在一个 agent 在开发一个 REQ 功能时不允许其他 agent 操作，写入 md”
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-112
+- 对象：REQ-026、LOCK-001、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：REQ-026 从已确认转为实施中；当前 OpenCode 会话取得独占实施锁 LOCK-001。
+- 依据：用户当前指令明确为“执行REQ-026”；目标需求状态为已确认且无其他活动锁。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-113
+- 对象：REQ-025、LOCK-002、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：REQ-025 由已确认转为实施中并取得 LOCK-002。验收范围新增 WebView2 验证提示、显示窗口、等待用户完成且最长 60 秒、超时后继续回退。
+- 依据：用户执行 `REQ-025` 并补充“所有显示验证的都可以提示用户通过验证并设置超时，如 60s 超时”，确认等待上限为 60 秒。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-114
+- 对象：新增 `REQ-027`（`.project/requirements.md`）；更新 `.project/project-state.md`
+- 变化：新增已确认的独立需求，范围为 Agent 创建/编辑 Footprint 和绘制 Symbol；等待明确执行命令。
+- 依据：用户要求作为新的 REQ 登记，并明确确认创建/编辑封装（Footprint）和绘制器件符号（Symbol）均需支持。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-117
+- 对象：`REQ-026`、`LOCK-001`、`apps/pi-runtime/src/ask-user.ts`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/ask-user.test.ts`、`apps/pi-runtime/src/agent-policy.test.ts`、`src/App.tsx`、`src/ChatQuestion.tsx`、`apps/pi-runtime/package.json`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：REQ-026 从实施中更新为代码实施完成、桌面窄窗口实测待完成；释放 LOCK-001。增加 ask_user 挂起/校验/续跑、取消与断连处理、聊天问题卡片及答案历史记录；Agent 策略要求先澄清缺失规格，不得按空白 EDA 页猜测参数开展依赖工作。
+- 依据：用户当前指令 `执行REQ-026`；实施符合已确认需求范围。
+- 验证：前端生产构建和 Pi Runtime 类型检查通过；Agent 策略及询问工具专项测试 3 项通过，改动文件 Oxlint 无新增诊断，`git diff --check` 通过。全量 Runtime 测试 20 项中 19 项通过，`research.test.ts` 一项国内来源回退断言未通过，报告没有预期验证码原因并超时；与本次询问功能无关。窄窗口真实桌面交互未测。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-115
+- 对象：新增 `REQ-028`（`.project/requirements.md`）；更新 `.project/project-state.md`
+- 变化：新增已确认需求，移除独立资料检索页和工作台导航入口；保留 WebView2 只读诊断能力及聊天中的器件资料查找；说明实施后由 `REQ-028` 取代 `REQ-003` 中保留独立资料检索入口的验收条件。等待 `执行REQ-028`。
+- 依据：用户提出删除独立资料检索页，确认移除页面入口并保留诊断能力，随后回复“好的”确认整理后的范围。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-116
+- 对象：`REQ-028`、`LOCK-003`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：REQ-028 由已确认转为实施中；当前 OpenCode 会话取得独占实施锁 LOCK-003。
+- 依据：用户当前指令明确为 `执行REQ-028`；需求已确认且无该需求的活动锁。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-117
+- 对象：`REQ-028`、`LOCK-003`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：REQ-028 由实施中恢复为已确认；LOCK-003 实施锁已释放。由于 `REQ-025` 的活动锁覆盖联网检索与网络设置共享代码，本次未修改业务代码，实施受阻并等待冲突解除。
+- 依据：实施范围涉及 `src/App.tsx` 与网络设置代码，当前 `LOCK-002` 仍为 `REQ-025` 活动锁；按状态锁规则停止重叠范围写操作。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-118
+- 对象：`REQ-028`、`LOCK-004`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：REQ-028 由已确认转为实施中并取得 LOCK-004；此前阻塞解除。LOCK-002 保持有效且未覆盖。
+- 依据：用户在当前指令中明确裁定“允许你跳过阻塞”，授权本会话在共享代码锁冲突下继续执行 REQ-028。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-119
+- 对象：`REQ-028`、`LOCK-004`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`、`src/App.tsx`、`src/NetworkSettings.tsx`、删除 `src/ResearchView.tsx`
+- 变化：REQ-028 实施中 -> 已完成；释放 LOCK-004。移除工作台独立资料检索导航和页面路由，删除页面组件；将原页面中的立创商城 WebView2 只读诊断按钮和状态移入“设置 > 网络与代理”。聊天器件资料查找保持原状；更新 REQ-003 验收条件以引用 REQ-028 的取代范围。
+- 依据：用户明确执行 `REQ-028`，并裁定本次可越过与 `REQ-025` 共享代码的阻塞；按用户指令保留 `LOCK-002`，未覆盖或释放该锁。
+- 验证：前端 `npm run build` 通过；Pi Runtime `npm run typecheck` 通过；源码导航与路由搜索未发现独立资料检索页引用；定向 `git diff --check` 通过。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-120
+- 对象：新增 `REQ-029`（`.project/requirements.md`）、新增 `DEC-023`（`.project/decisions.md`）；更新 `.project/project-state.md`
+- 变化：新增已确认的 Agent PCB 接口需求，支持 PCB 查询与对象管理、器件放置/移动及走线；确定写入无需 Review 或逐批批准，并须在每次写入后醒目报告目标、实际内容、核验和保存状态。等待明确的 `执行REQ-029` 命令。
+- 依据：用户确认“都先支持”，接受 PCB 写入直接执行，并补充要求“写入了什么需要强提示”。本阶段仅登记需求和决策，未实施业务代码。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-121
+- 对象：`REQ-029`、`LOCK-005`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：REQ-029 由已确认转为实施中；当前 OpenCode 会话取得独占实施锁 LOCK-005。
+- 依据：用户当前指令明确发出 `执行REQ-029`；需求已确认且无其他针对 REQ-029 的活动锁。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-122
+- 对象：`REQ-029`、`LOCK-005`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`、`apps/pi-runtime/src/easyeda-pcb.ts`、`apps/pi-runtime/src/easyeda-cli.ts`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/hardware-design-graph.ts`
+- 变化：新增 pcb_operations 官方 CLI 工具及 Agent 注册和行为约束；完成本阶段部分实现并释放 LOCK-005。支持 PCB 上下文/目录及基础对象读取、PCB 对象管理、器件放置/移动、走线，写入回读和保存状态回报。关联 PCB 删除因官方 SDK 可能连带删除原理图或复用模块而停止执行，故 REQ-029 保持实施中；无活体 EDA 会话测试。
+- 依据：用户明确执行 `REQ-029`；按官方 SDK 定义限定删除行为，避免超范围数据删除。
+- 验证：Pi Runtime 20 项测试通过、Pi Runtime 类型检查通过、根目录生产构建通过、定向 `git diff --check` 通过。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-123
+- 对象：BUG-004、`src-tauri/src/research_search.rs`、`.project/bugs.md`、`.project/project-state.md`
+- 变化：新增 BUG-004 并标记已修复；将搜索互斥锁 guard 的生命周期限制在不跨越 await 的同步词法作用域，并移除未使用的窗口计数递增。
+- 依据：用户报告 boardx-dev 启动器故障，诊断发现 Tauri 开发构建因 `MutexGuard` 跨 await 而无法满足 `Send`；用户随后明确要求“fix it”。
+- 验证：`cargo check --manifest-path src-tauri/Cargo.toml`、`cargo build --manifest-path src-tauri/Cargo.toml` 和定向 `rustfmt --check` 通过。用户提供的 `boardx-dev restart` 结果为退出码 0；随后检查确认记录中的 runner 存活、Vite 已就绪，stderr 无编译错误。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-129
+- 对象：REQ-031、requirements.md、project-state.md
+- 变化：新增 -> 已确认，项目级设计记忆、Agent 和前端、EDA 联动与验证。
+- 依据：用户明确确认上一轮完整范围并指定执行REQ-031。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-130
+- 对象：REQ-031、LOCK-007、requirements.md、locks.md、project-state.md
+- 变化：已确认 -> 实施中，取得独占锁 LOCK-007。
+- 依据：当前用户命令“执行REQ-031”，无冲突锁。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-131
+- 对象：`BUG-006`、`src/LcscSettings.tsx`、`.project/bugs.md`、`.project/project-state.md`
+- 变化：新增并修复商城设置 HTML 响应解析异常；重启旧 Pi Runtime 后，4180 商城设置接口从 HTML 404 恢复为 JSON 200。
+- 依据：用户明确同意修复并重启验证；异常响应及实际设置读取验证通过，组件 Oxlint 与前端构建通过。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-132
+- 对象：`PROP-007`、`.project/proposals.md`、`.project/project-state.md`
+- 变化：新增待确认方案，记录原理图先写后看、普通/YOLO/Sleep 模式、快照恢复及彩框分类。
+- 依据：用户要求登记方案，明确黄色仅用于器件或值的改动，同一对象先删后加须分两次显示。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-133
+- 对象：`BUG-007`、`REQ-029`、`.project/bugs.md`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：登记并修复 PCB 目录、属性回读、复用模块保护及聊天回执故障；`REQ-029` 保持实施中，更新真实 CLI 验证及桌面验收待办。
+- 依据：用户明确要求修复检查中复现的问题并授权真实 EDA 操作；29 项 Pi Runtime 测试、前端生产构建及真实临时 PCB 验证通过。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-134
+- 对象：`PROP-007`、`DEC-025`、`.project/proposals.md`、`.project/decisions.md`、`.project/project-state.md`
+- 变化：`PROP-007` 待确认 -> 已接受；新增 `DEC-025`，记录已选方案。待整理并确认正式需求及验收条件。
+- 依据：用户明确回复“确认方案”。
+- 操作者：OpenCode
+
+### 2026-12-12 | CHANGE-135
+- 对象：`REQ-032`、`PROP-007`、`DEC-025`、`.project/requirements.md`、`.project/proposals.md`、`.project/decisions.md`、`.project/project-state.md`
+- 变化：新增已确认的 `REQ-032`，记录写后彩框、三种模式、快照恢复及验收条件；同步方案、决策关联和项目摘要，等待执行命令。
+- 依据：用户回复“确认需求”，确认上一轮完整验收条件及普通模式核验通过即保存、可保留或撤回的规则。
+- 操作者：OpenCode
+
+### 2026-12-12 23:09 +08:00 | CHANGE-136
+- 对象：REQ-031、LOCK-007、requirements.md、locks.md、project-state.md
+- 变化：REQ-031 保持实施中。写入项目 `.boardx` 版本快照、并发校验、统一工具及界面、资料缓存、EDA 只读导入与绑定查询、PCB 约束检查。结束本轮实施并释放 LOCK-007。
+- 依据：承接 CHANGE-130 的实施授权。35 项 Pi Runtime 测试、类型检查、前端构建及差异检查通过。真实模型新会话返回存储的布局约束，520 px 界面完成批量确认，立创商城资料查找及 8 页 PDF 后台缓存、文字读取通过。真实 CLI 验证空白原理图及 PCB 读取，带器件工程的绑定、焊盘量测和写后核验仍待验收。
+- 操作者：OpenCode Design Memory 当前会话
+
+### 2026-12-12 23:12 +08:00 | CHANGE-137
+- 对象：`REQ-032`、`LOCK-008`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：已确认 -> 实施中，取得独占锁 `LOCK-008`。
+- 依据：用户明确发送 `执行REQ-032`。
+- 操作者：OpenCode REQ-032 当前会话
+
+### 2026-12-12 | CHANGE-138
+- 对象：`REQ-033`、`DEC-026`、`.project/requirements.md`、`.project/decisions.md`、`.project/project-state.md`
+- 变化：新增已确认的 `REQ-033` 和已决定的 `DEC-026`，登记资料查证触发条件、项目资料与原厂资料查找顺序、PDF 本地索引和图文证据传输，以及带出处和适用条件的设计记忆。等待 `执行REQ-033`。
+- 依据：用户批准方案并明确要求记录完整查找和 PDF 使用流程。去耦示例按用户更正记录为 LLM 根据器件用途提出的建议。
+- 操作者：OpenCode
+
+### 2026-12-12 23:14 +08:00 | CHANGE-139
+- 对象：`REQ-033`、`LOCK-009`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：已确认 → 实施中，取得独占锁 `LOCK-009`。
+- 依据：用户明确指令“执行 REQ-033”。
+- 操作者：OpenCode REQ-033 当前会话
+
+### 2026-12-12 23:43 +08:00 | CHANGE-140
+- 对象：`REQ-033`、`LOCK-009`、`.project/requirements.md`、`.project/project-state.md`、`.project/locks.md`
+- 变化：实施中 → 已完成，释放 `LOCK-009`。交付按需查证提示、项目 PDF 本地索引、原文及局部截图工具、带文档版本和工况的结论记录与复核提示。
+- 依据：35 项 Runtime 测试、Runtime 类型检查、前端构建、目标文件 lint 和差异检查通过。隔离工程实测真实模型只改位号时不查料、先查项目缓存、无资料时查商城；真实商城手册的局部截图已在模型请求中确认。自动化覆盖表头和目标行、无文字页面、跨会话复用、工况不匹配及封装变更复核。
+- 操作者：OpenCode REQ-033 当前会话
+
+### 2026-12-13 | CHANGE-143
+- 对象：`REQ-013`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：扩展实施中需求范围，加入用户单独指定仿真内容与目标、Agent 查找并评估器件 SPICE 模型、隔离候选迭代与结果比较；候选写回原理图前须由用户选择并确认。将过时的 Review 引用更新为按当时适用的 `REQ-012` 写入、回读核验和保存流程。扩展范围等待 `执行REQ-013`，未实施代码。
+- 依据：用户于 2026-12-13 确认上述整理范围并要求“登记”。
+- 操作者：OpenCode
+
+### 2026-12-13 01:35 +08:00 | CHANGE-144
+- 对象：`REQ-013`、`LOCK-011`、`.project/locks.md`、`.project/project-state.md`
+- 变化：取得仿真扩展实施锁，需求保持实施中。
+- 依据：用户发出 `执行REQ-013`。现有原理图写入与库编辑实现由其他需求维护，仿真通过现有接口接入。
+- 操作者：OpenCode REQ-013 当前会话
+
+### 2026-12-13 01:53 +08:00 | CHANGE-145
+- 对象：`REQ-013`、`LOCK-011`、`.project/requirements.md`、`.project/project-state.md`、`.project/locks.md`、`README.md`、`apps/pi-runtime/package.json` 和 Runtime 的 ngspice、spice-circuit、spice-models、design-store、design-resources、server、agent-policy、hardware-design-graph 与测试。
+- 变化：仿真扩展已接入，需求保持实施中，释放 `LOCK-011`。增加 Protel2 测试电路、项目和原厂直链模型读取、映射检查、实测指标与隔离候选历史。用户选择并确认后可通过现有写图接口应用 R/C/L 改值。替代型号和完整网表不自动转换为写图操作。
+- 依据：按 `执行REQ-013` 实施。真实图页 Beta 导出为空；通过官方 CLI 只读获取连接和引脚，临时施加 5 V，内置 ngspice 的 OUT 从原图参数 3.401361 V 变为隔离候选 2.5 V，仿真输入哈希前后一致。Runtime 类型检查、41 项测试及差异检查通过。真实原厂联网查模、Beta 成功导出和用户确认后真实写回待验收，未修改用户图页。
+- 操作者：OpenCode REQ-013 当前会话
+
+### 2026-12-13 02:09 +08:00 | CHANGE-146
+- 对象：`REQ-032`、`LOCK-008`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`、`apps/pi-runtime/src/schematic-history.ts`、`apps/pi-runtime/src/easyeda-schematic.ts`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/agent-policy.test.ts` 和相关桌面聊天历史界面。
+- 变化：REQ-032 实施中 → 已完成，释放 `LOCK-008`。对 EDA 异步重排的导线 NET/Relevance zIndex 增加有限规范化，保留其余原生正文冲突检测；原理图快照增加完整行校验。Sleep 提示在规格缺失时停止，不要求交互询问。完成真实 P1 混合写入、网络变更、端点冲突、YOLO、Sleep 成功与失败回滚、普通桌面队列模式传播、预览、标记定位、保留/撤回、项目切换隔离、手工改动保护、历史撤回和指定快照恢复。最后删除测试器件与导线并保存，P1 仅剩原始 drawing frame，零导线和临时标记；正文 SHA-256 与原始备份均为 `545458986bd836b48e12a3c87af701d85dd730f2aed65d2e39fa0f98633ce26b`。
+- 依据：用户当前会话明确发送 `执行REQ-032`。Pi Runtime 类型检查、全量测试及应用构建通过；真实 EDA 原语、Protel2 网表、历史回执及恢复后摘要逐项回读验证。
+- 操作者：OpenCode REQ-032 当前会话
+
+### 2026-12-13 | CHANGE-147
+- 对象：`BUG-008`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/ask-user.ts`、`.project/bugs.md`、`.project/project-state.md`
+- 变化：新增并修复。仅对关键缺项或冲突追问，续聊沿用简化交付范围，复用必要依据并合并记忆写入。
+- 依据：用户明确要求先修复 DC/DC 会话的过度询问和过度设计。类型检查、42 项 Runtime 测试及 6 种提示加载组合通过，真实模型待复测。
+- 操作者：OpenCode 当前会话
+
+### 2026-12-13 | CHANGE-148
+- 对象：`REQ-034`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：新增 `REQ-034`，状态为已确认。登记工具原始返回与模型侧 TOON 表示的范围、回退规则和续聊验收条件，同步更新项目摘要。
+- 依据：用户要求保留工具原始返回，并转换为 TOON 后传给 LLM，在需求说明后明确回复“确认”。
+- 操作者：Codex
+
+### 2026-12-13 02:32:28 +08:00 | CHANGE-149
+- 对象：`REQ-034`、`LOCK-012`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：REQ-034 已确认 → 实施中，取得 LOCK-012。
+- 依据：用户明确发出 `执行REQ-034`。
+- 操作者：Codex `ses_d947ce0e8ffeQFrCYXSvuAbUCv`
+
+### 2026-12-13 02:46 +08:00 | CHANGE-152
+- 对象：`BUG-009`、`apps/pi-runtime/src/easyeda-schematic.ts`、`apps/pi-runtime/src/schematic-history.ts`、`apps/pi-runtime/src/schematic-query.test.ts`、`.project/bugs.md`、`.project/project-state.md`
+- 变化：新增并修复。放置后在单次 EDA 脚本中有界轮询，等待位号和唯一 ID 分配及稳定；继续拒绝无关图纸修改、已分配 ID/位号变化以及超时。
+- 依据：用户明确要求修复。检测到 P1 自动写入 C3/gge7 延迟数秒；类型检查、50 项测试、真实 P1 只读脚本执行和源码前后相同性验证通过。当前 EDA 图纸未由验证改动。
+- 操作者：Codex 当前会话
+
+### 2026-12-13 02:47 +08:00 | CHANGE-153
+- 对象：`BUG-009`、`apps/pi-runtime/src/easyeda-schematic.ts`、`apps/pi-runtime/src/schematic-history.ts`、`apps/pi-runtime/src/schematic-query.test.ts`、`.project/bugs.md`、`.project/project-state.md`
+- 变化：新增并修复。放置后在单次 EDA 脚本中有界轮询，等待位号和唯一 ID 分配及稳定；继续拒绝无关图纸修改、已分配 ID/位号变化以及超时。
+- 依据：用户明确要求修复。检测到 P1 自动写入 C3/gge7 延迟数秒；类型检查、50 项测试、真实 P1 只读脚本执行和源码前后相同性验证通过。当前 EDA 图纸未由验证改动。
+- 操作者：Codex 当前会话
+
+### 2026-12-13 02:39 +08:00 | CHANGE-150
+- 对象：`REQ-034`、`LOCK-012`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/toon-tool-results.ts`、`apps/pi-runtime/src/toon-tool-results.test.ts`、`apps/pi-runtime/package.json`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：REQ-034 实施中 → 已完成，释放 LOCK-012。Pi Runtime 会话的 `convertToLlm` 对工具结果创建 TOON 模型视图，保留会话原始消息和原始文本结果。仅转换可解析的 JSON 对象/数组；图片和普通文本原样保留，重复处理稳定，编解码不等价时回退原文。
+- 依据：用户明确发出 `执行REQ-034`。专项 4 项测试、Runtime 全量 46 项测试、TypeScript 类型检查通过；`git diff --check` 通过。
+- 操作者：Codex `ses_d947ce0e8ffeQFrCYXSvuAbUCv`
+
+### 2026-12-13 02:39:14 +08:00 | CHANGE-151
+- 对象：`REQ-034`、`LOCK-013`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：更正 CHANGE-150 的完成判断，REQ-034 已完成 → 实施中，取得 LOCK-013。
+- 依据：本次 `执行REQ-034` 的验收发现空对象会被模型适配器替换成无输出，JSON 解析可能先丢失数字精度。继续处理原需求的无损回退及续聊验证。
+- 操作者：Codex `ses_d947ce0e8ffeQFrCYXSvuAbUCv`
+
+### 2026-12-13 02:43:52 +08:00 | CHANGE-152
+- 对象：`REQ-034`、`LOCK-013`、`apps/pi-runtime/src/` 下的 `agent-policy.ts`、`server.ts`、`toon-tool-results.ts`、`toon-tool-results.test.ts`，以及 `.project/requirements.md`、`.project/project-state.md`、`.project/locks.md`
+- 变化：REQ-034 实施中 → 已完成，释放 LOCK-013。用 Pi 上下文及压缩前扩展替换首版 `convertToLlm` 包装。空对象及精度损失按块保留原文，内部详情仅保留在原始层。
+- 依据：按 `执行REQ-034` 完成验收。本地拦截 OpenAI 兼容适配器生成的请求并模拟响应，验证工具结果、调用参数、磁盘续聊、压缩和原始回执。Runtime 49 项测试（含 5 项专项测试）及类型检查通过。
+- 操作者：Codex `ses_d947ce0e8ffeQFrCYXSvuAbUCv`

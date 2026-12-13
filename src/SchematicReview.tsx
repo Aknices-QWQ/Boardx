@@ -166,7 +166,11 @@ export default function SchematicReview({ apiBase }: { apiBase: string }) {
           <div><strong>{change.label}</strong>{(change.oldValue !== undefined || change.newValue !== undefined) && <small>{summarizeValue(change.oldValue)} → {summarizeValue(change.newValue)}</small>}{change.warnings?.map(warning => <small className="schematic-review-warning" key={warning}>{warning}</small>)}</div>
         </div>)}</div>
         {review.result && <div className={`schematic-review-result ${review.status === 'applied' ? 'success' : 'warning'}`}><strong>{review.status === 'applied' ? '应用结果' : '需要核对'}</strong><pre>{JSON.stringify(review.result, null, 2)}</pre></div>}
-        {review.status === 'pendingReview' && <footer className="schematic-review-actions"><button className="schematic-review-reject" disabled={busyId === review.reviewId} onClick={() => void decide(review, 'reject')}><X size={14} />拒绝</button><button className="schematic-review-approve" disabled={busyId === review.reviewId} onClick={() => void decide(review, 'approve')}>{busyId === review.reviewId ? <span className="spinner" /> : <Check size={14} />}批准并应用</button></footer>}
+        {review.status === 'pendingReview' && <footer className="schematic-review-actions">
+          {review.kind !== 'management' && <span>核验通过后保存目标图页，包括已有未保存改动。</span>}
+          <button className="schematic-review-reject" disabled={busyId === review.reviewId} onClick={() => void decide(review, 'reject')}><X size={14} />拒绝</button>
+          <button className="schematic-review-approve" disabled={busyId === review.reviewId} onClick={() => void decide(review, 'approve')}>{busyId === review.reviewId ? <span className="spinner" /> : <Check size={14} />}{review.kind === 'management' ? '批准并应用' : '批准、应用并保存'}</button>
+        </footer>}
       </article>)}
     </div>}
   </section>

@@ -1,163 +1,185 @@
-import { spawn } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { Type, type Static } from '@sinclair/typebox'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { getSchematicSimulationNetlist } from './easyeda-schematic.js'
+import { schematicWritesEnabled } from '../../../shared/schematic-review.js'
+import type { createUserQuestionTool } from './ask-user.js'
+import { getSchematicSimulationNetlist, type createSchematicWriteTool } from './easyeda-schematic.js'
+import { DesignStore, digest } from './design-store.js'
+import { simulate, MAX_NETLIST_LENGTH } from './ngspice-engine.js'
+import { benchSchema, hashSchema, buildDeck, readCircuit, type Target } from './spice-circuit.js'
+import { definitions, findModels } from './spice-models.js'
 
-const MAX_NETLIST_LENGTH = 1_000_000
-const MAX_OUTPUT_LENGTH = 24_000
-const SIMULATION_TIMEOUT_MS = 120_000
-
-const simulationParameters = Type.Object({
-  target: Type.Object({ projectUuid: Type.String({ minLength: 1, maxLength: 120 }), sheetId: Type.String({ minLength: 1, maxLength: 120 }) }),
-  baseNetlistHash: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })),
+const short = Type.String({ minLength: 1, maxLength: 120 })
+const parameters = Type.Object({
+  target: Type.Object({ projectUuid: short, sheetId: short }),
+  action: Type.Optional(Type.Union([Type.Literal('inspect'), Type.Literal('find_models'), Type.Literal('run'), Type.Literal('history'), Type.Literal('apply')])),
+  query: Type.Optional(short), source: Type.Optional(Type.String({ maxLength: 2000 })),
+  baseNetlistHash: Type.Optional(hashSchema),
   candidateNetlist: Type.Optional(Type.String({ maxLength: MAX_NETLIST_LENGTH })),
-})
-
-type SimulationInput = Static<typeof simulationParameters>
-
-type ProcessResult = {
-  exitCode: number | null
-  timedOut: boolean
-  output: string
+  bench: Type.Optional(benchSchema),
+  changes: Type.Optional(Type.Record(Type.String(), short, { maxProperties: 50, description: 'Absolute R/C/L values by ref, relative to the schematic (not the previous run).' })),
+  goal: Type.Optional(Type.String({ maxLength: 1000 })),
+  metric: Type.Optional(Type.Object({ name: short, min: Type.Optional(Type.Number()), max: Type.Optional(Type.Number()) },
+    { description: 'Check v(node) for .op or the name of a .meas against bounds in SI units.' })),
+  runId: Type.Optional(short),
+  offset: Type.Optional(Type.Integer({ minimum: 0 })),
+}, { additionalProperties: false })
+type Input = Static<typeof parameters>
+type Write = ReturnType<typeof createSchematicWriteTool>
+type Ask = ReturnType<typeof createUserQuestionTool>['ask']
+type Options = {
+  project?: string; ask?: Ask; write?: Write; read?: typeof readCircuit; exportNetlist?: typeof getSchematicSimulationNetlist
+  onSimulation?: (target: Target) => void
+}
+function response(details: Record<string, unknown>, isError = false) {
+  return { content: [{ type: 'text' as const, text: JSON.stringify(details, null, 2) }], details, isError }
 }
 
-function bundledNgspicePath() {
-  const configuredPath = process.env.BOARDX_NGSPICE_PATH?.trim()
-  if (configuredPath) return configuredPath
-  const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
-  return resolve(projectRoot, 'src-tauri/resources/ngspice/Spice64/bin/ngspice_con.exe')
+function assertBase(actual: string, expected?: string) {
+  if (actual !== expected) throw new Error('原理图已变化或缺少基准哈希，请重新 inspect 或读取仿真网表。')
 }
 
-function validateNetlist(netlist: string) {
-  if (!netlist.trim()) throw new Error('仿真网表为空。')
-  if (netlist.length > MAX_NETLIST_LENGTH) throw new Error('仿真网表超过 1 MB 上限。')
-  if (!/^\s*\.end\s*$/im.test(netlist)) throw new Error('仿真网表缺少 .end 结束指令。')
-
-  for (const [index, line] of netlist.split(/\r?\n/).entries()) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('*')) continue
-    const command = trimmed.replace(/^\./, '').split(/\s+/, 1)[0].toLowerCase()
-    if (['shell', 'source', 'exec', 'system', 'cd', 'setenv', 'load'].includes(command) || trimmed.startsWith('!')) {
-      throw new Error(`仿真网表第 ${index + 1} 行包含不允许的命令“${command}”。`)
-    }
-    if (['write', 'wrdata', 'hardcopy', 'plot', 'gnuplot'].includes(command)) {
-      const outputPath = trimmed.split(/\s+/)[1]?.replace(/^['"]|['"]$/g, '')
-      if (!outputPath || !/^[\w.-]+$/i.test(outputPath) || outputPath === '.' || outputPath === '..') {
-        throw new Error(`仿真网表第 ${index + 1} 行的输出文件必须是临时工作目录中的简单文件名。`)
-      }
-    }
+async function prepare(input: Input, store: DesignStore, options: Options) {
+  const { target, bench, changes = {}, baseNetlistHash, candidateNetlist } = input
+  if (bench) {
+    if (candidateNetlist !== undefined) throw new Error('bench 与完整候选网表不能同时使用。')
+    const circuit = await (options.read ?? readCircuit)(target)
+    assertBase(circuit.netlistHash, baseNetlistHash)
+    const deck = await buildDeck(store, circuit, bench, changes)
+    return { ...deck, projectName: circuit.projectName, sheetName: circuit.sheetName, netlistHash: circuit.netlistHash,
+      candidateNetlist: !!deck.edits.length || !!bench.models?.some(m => m.replacement) }
   }
+  if (Object.keys(changes).length) throw new Error('按位号改值请先 inspect 并提供 bench。')
+  const exported = await (options.exportNetlist ?? getSchematicSimulationNetlist)(target)
+  if (candidateNetlist !== undefined || baseNetlistHash) assertBase(exported.netlistHash, baseNetlistHash)
+  const netlist = candidateNetlist ?? exported.netlist
+  const mappings = definitions(netlist).map(def => ({ ...def, source: candidateNetlist === undefined ? 'EDA Ngspice' : '候选网表，型号与映射待核验' }))
+  return { ...exported, netlist, mappings, edits: [], candidateNetlist: candidateNetlist !== undefined }
 }
 
-function captureOutput(chunks: Buffer[], chunk: Buffer, currentLength: number) {
-  if (currentLength >= MAX_OUTPUT_LENGTH) return currentLength
-  const captured = chunk.subarray(0, MAX_OUTPUT_LENGTH - currentLength)
-  chunks.push(captured)
-  return currentLength + captured.length
+async function run(input: Input, store: DesignStore, options: Options, signal?: AbortSignal) {
+  const { metric, goal, bench, target, changes } = input
+  if (metric && ((metric.min === undefined && metric.max === undefined) || (metric.min ?? -Infinity) > (metric.max ?? Infinity))) throw new Error('请给出有效的指标上下限。')
+  const deck = await prepare(input, store, options)
+  const result = await simulate(deck.netlist, signal)
+  const value = metric && result.metrics[metric.name.toLowerCase()]
+  const missing = !!metric && result.status === 'completed' && value === undefined
+  const met = metric && value !== undefined ? value >= (metric.min ?? -Infinity) && value <= (metric.max ?? Infinity) : undefined
+  const scenario = bench && digest(JSON.stringify([deck.netlistHash, bench.refs, bench.ground, bench.sources, bench.analysis]))
+  return { target, goal, metric, value, met, scenario, bench, changes, ...deck, ...result,
+    status: missing ? 'unavailable' : result.status, error: missing ? `没有取得指标 ${metric.name}。请核对节点或 .meas 名称。` : result.error }
+}
+type Run = Awaited<ReturnType<typeof run>>
+
+async function load(store: DesignStore, target: Target, id: string): Promise<Run> {
+  const record: Run = JSON.parse(await store.simulation(target.sheetId, id))
+  if (record.target.projectUuid !== target.projectUuid || record.target.sheetId !== target.sheetId) throw new Error('仿真记录与目标不匹配。')
+  return record
 }
 
-function runNgspice(executable: string, netlistPath: string, logPath: string, workingDirectory: string, signal?: AbortSignal) {
-  return new Promise<ProcessResult>((resolveResult, reject) => {
-    const stdout: Buffer[] = []
-    const stderr: Buffer[] = []
-    let stdoutLength = 0
-    let stderrLength = 0
-    let timedOut = false
-    const child = spawn(executable, ['-b', '-o', logPath, netlistPath], {
-      cwd: workingDirectory,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const timeout = setTimeout(() => {
-      timedOut = true
-      child.kill()
-    }, SIMULATION_TIMEOUT_MS)
-    const cancel = () => child.kill()
-    signal?.addEventListener('abort', cancel, { once: true })
-    child.stdout.on('data', (chunk: Buffer) => { stdoutLength = captureOutput(stdout, chunk, stdoutLength) })
-    child.stderr.on('data', (chunk: Buffer) => { stderrLength = captureOutput(stderr, chunk, stderrLength) })
-    child.once('error', (error) => {
-      clearTimeout(timeout)
-      signal?.removeEventListener('abort', cancel)
-      reject(error)
-    })
-    child.once('close', (exitCode) => {
-      clearTimeout(timeout)
-      signal?.removeEventListener('abort', cancel)
-      const output = Buffer.concat([...stdout, ...stderr]).toString('utf8')
-      resolveResult({ exitCode, timedOut, output })
-    })
-  })
+async function history(store: DesignStore, target: Target, offset = 0) {
+  const ids = await store.simulationIds(target.sheetId)
+  const rounds = []
+  for (const runId of ids.slice(offset, offset + 10)) {
+    const r = await load(store, target, runId)
+    rounds.push({ runId, status: r.status, error: r.error, scenario: r.scenario, goal: r.goal, metric: r.metric, value: r.value, met: r.met,
+      changes: r.changes, models: r.bench?.models, metrics: r.metrics, candidateNetlist: r.candidateNetlist })
+  }
+  return { total: ids.length, rounds }
 }
 
-function hasSimulationError(output: string) {
-  return /(?:fatal error|error on line|no circuit loaded|no analysis found|aborting simulation|can't open file)/i.test(output)
+async function executeRun(input: Input, store: DesignStore, options: Options, signal?: AbortSignal) {
+  const { netlist, ...summary } = await run(input, store, options, signal)
+  const previous = summary.scenario && summary.status === 'completed' ? (await history(store, input.target)).rounds
+    .find(r => r.status === 'completed' && r.scenario === summary.scenario) : undefined
+  const comparison = previous && { previousRunId: previous.runId, previousChanges: previous.changes, previousModels: previous.models, previousMetrics: previous.metrics,
+    delta: Object.fromEntries(Object.entries(summary.metrics).filter(([key]) => Object.hasOwn(previous.metrics, key))
+      .map(([key, value]) => [key, value - previous.metrics[key]])) }
+  const record = { comparison, ...summary, at: new Date().toISOString(), applied: false }
+  const runId = await store.saveSimulation(input.target.sheetId, JSON.stringify({ ...record, netlist }))
+  return response({ runId, ...record }, summary.status !== 'completed')
 }
 
-function resultToolResponse(result: Record<string, unknown>, isError: boolean) {
+async function confirmCandidate(store: DesignStore, input: Input, options: Options, signal?: AbortSignal) {
+  const { target, runId } = input
+  if (!runId || !options.ask || !options.write || !schematicWritesEnabled) throw new Error('请选择已运行候选，并在可交互的聊天中确认写回。')
+  const record = await load(store, target, runId)
+  if (record.status !== 'completed' || !record.bench || !record.edits.length || record.bench.models?.some(m => m.replacement)) {
+    throw new Error('仅支持已成功仿真的 bench 改值候选写回。替代型号或完整网表不能直接转成原理图改动。')
+  }
+  const label = record.edits.map(e => `${e.ref}: ${e.before} → ${e.value}`).join('，')
+  const choice = `选择候选 ${runId.slice(-12)}`
+  const title = `${record.projectName} / ${record.sheetName}：${label}${record.metric ? `（${record.metric.name}=${record.value}，${record.met ? '达标' : '未达标'}）` : ''}`
+  if (title.length > 240) throw new Error('无法完整展示候选差异，请缩小单轮改动范围。')
+  const answer = await options.ask([
+    { title, type: 'single', options: [choice, '不选择'] },
+    { title: `确认将候选 ${runId.slice(-12)} 的上述改值写入原理图、核验并保存？测试源和负载不写入。`, type: 'single', options: ['确认写入', '仅保留仿真结果'] },
+  ], signal)
+  const selected = answer?.answers.map(({ answer }) => typeof answer === 'object' ? answer.selected[0] : undefined)
+  if (signal?.aborted || selected?.[0] !== choice || selected[1] !== '确认写入' || answer?.supplement.trim()) return
+  const rebuilt = await prepare({ target, bench: record.bench, changes: record.changes, baseNetlistHash: record.netlistHash }, store, options)
+  if (rebuilt.netlist !== record.netlist || JSON.stringify(rebuilt.edits) !== JSON.stringify(record.edits)) throw new Error('候选或模型已变化，请重新仿真。')
+  signal?.throwIfAborted()
+  return { target, operations: rebuilt.edits.map(e => ({ type: 'modifyObject' as const, objectType: 'component' as const, objectId: e.id, patch: { value: e.value } })) }
+}
+
+export function createNgspiceTool(options: Options = {}): ToolDefinition<typeof parameters> {
   return {
-    content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],
-    details: result,
-    isError,
-  }
-}
-
-async function simulate(input: SimulationInput, signal?: AbortSignal) {
-  if (signal?.aborted) throw new Error('仿真请求已取消。')
-  const exported = await getSchematicSimulationNetlist(input.target)
-  if (input.candidateNetlist && input.baseNetlistHash !== exported.netlistHash) {
-    throw new Error('原理图仿真网表已变化。请重新读取仿真网表，再生成候选版本。')
-  }
-  const netlist = input.candidateNetlist ?? exported.netlist
-  validateNetlist(netlist)
-
-  const executable = bundledNgspicePath()
-  const workingDirectory = await mkdtemp(join(tmpdir(), 'boardx-ngspice-'))
-  const netlistPath = join(workingDirectory, 'simulation.cir')
-  const logPath = join(workingDirectory, 'simulation.log')
-  try {
-    await writeFile(netlistPath, netlist, 'utf8')
-    const processResult = await runNgspice(executable, netlistPath, logPath, workingDirectory, signal)
-    const log = await readFile(logPath, 'utf8').catch(() => '')
-    const output = [processResult.output, log].filter(Boolean).join('\n').trim()
-    const hasAnalysisOutput = /doing analysis|no\. of data rows/i.test(output)
-    const failed = processResult.exitCode !== 0 || processResult.timedOut || signal?.aborted === true || hasSimulationError(output) || !hasAnalysisOutput
-    return {
-      status: failed ? 'failed' : 'completed',
-      engine: 'ngspice 47',
-      projectName: exported.projectName,
-      sheetName: exported.sheetName,
-      netlistHash: exported.netlistHash,
-      candidateNetlist: Boolean(input.candidateNetlist),
-      exitCode: processResult.exitCode,
-      timedOut: processResult.timedOut,
-      cancelled: signal?.aborted === true,
-      error: hasAnalysisOutput ? undefined : 'ngspice 没有返回已执行分析的数据。',
-      output: output.slice(0, MAX_OUTPUT_LENGTH),
-    }
-  } finally {
-    await rm(workingDirectory, { recursive: true, force: true }).catch(() => undefined)
-  }
-}
-
-export function createNgspiceTool(): ToolDefinition<typeof simulationParameters> {
-  return {
-    name: 'ngspice_simulate',
-    label: 'ngspice simulation',
-    description: 'Export the current Boardx schematic as an ngspice netlist and run it with the engine bundled with Boardx. For a candidate, first read the simulation netlist with schematic_operations and pass its hash with the candidate text. Candidate runs do not edit the schematic.',
-    promptSnippet: 'Use ngspice_simulate only when simulation is warranted. First read the target schematic context and its Ngspice simulation netlist. Mature circuits copied unchanged from datasheets or trusted sources can skip simulation. For a requested improvement without a mature reference, iterate candidate netlists through ngspice_simulate, compare actual results with the user goals, and submit any selected schematic edit through schematic_operations Review.',
-    parameters: simulationParameters,
-    execute: async (_toolCallId, input, signal) => {
+    name: 'ngspice_simulate', label: '原理图仿真', parameters, executionMode: 'sequential',
+    description: 'inspect reads page parts/pins/netlistHash from Protel2. find_models searches project SPICE by query or checks source (relative file or public direct URL). run with inspect baseNetlistHash, bench, goal, metric and optional changes. Repeat with the same bench to compare. Without bench, run uses EDA Ngspice export or candidateNetlist with export hash. history lists rounds or retrieves runId. apply with runId asks the user to select and confirm a successful bench value candidate before writing.',
+    promptSnippet: 'Explicit simulation requests always take priority. Use ngspice_simulate inspect, find_models and run independently of design workflow. Iterate isolated changes against actual metrics. Never write simulation candidates via direct schematic_write. Only apply with runId when requested; cancellation ends writeback.',
+    async execute(id, input, signal, update, context) {
       try {
-        const result = await simulate(input, signal)
-        return resultToolResponse(result, result.status !== 'completed')
+        signal?.throwIfAborted()
+        const { target, action = 'run' } = input
+        if (!target.projectUuid.trim() || !target.sheetId.trim() || (options.project && options.project !== target.projectUuid)) throw new Error('请指定当前项目的真实工程和图页 ID。')
+        const store = new DesignStore(context.cwd, target.projectUuid)
+        options.onSimulation?.(target)
+        if (action === 'inspect') return response({ status: 'inspected', ...await (options.read ?? readCircuit)(target),
+          note: 'node 是仿真节点，net 是原图网络；无 net 表示未连接。明确选择 ground，并为未连接端提供测试边界。理想 R/C/L 默认按图面值，其他器件需核对模型。' })
+        if (action === 'find_models') {
+          const result = await findModels(store, input.query, input.source, signal)
+          return response(result, result.status === 'unavailable')
+        }
+        if (action === 'history') {
+          if (!input.runId) return response(await history(store, target, input.offset))
+          const { netlist, ...record } = await load(store, target, input.runId)
+          return response({ runId: input.runId, ...record, netlist: netlist.slice(0, 16000), netlistTruncated: netlist.length > 16000 })
+        }
+        if (action === 'apply') {
+          const write = await confirmCandidate(store, input, options, signal)
+          if (!write) return response({ status: 'cancelled', applied: false, reason: '用户未明确选择并确认，或补充了新条件。请停止写回。' })
+          return await options.write!.execute(id, write, signal, update, context)
+        }
+        return await executeRun(input, store, options, signal)
       } catch (error) {
-        return resultToolResponse({ status: 'failed', error: error instanceof Error ? error.message : 'ngspice 仿真失败。' }, true)
+        return response({ status: signal?.aborted ? 'cancelled' : 'failed', error: error instanceof Error ? error.message : '仿真请求失败。' }, true)
       }
     },
   }
+}
+
+// A later turn can reference an earlier candidate without calling history first.
+function repeatsCandidate([, input, , , context]: Parameters<Write['execute']>) {
+  const edits = input.operations.flatMap(op => op.type === 'modifyObject' && op.objectType === 'component' && typeof op.patch.value === 'string'
+    ? [{ id: op.objectId, value: op.patch.value }] : [])
+  if (!edits.length) return false
+  return context?.sessionManager?.getBranch().some(entry => {
+    if (entry.type !== 'message' || entry.message.role !== 'toolResult' || entry.message.toolName !== 'ngspice_simulate') return false
+    const record = entry.message.details as Partial<Run> | undefined
+    return record?.target?.projectUuid === input.target.projectUuid && record.target.sheetId === input.target.sheetId &&
+      Array.isArray(record.edits) && record.edits.some(e => edits.some(op => op.id === e.id && op.value === e.value))
+  })
+}
+
+// Each chat reply has its own tools. Only the confirmation path gets the original
+// writer, including its existing project constraints, snapshots and verification.
+export function simulationSession(writer: Write, ask?: Ask, project?: string) {
+  const simulated = new Set<string>()
+  const key = (target: Target) => JSON.stringify([target.projectUuid, target.sheetId])
+  const simulation = createNgspiceTool({ ask, project, write: writer, onSimulation: target => simulated.add(key(target)) })
+  const write: Write = { ...writer, executionMode: 'sequential', execute: async (...args) => {
+    if (simulated.has(key(args[1].target)) || repeatsCandidate(args)) return response({ notWritten: true, error: '当前改动涉及仿真。请使用 ngspice_simulate apply 指定候选并等待用户选择和确认。' }, true)
+    return writer.execute(...args)
+  } }
+  return { simulation, write }
 }

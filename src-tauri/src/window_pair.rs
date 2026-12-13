@@ -34,6 +34,28 @@ pub fn is_linked() -> bool {
     LINKED.load(Ordering::Relaxed)
 }
 
+pub fn research_proxy_state() -> Result<serde_json::Value, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) } == 0 {
+        return Err("无法读取 Windows 系统代理设置。".into());
+    }
+    let proxy = unsafe { wide_pointer_to_string(config.lpszProxy) };
+    let pac = unsafe { wide_pointer_to_string(config.lpszAutoConfigUrl) };
+    let bypass = unsafe { wide_pointer_to_string(config.lpszProxyBypass) };
+    let auto_detect = config.fAutoDetect != 0;
+    unsafe {
+        free_global(config.lpszProxy);
+        free_global(config.lpszAutoConfigUrl);
+        free_global(config.lpszProxyBypass);
+    }
+    let enabled = proxy.is_some() || pac.is_some() || auto_detect;
+    let mut hash = DefaultHasher::new();
+    (proxy, pac, bypass, auto_detect).hash(&mut hash);
+    Ok(serde_json::json!({"revision": format!("{:x}", hash.finish()), "enabled": enabled}))
+}
+
 pub fn resolve_system_proxy_for_url(value: &str) -> Result<Option<String>, String> {
     let url = Url::parse(value).map_err(|_| "请输入有效的模型服务 URL。".to_string())?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {

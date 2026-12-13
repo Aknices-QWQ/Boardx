@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "pi-runtime": "npm --prefix apps/pi-runtime run dev",
+    "dev:install-cli": "powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/Install-Boardx-Dev.ps1",
     "build:easyeda-extension": "npm --prefix apps/easyeda-l2-extension run build",
     "temporal-worker": "cargo run --manifest-path apps/temporal-worker/Cargo.toml",
     "dev:stack": "npm run dev"

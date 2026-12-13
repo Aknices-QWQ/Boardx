@@ -10,4 +10,5 @@ src-tauri/target/
 target/
 *.log
 .DS_Store
+.boardx/
 Thumbs.db

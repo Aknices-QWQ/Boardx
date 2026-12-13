@@ -1,0 +1,6 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // 工作区记忆迁移登记：原 Codex 记忆载体为根目录 AGENTS.md 与 .agents/skills/。
+  // OpenCode V2 原生加载 AGENTS.md 与 .opencode/skills/，此处显式登记指令来源。
+  "instructions": ["AGENTS.md"]
+}

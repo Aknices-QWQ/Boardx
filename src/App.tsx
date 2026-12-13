@@ -22,7 +22,6 @@ import {
   PanelLeft,
   Plus,
   FolderOpen,
-  Search,
   Send,
   Settings2,
   ShieldCheck,
@@ -33,9 +32,18 @@ import {
   Zap,
 } from 'lucide-react'
 import './App.css'
-import ResearchView from './ResearchView'
 import ModelSettings from './ModelSettings'
+import ResearchSettings from './ResearchSettings'
+import LcscSettings from './LcscSettings'
+import NetworkSettings from './NetworkSettings'
+import { useResearchBrowser } from './research-browser'
 import SchematicReview from './SchematicReview'
+import DesignMemory from './DesignMemory'
+import { schematicReviewEnabled } from '../shared/schematic-review'
+import { readChatImage, saveChatImage } from './chat-image-store'
+import { ChatQuestion, QuestionAnswerSummary } from './ChatQuestion'
+import { maxQuestionAnswerLength, maxQuestionSupplementLength, questionAnswerText, questionSupplementPrompt, type UserQuestionAnswer, type UserQuestionRequest, type UserQuestionResponse, type UserQuestionResult } from '../shared/user-question'
+import type { DrawingMode, SheetReceipt } from '../shared/schematic-history.js'
 import { createEasyedaProject, getCurrentEasyedaProject, openEasyedaProject } from './easyeda-bridge'
 import { createProject, createSession, readActiveProjectId, readActiveSessionId, readProjects, saveActiveProjectId, saveActiveSessionId, saveProjects, type BoardxProject, type ChatTimelineItem, type DesignSession, type DesignStages, type Run, type ToolActivity } from './project-store'
 type CommandRequest = { id: string; program: string; args: string[]; cwd: string; workspacePath: string; timeoutMs: number; createdAt: number }
@@ -49,11 +57,21 @@ type TaskStreamEvent =
   | { type: 'tool_start'; activity: ToolActivity }
   | { type: 'tool_update'; id: string; result: string }
   | { type: 'tool_end'; activity: ToolActivity }
+  | { type: 'model_image'; activityId: string; mimeType?: string; data?: string }
+  | { type: 'user_question'; request: UserQuestionRequest }
+  | ({ type: 'user_question_closed'; id: string } & ({ status: 'answered'; result: UserQuestionResult } | { status: 'cancelled' }))
   | { type: 'done'; text: string; workspace: string; stopped?: boolean; stages?: DesignStages }
   | { type: 'error'; error: string }
 type LiveTask = { text: string; activities: ToolActivity[]; timeline: ChatTimelineItem[] }
-type QueuedMessage = { id: string; text: string }
+type QueuedMessage = { id: string; text: string; drawingMode: DrawingMode }
 type MessageQueue = { messages: QueuedMessage[]; paused: boolean }
+type QuestionDraft = {
+  request: UserQuestionRequest
+  step: number
+  answers: UserQuestionAnswer[]
+  supplement: string
+  submitting: boolean
+}
 type ChatReply = LiveTask & {
   id: string
   sessionId: string
@@ -62,6 +80,7 @@ type ChatReply = LiveTask & {
   ready: boolean
   stopRequested: boolean
   insertion?: string
+  question?: QuestionDraft
 }
 
 const API_BASE = import.meta.env.VITE_AGENT_API ?? 'http://127.0.0.1:4180'
@@ -70,6 +89,7 @@ const fontScaleStorageKey = 'boardx-ui-font-scale'
 const minimumFontScale = 80
 const maximumFontScale = 150
 const fontScaleStep = 5
+const drawingLabels = { normal: '普通', yolo: 'YOLO', sleep: 'Sleep' }
 
 const stages = [
   { label: '需求分析', detail: 'Pi Runtime', icon: Bot, state: 'ready' },
@@ -100,25 +120,115 @@ function App() {
   const [projectBusy, setProjectBusy] = useState(false)
   const [projectError, setProjectError] = useState('')
   const [activeView, setActiveView] = useState('工作台')
+  const [settingsCategory, setSettingsCategory] = useState('ai')
+  useResearchBrowser(API_BASE)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [fontScale, setFontScale] = useState(readStoredFontScale)
   const [error, setError] = useState('')
   const [accessNotice, setAccessNotice] = useState('')
+  const [researchVerification, setResearchVerification] = useState<{ commandId: string; service: string; query: string }>()
   const [lcscLoginMessage, setLcscLoginMessage] = useState('')
   const [lcscLoginBusy, setLcscLoginBusy] = useState(false)
   const [pendingCommands, setPendingCommands] = useState<CommandRequest[]>([])
   const [resolvingCommandId, setResolvingCommandId] = useState('')
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>(readStoredApprovalMode)
+  const [sheetHistory, setSheetHistory] = useState<SheetReceipt[]>([])
+  const [sheetHistoryOpen, setSheetHistoryOpen] = useState(false)
+  const [historyImage, setHistoryImage] = useState<{ id: string; image: string }>()
+  const [historyBusy, setHistoryBusy] = useState(false)
+  const [historyNotice, setHistoryNotice] = useState('')
+  const [finishedInspection, setFinishedInspection] = useState<string>()
+  const [historyRevision, setHistoryRevision] = useState(0)
+  const historyScope = useRef(0)
   const resolvingCommandRef = useRef(false)
   const initialProjectOpenedRef = useRef(false)
   const chatMessagesRef = useRef<HTMLDivElement>(null)
   const activeProject = projects.find((project) => project.id === activeProjectId) ?? projects[0]
+  const drawingMode = activeProject?.drawingMode ?? 'normal'
   const activeSession = activeProject?.sessions.find((session) => session.id === activeSessionId) ?? activeProject?.sessions[0]
   const runs = activeSession?.runs ?? []
   const prompt = activeSession ? drafts[activeSession.id] ?? '' : ''
   const queue = activeSession ? queues[activeSession.id] : undefined
   const liveReply = activeReply?.sessionId === activeSession?.id ? activeReply : null
+  const questionDraft = liveReply?.question
+  const question = questionDraft?.request.questions[questionDraft.step]
+  const currentAnswer = questionDraft?.answers[questionDraft.step]
+  const questionBusy = Boolean(questionDraft?.submitting || liveReply?.stopRequested)
+  const canAdvanceQuestion = !questionBusy && (!question || (typeof currentAnswer === 'string'
+    ? Boolean(currentAnswer.trim()) && currentAnswer.length <= maxQuestionAnswerLength
+    : Boolean(currentAnswer && (currentAnswer.other !== undefined ? currentAnswer.other.trim() && currentAnswer.other.length <= maxQuestionAnswerLength : currentAnswer.selected.length))))
   const otherReplyRunning = Boolean(activeReply && !liveReply)
+
+  useLayoutEffect(() => {
+    historyScope.current++
+    setHistoryBusy(false)
+    setHistoryImage(undefined)
+    setHistoryNotice('')
+    setSheetHistory([])
+    setSheetHistoryOpen(false)
+    setFinishedInspection(undefined)
+  }, [activeProject?.id, activeProject?.edaProjectUuid])
+
+  useEffect(() => {
+    if (!activeProject?.workspacePath || !activeProject.edaProjectUuid) return
+    const controller = new AbortController()
+    void fetch(`${API_BASE}/api/schematic-history`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal, body: JSON.stringify({ action: 'list', workspacePath: activeProject.workspacePath, edaProjectUuid: activeProject.edaProjectUuid }) })
+      .then(response => response.json() as Promise<{ items?: SheetReceipt[]; error?: string }>)
+      .then(result => {
+        if (controller.signal.aborted) return
+        if (result.items) setSheetHistory(result.items)
+        else if (sheetHistoryOpen) setHistoryNotice(result.error ?? '历史读取失败。')
+      }).catch(() => { if (!controller.signal.aborted && sheetHistoryOpen) setHistoryNotice('原理图历史暂时不可用。') })
+    return () => controller.abort()
+  }, [activeProject?.id, activeProject?.workspacePath, activeProject?.edaProjectUuid, sheetHistoryOpen, historyRevision, activeReply?.id])
+
+  async function actOnSheet(receipt: SheetReceipt, action: 'before' | 'locate' | 'keep' | 'undo' | 'restore', index?: number) {
+    if (!activeProject?.workspacePath || historyBusy || receipt.target.projectUuid !== activeProject.edaProjectUuid) return
+    const scope = historyScope.current
+    setHistoryNotice('')
+    setHistoryBusy(true)
+    try {
+      const response = await fetch(`${API_BASE}/api/schematic-history`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, workspacePath: activeProject.workspacePath, edaProjectUuid: activeProject.edaProjectUuid, id: receipt.id, index }) })
+      const result = await response.json() as { error?: string; image?: string; receipt?: SheetReceipt }
+      if (scope !== historyScope.current) return
+      if (!response.ok) throw new Error(result.error ?? '无法执行原理图操作。')
+      if (action === 'before' && result.image) setHistoryImage({ id: receipt.id, image: result.image })
+      if (action === 'keep' || action === 'locate') setFinishedInspection(action === 'keep' ? receipt.id : undefined)
+      if (result.receipt) {
+        const restored = result.receipt
+        setSheetHistory(current => [restored, ...current.filter(item => item.id !== restored.id)])
+        setHistoryNotice(`${restored.sheetName} 恢复操作 · ${receiptStatus(restored)} ${restored.warning ?? ''}`)
+        setSheetHistoryOpen(true)
+        setHistoryRevision(n => n + 1)
+      }
+    } catch (cause) { if (scope === historyScope.current) setHistoryNotice(cause instanceof Error ? cause.message : '原理图操作失败。') }
+    finally { if (scope === historyScope.current) setHistoryBusy(false) }
+  }
+
+  function receiptCard(r: SheetReceipt, inHistory = false) {
+    const latest = sheetHistory.find(item => item.target.sheetId === r.target.sheetId)
+    const canUndo = !latest || latest.id === r.id || latest.createdAt < r.createdAt
+    return <section className="sheet-receipt" key={r.id}>
+      <header><strong>{r.sheetName} · {r.restoreOf ? '恢复图页' : drawingLabels[r.mode]}</strong><time>{new Date(r.createdAt).toLocaleString()}</time></header>
+      <div className={r.saved ? 'sheet-success' : 'sheet-warning'}>{receiptStatus(r)}</div>
+      {r.warning && <div className="sheet-warning">{r.warning}</div>}
+      <div className="sheet-actions">{r.marks.map((mark, index) => <button key={index} className={mark.kind} disabled={historyBusy} onClick={() => void actOnSheet(r, 'locate', index)}>
+        <i />定位 · {{ added: '新增', removed: '删除', changed: '修改' }[mark.kind]} {mark.label}
+      </button>)}</div>
+      <div className="sheet-actions">
+        <button disabled={historyBusy} onClick={() => void actOnSheet(r, 'before')}>查看修改前</button>
+        {finishedInspection === r.id ? <span>已结束查看</span> : <button disabled={historyBusy} onClick={() => void actOnSheet(r, 'keep')}>{r.saved && canUndo && r.mode === 'normal' ? '保留本次改动' : '清除彩框'}</button>}
+        {canUndo && <button disabled={historyBusy || !!activeReply} onClick={() => void actOnSheet(r, 'undo')}>撤回本次改动</button>}
+        {inHistory && !canUndo && <button disabled={historyBusy || !!activeReply} onClick={() => void actOnSheet(r, 'restore')}>恢复到此批之前</button>}
+      </div>
+    </section>
+  }
+
+  function sheetResults(activities?: ToolActivity[]) {
+    return activities?.map(a => a.sheetReceipt ? receiptCard(a.sheetReceipt) : a.sheetError && <div className="sheet-warning" key={a.id}>原理图写入失败 · {a.sheetError}</div>)
+  }
 
   useLayoutEffect(() => {
     document.documentElement.style.setProperty('--ui-font-scale', String(fontScale / 100))
@@ -190,6 +300,34 @@ function App() {
       cancelled = true
       unlisten?.()
     }
+  }, [])
+
+  useEffect(() => {
+    let unlistenRequired: (() => void) | undefined
+    let unlistenEnded: (() => void) | undefined
+    let cancelled = false
+    void listen<{ commandId: string; service: string; query: string }>('research-verification-required', event => {
+      setResearchVerification(event.payload)
+      setAccessNotice('')
+    }).then(dispose => { if (cancelled) dispose(); else unlistenRequired = dispose })
+    void listen<{ commandId: string }>('research-verification-ended', event => {
+      setResearchVerification(current => current?.commandId === event.payload.commandId ? undefined : current)
+    }).then(dispose => { if (cancelled) dispose(); else unlistenEnded = dispose })
+    return () => { cancelled = true; unlistenRequired?.(); unlistenEnded?.() }
+  }, [])
+
+  useEffect(() => {
+    let unlistenRequired: (() => void) | undefined
+    let unlistenEnded: (() => void) | undefined
+    let cancelled = false
+    void listen<{ commandId: string; service: string; query: string }>('research-verification-required', event => {
+      setResearchVerification(event.payload)
+      setAccessNotice('')
+    }).then(dispose => { if (cancelled) dispose(); else unlistenRequired = dispose })
+    void listen<{ commandId: string }>('research-verification-ended', event => {
+      setResearchVerification(current => current?.commandId === event.payload.commandId ? undefined : current)
+    }).then(dispose => { if (cancelled) dispose(); else unlistenEnded = dispose })
+    return () => { cancelled = true; unlistenRequired?.(); unlistenEnded?.() }
   }, [])
 
   useEffect(() => {
@@ -311,12 +449,17 @@ function App() {
     let active = true
     let polling = false
     let timer = 0
+    let webViewEnabled = false
 
     async function pollBrowserCommand() {
       if (!active || polling) return
       polling = true
       let delay = 300
       try {
+        if (!webViewEnabled) {
+          delay = 1_500
+          return
+        }
         const response = await fetch(`${API_BASE}/api/selection/lcsc/commands`)
         if (response.ok) {
           const body = await response.json() as { command?: { id: string; method: string; params: Record<string, unknown> } | null }
@@ -347,6 +490,14 @@ function App() {
 
     async function pollLoginStatus() {
       try {
+        const settingsResponse = await fetch(`${API_BASE}/api/lcsc/settings`)
+        if (!settingsResponse.ok) return
+        const settings = await settingsResponse.json() as { webViewEnabled?: boolean }
+        webViewEnabled = settings.webViewEnabled === true
+        if (!settings.webViewEnabled) {
+          if (active) setLcscLoginMessage('')
+          return
+        }
         const response = await fetch(`${API_BASE}/api/selection/lcsc/login-status`)
         if (!response.ok) return
         const body = await response.json() as { required: boolean; message: string }
@@ -406,14 +557,14 @@ function App() {
     if (!text || !activeProject || !activeSession) return
     const sessionId = activeSession.id
     const currentReply = replyRef.current
-    if (currentReply && currentReply.sessionId !== sessionId) return
+    if (currentReply && (currentReply.sessionId !== sessionId || currentReply.question)) return
     if (text.length > 16000) {
       setError('消息不能超过 16000 个字符。')
       return
     }
     changeDraft(sessionId, (current) => current === value ? '' : current)
     setError('')
-    const message = { id: crypto.randomUUID(), text }
+    const message = { id: crypto.randomUUID(), text, drawingMode }
     if (currentReply) {
       changeQueue(sessionId, (current) => ({
         messages: [...current.messages, message],
@@ -421,6 +572,52 @@ function App() {
       }))
     } else {
       void sendMessage(activeProject, activeSession, message)
+    }
+  }
+
+  function changeQuestion(update: (draft: QuestionDraft) => QuestionDraft) {
+    const reply = replyRef.current
+    if (!reply?.question || !questionDraft || reply.question.request.id !== questionDraft.request.id || reply.stopRequested || reply.question.submitting) return
+    reply.question = update(reply.question)
+    publishReply(reply)
+  }
+
+  function changeQuestionAnswer(answer: UserQuestionAnswer) {
+    changeQuestion((draft) => ({ ...draft, answers: draft.answers.map((current, index) => index === draft.step ? answer : current) }))
+  }
+
+  function submitComposer() {
+    if (!questionDraft) {
+      submitMessage()
+      return
+    }
+    if (!canAdvanceQuestion) return
+    if (question) changeQuestion((draft) => ({ ...draft, step: draft.step + 1 }))
+    else void resolveQuestion({ answers: questionDraft.answers, supplement: questionDraft.supplement })
+  }
+
+  async function resolveQuestion(value: UserQuestionResponse | { cancelled: true }) {
+    const reply = replyRef.current
+    const draft = reply?.question
+    if (!reply || !draft || draft.request.id !== questionDraft?.request.id || draft.submitting || reply.stopRequested) return
+    reply.question = { ...draft, submitting: true }
+    publishReply(reply)
+    setError('')
+    try {
+      const response = await fetch(`${API_BASE}/api/chat/replies/${reply.id}/questions/${draft.request.id}/resolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(value),
+      })
+      if (!response.ok) {
+        const body = await response.json() as { error?: string }
+        throw new Error(body.error ?? '提交询问失败。')
+      }
+    } catch (cause) {
+      if (replyRef.current !== reply || reply.question?.request.id !== draft.request.id) return
+      reply.question = { ...draft, submitting: false }
+      publishReply(reply)
+      setError(cause instanceof Error ? cause.message : '提交询问失败。')
     }
   }
 
@@ -469,7 +666,7 @@ function App() {
   async function insertMessage() {
     const reply = replyRef.current
     const text = prompt.trim()
-    if (!text || !reply?.ready || reply.sessionId !== activeSession?.id || reply.insertion || reply.stopRequested) return
+    if (!text || !reply?.ready || reply.sessionId !== activeSession?.id || reply.insertion || reply.stopRequested || reply.question) return
     if (text.length > 16000) {
       setError('消息不能超过 16000 个字符。')
       return
@@ -508,6 +705,7 @@ function App() {
 
     let status: 'stopped' | 'failed' | undefined
     let workspacePath = project.workspacePath
+    const imageWrites: Promise<void>[] = []
     try {
       workspacePath ??= await invoke<string>('prepare_project_workspace', { projectName: project.name })
       if (!project.workspacePath) {
@@ -520,8 +718,8 @@ function App() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            prompt: reply.prompt, workspacePath, conversationId: session.id, replyId: reply.id,
-            previousConversation: previousConversationText(session.runs),
+            prompt: reply.prompt, workspacePath, edaProjectUuid: project.edaProjectUuid, conversationId: session.id, replyId: reply.id,
+            previousConversation: previousConversationText(session.runs), drawingMode: message.drawingMode,
           }),
         })
         const result = await consumeTaskStream(response, (event) => {
@@ -530,6 +728,19 @@ function App() {
             if (reply.stopRequested) void stopRuntimeReply(reply)
           }
           if (event.type === 'agent_ready') reply.ready = true
+          if (event.type === 'user_question') {
+            reply.question = {
+              request: event.request,
+              step: 0,
+              answers: event.request.questions.map((item) => item.type === 'text' ? '' : { selected: [] }),
+              supplement: '',
+              submitting: false,
+            }
+          }
+          if (event.type === 'user_question_closed') {
+            if (reply.question?.request.id === event.id) reply.question = undefined
+            if (event.status === 'answered') reply.timeline.push({ type: 'question_answer', questionId: event.id, result: event.result })
+          }
           if (event.type === 'inserted') {
             reply.insertion = undefined
             reply.timeline.push({ type: 'user', content: event.text })
@@ -541,6 +752,7 @@ function App() {
             else reply.timeline.push({ type: 'text', content: event.delta })
           }
           if (event.type === 'tool_start' || event.type === 'tool_end') {
+            if (event.activity.sheetReceipt) setHistoryRevision(n => n + 1)
             const index = reply.activities.findIndex((item) => item.id === event.activity.id)
             if (index === -1) {
               reply.activities.push(event.activity)
@@ -550,6 +762,18 @@ function App() {
           if (event.type === 'tool_update') {
             const index = reply.activities.findIndex((item) => item.id === event.id)
             if (index !== -1) reply.activities[index] = { ...reply.activities[index], result: event.result }
+          }
+          if (event.type === 'model_image') {
+            const image: Extract<ChatTimelineItem, { type: 'image' }> = { type: 'image', activityId: event.activityId }
+            if (event.mimeType && event.data) {
+              const imageId = crypto.randomUUID()
+              image.imageId = imageId
+              imageWrites.push(saveChatImage(imageId, event.mimeType, event.data).catch(() => {
+                image.imageId = undefined
+                publishReply(reply)
+              }))
+            }
+            reply.timeline.push(image)
           }
           publishReply(reply)
         })
@@ -563,6 +787,7 @@ function App() {
       setError(cause instanceof Error ? cause.message : '无法连接 Pi Runtime。')
       if (!reply.connected) void checkRuntime()
     } finally {
+      await Promise.all(imageWrites)
       if (reply.insertion) {
         restoreInsertion(reply)
         if (!status) setError('这条消息未能插入，已放回输入框。')
@@ -794,14 +1019,13 @@ function App() {
         <nav className="activity-nav">
           {[
             { name: '工作台', icon: Activity },
-            { name: '资料检索', icon: Search },
+            { name: '设计记忆', icon: Microchip },
             { name: '设计任务', icon: FileText },
             { name: '设计流程', icon: Workflow },
-            { name: '原理图 Review', icon: Workflow },
+            ...(schematicReviewEnabled ? [{ name: '原理图 Review', icon: Workflow }] : []),
           ].map(({ name, icon: Icon }) => <button key={name} className={`activity-button ${activeView === name ? 'selected' : ''}`} title={name} aria-label={name} onClick={() => setActiveView(name)}><Icon size={20} /></button>)}
         </nav>
         <nav className="activity-nav activity-nav-bottom" aria-label="设置">
-          <button className={`activity-button ${activeView === '模型服务' ? 'selected' : ''}`} title="AI 模型服务" aria-label="AI 模型服务" onClick={() => setActiveView('模型服务')}><Cpu size={19} /></button>
           <button className={`activity-button ${activeView === '设置' ? 'selected' : ''}`} title="设置" aria-label="设置" onClick={() => setActiveView('设置')}><Settings2 size={19} /></button>
         </nav>
       </aside>
@@ -868,7 +1092,7 @@ function App() {
           <div className="topbar-actions">
             <button className="icon-button sidebar-toggle" title={sidebarOpen ? '收起工作区侧栏' : '展开工作区侧栏'} aria-label={sidebarOpen ? '收起工作区侧栏' : '展开工作区侧栏'} aria-expanded={sidebarOpen} aria-controls="workspace-sidebar" onClick={() => setSidebarOpen((open) => !open)}><PanelLeft size={17} /></button>
             <div className="runtime-health"><span className={`status-dot ${apiReady ? 'online' : ''}`} />{apiReady ? 'Pi 已连接' : 'Pi 未连接'}</div>
-            <button className="icon-button" title="命令执行设置" aria-label="命令执行设置" onClick={() => setActiveView('设置')}><Settings2 size={17} /></button>
+            <button className="icon-button" title="设置" aria-label="打开设置" onClick={() => setActiveView('设置')}><Settings2 size={17} /></button>
             <button className="icon-button" title="导出工作区" aria-label="导出工作区"><ArrowDownToLine size={17} /></button>
             <button className="avatar" title="本地用户">A</button>
           </div>
@@ -891,7 +1115,12 @@ function App() {
               </div>
             </article>)}
           </section>}
-          {activeView === '原理图 Review' ? <SchematicReview apiBase={API_BASE} /> : activeView === '资料检索' ? <ResearchView apiBase={API_BASE} /> : activeView === '模型服务' ? <ModelSettings apiBase={API_BASE} /> : activeView === '设置' ? <CommandSettings approvalMode={approvalMode} onChange={setApprovalMode} fontScale={fontScale} onFontScaleChange={setFontScale} /> : !activeProject ? <section className="project-empty-state">
+          {schematicReviewEnabled && activeView === '原理图 Review' ? <SchematicReview apiBase={API_BASE} /> : activeView === '设置' ? <div className="unified-settings">
+            <nav className="settings-navigation" aria-label="设置分类">
+               {[{ id: 'ai', label: 'AI 服务' }, { id: 'research', label: '资料检索' }, { id: 'lcsc', label: '立创商城' }, { id: 'network', label: '网络与代理' }, { id: 'app', label: '应用设置' }].map(category => <button type="button" key={category.id} aria-current={settingsCategory === category.id ? 'page' : undefined} className={settingsCategory === category.id ? 'selected' : ''} onClick={() => setSettingsCategory(category.id)}>{category.label}</button>)}
+            </nav>
+             <div className="settings-category-content">{settingsCategory === 'ai' ? <ModelSettings apiBase={API_BASE} /> : settingsCategory === 'research' ? <ResearchSettings apiBase={API_BASE} /> : settingsCategory === 'lcsc' ? <LcscSettings apiBase={API_BASE} /> : settingsCategory === 'network' ? <NetworkSettings apiBase={API_BASE} /> : <CommandSettings approvalMode={approvalMode} onChange={setApprovalMode} fontScale={fontScale} onFontScaleChange={setFontScale} />}</div>
+          </div> : !activeProject ? <section className="project-empty-state">
             <div className="empty-icon"><FolderOpen size={18} /></div>
             <h2>先添加一个设计项目</h2>
             <p>新工程会创建在嘉立创EDA个人空间，不包含 SCH 或 PCB 文档。</p>
@@ -899,11 +1128,18 @@ function App() {
               <button className="new-project-button" disabled={projectBusy} onClick={() => void createProjectFromBoardx()}><Plus size={16} />{projectBusy ? '正在创建工程…' : '新建同名工程'}</button>
               <button className="text-button" disabled={projectBusy} onClick={() => void addProjectFromCurrentEasyeda()}><FolderOpen size={14} />关联当前工程</button>
             </div>
-          </section> : <section className="chat-layout" aria-label="会话对话">
+          </section> : activeView === '设计记忆' ? <DesignMemory key={`${activeProject.id}:${activeProject.workspacePath}`} project={activeProject} apiBase={API_BASE} /> : <section className="chat-layout" aria-label="会话对话">
             <header className="chat-header">
               <div className="chat-heading-copy"><span>{activeProject.name}</span><h1>{activeSession?.title ?? '选择一个会话'}</h1></div>
+              <button className="ide-action-button" aria-expanded={sheetHistoryOpen} onClick={() => setSheetHistoryOpen(open => !open)}>原理图历史</button>
               <button className="ide-action-button chat-new-session" onClick={addSession}><Plus size={14} />新建会话</button>
             </header>
+            {(historyBusy || historyNotice) && <div className="sheet-notice" role="status">{historyBusy ? '正在处理图页…' : historyNotice}{!historyBusy && <button aria-label="关闭提示" onClick={() => setHistoryNotice('')}><X size={14} /></button>}</div>}
+            {sheetHistoryOpen && <aside className="sheet-history" aria-label="原理图历史">{sheetHistory.length ? sheetHistory.map(r => receiptCard(r, true)) : '当前项目暂无原理图快照'}</aside>}
+            {historyImage && <dialog className="sheet-preview" ref={el => { if (el && !el.open) el.showModal() }} onClose={() => setHistoryImage(undefined)}>
+              <header>修改前的图页<button aria-label="关闭预览" onClick={() => setHistoryImage(undefined)}><X size={18} /></button></header>
+              <img src={`data:image/png;base64,${historyImage.image}`} alt="修改前的原理图" />
+            </dialog>}
 
             {activeSession && <details className="chat-session-info">
               <summary><span>会话信息</span><span className="chat-info-summary">需求分析 · Pi Runtime · 01 / 05 阶段就绪</span><ChevronDown size={14} /></summary>
@@ -930,6 +1166,7 @@ function App() {
                     <div className="chat-response markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{run.result}</ReactMarkdown></div>
                     {run.activities && <ToolActivityList activities={run.activities} />}
                   </>}
+                  {sheetResults(run.activities)}
                   {run.mode !== 'single' && <details className="chat-run-details">
                     <summary><span>任务详情</span><span>{runModeLabel(run.mode)}{run.status ? ` · ${workflowStatusLabel(run.status)}` : ''}</span><ChevronDown size={13} /></summary>
                     <div className="chat-run-detail-content">
@@ -943,33 +1180,62 @@ function App() {
               {liveReply && <article className="chat-exchange">
                 <div className="chat-user-message">{liveReply.prompt}</div>
                 <div className="chat-assistant-message">
-                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong><span className="chat-thinking"><i />{liveReply.stopRequested ? '正在停止' : lcscLoginMessage ? '等待立创商城登录' : '正在回复'}</span></div>
+                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong><span className="chat-thinking"><i />{researchVerification ? '等待搜索验证' : liveReply.stopRequested ? '正在停止' : questionDraft ? '等待你回答' : lcscLoginMessage ? '等待立创商城登录' : '正在回复'}</span></div>
+                  {researchVerification && <div className="chat-login-prompt" role="status"><strong>{researchVerification.service} 搜索验证</strong><p>{researchVerification.query}。请在弹出的内置浏览器中完成验证，最多等待 60 秒。验证通过后会继续当前搜索，超时后自动尝试下一来源。</p></div>}
+                  {researchVerification && <div className="chat-login-prompt" role="status"><strong>{researchVerification.service} 搜索验证</strong><p>{researchVerification.query}。请在弹出的内置浏览器中完成验证，最多等待 60 秒。验证通过后会继续当前搜索，超时后自动尝试下一来源。</p></div>}
                   {liveReply.timeline.length > 0 && <ToolTimeline timeline={liveReply.timeline} activities={liveReply.activities} live />}
+                  {sheetResults(liveReply.activities)}
                   {lcscLoginMessage && <div className="chat-login-prompt" role="status"><strong>请登录立创商城</strong><p>{lcscLoginMessage}当前任务会在登录后继续。</p><div><button className="text-button" disabled={lcscLoginBusy} onClick={() => void openLcscLogin()}>{lcscLoginBusy ? '正在打开…' : '打开登录页面'}</button><button className="new-project-button" disabled={lcscLoginBusy} onClick={() => void resumeLcscTask()}>{lcscLoginBusy ? '请稍候…' : '我已登录，继续'}</button></div></div>}
                 </div>
               </article>}
               {error && <div className="chat-error" role="alert">{error}</div>}
             </div>
 
-            {activeSession && <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submitMessage() }}>
+            {activeSession && <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submitComposer() }}>
               {queue && queue.messages.length > 0 && <section className="chat-queue" aria-label="消息队列">
                 <div className="chat-queue-heading"><span>{queue.paused ? '队列已暂停' : '待发送消息'} · {queue.messages.length}</span>{queue.paused && <button className="chat-composer-action" type="button" disabled={Boolean(activeReply)} onClick={resumeQueue}>继续队列</button>}</div>
                 <ol>{queue.messages.map((message) => <li key={message.id}><span title={message.text}>{message.text}</span><button className="chat-composer-action" type="button" onClick={() => changeQueue(activeSession.id, (current) => ({ ...current, messages: current.messages.filter((item) => item.id !== message.id) }))}>撤回</button></li>)}</ol>
               </section>}
-              <textarea value={prompt} onChange={(event) => changeDraft(activeSession.id, () => event.target.value)} onKeyDown={(event) => {
+              {questionDraft && <ChatQuestion question={question} answer={currentAnswer} step={questionDraft.step}
+                total={questionDraft.request.questions.length} disabled={questionBusy} onChange={changeQuestionAnswer}>
+                {!question && <QuestionAnswerSummary preview result={{
+                  answers: questionDraft.request.questions.map((item, index) => ({ question: item, answer: questionDraft.answers[index] })),
+                  supplement: questionDraft.supplement,
+                }} />}
+              </ChatQuestion>}
+              {(!questionDraft || question?.type === 'text' || !question) && <textarea
+                value={!questionDraft ? prompt : question ? typeof currentAnswer === 'string' ? currentAnswer : '' : questionDraft.supplement}
+                disabled={questionBusy}
+                onChange={(event) => {
+                  const value = event.target.value
+                  if (!questionDraft) changeDraft(activeSession.id, () => value)
+                  else if (question) changeQuestionAnswer(value)
+                  else changeQuestion((draft) => ({ ...draft, supplement: value }))
+                }} onKeyDown={(event) => {
                 if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
                   event.preventDefault()
-                  submitMessage()
+                  submitComposer()
                 }
-              }} placeholder="给 Boardx 发送消息…" aria-label="发送给 Boardx 的消息" rows={2} />
+                }} placeholder={questionDraft ? question?.type === 'text' ? '填写答案…' : !question ? '填写补充说明（可留空）…' : '' : '给 Boardx 发送消息…'} maxLength={questionDraft ? question ? maxQuestionAnswerLength : maxQuestionSupplementLength : undefined}
+                aria-label={questionDraft ? question?.title ?? questionSupplementPrompt : '发送给 Boardx 的消息'} rows={2} />}
               <div className="chat-composer-footer">
-                <span role="status">{otherReplyRunning ? '另一个会话正在回复' : liveReply?.insertion ? '等待插入当前回复' : liveReply ? 'Ctrl+Enter 排队' : 'Ctrl+Enter 发送'}</span>
+                <select className="drawing-mode" aria-label="下一条消息的原理图模式" value={drawingMode} onChange={event => {
+                  const mode = event.currentTarget.value as DrawingMode
+                  setProjects(items => items.map(p => p.id === activeProject.id ? { ...p, drawingMode: mode } : p))
+                }}>
+                  <option value="normal">普通 · 写后查看</option><option value="yolo">YOLO · 自动保留</option><option value="sleep">Sleep · 无人值守</option>
+                </select>
+                <span role="status">{questionDraft ? questionDraft.submitting ? '正在提交…' : '最后确认后交给 AI' : otherReplyRunning ? '另一个会话正在回复' : liveReply?.insertion ? '等待插入当前回复' : liveReply ? 'Ctrl+Enter 排队' : 'Ctrl+Enter 发送'}</span>
                 <div className="chat-composer-actions">
                   {liveReply && <>
                     <button className="chat-composer-action" type="button" disabled={liveReply.stopRequested} onClick={stopCurrentReply}><Square size={11} />停止</button>
-                    <button className="chat-composer-action" type="button" disabled={!prompt.trim() || !liveReply.ready || liveReply.stopRequested || Boolean(liveReply.insertion)} onClick={() => void insertMessage()}>插入</button>
+                    {!questionDraft && <button className="chat-composer-action" type="button" disabled={!prompt.trim() || !liveReply.ready || liveReply.stopRequested || Boolean(liveReply.insertion)} onClick={() => void insertMessage()}>插入</button>}
                   </>}
-                  <button className="send-button" type="submit" disabled={!prompt.trim() || otherReplyRunning}><Send size={14} />{liveReply ? '排队' : '发送'}</button>
+                  {questionDraft ? <>
+                    <button className="chat-composer-action" type="button" disabled={questionBusy} onClick={() => void resolveQuestion({ cancelled: true })}>取消询问</button>
+                    {questionDraft.step > 0 && <button className="chat-composer-action" type="button" disabled={questionBusy} onClick={() => changeQuestion((draft) => ({ ...draft, step: draft.step - 1 }))}>返回修改</button>}
+                    <button className="send-button" type="submit" disabled={!canAdvanceQuestion}>{question ? '下一题' : '确认并继续'}</button>
+                  </> : <button className="send-button" type="submit" disabled={!prompt.trim() || otherReplyRunning}><Send size={14} />{liveReply ? '排队' : '发送'}</button>}
                 </div>
               </div>
             </form>}
@@ -992,6 +1258,11 @@ function previousConversationText(runs: Run[]) {
       for (const item of run.timeline) {
         if (item.type === 'user') lines.push(`用户：${item.content}`)
         if (item.type === 'text') lines.push(`Boardx：${item.content}`)
+        if (item.type === 'question_answer') {
+          const { answers, supplement } = item.result
+          lines.push('用户确认的答案：', ...answers.map(({ question, answer }) => `${question.title} ${questionAnswerText(answer)}`))
+          if (supplement) lines.push(`补充说明：${supplement}`)
+        }
       }
     } else if (run.result) lines.push(`Boardx：${run.result}`)
     const section = lines.join('\n')
@@ -1048,21 +1319,57 @@ function ToolActivityList({ activities, live = false }: { activities: ToolActivi
 
 function ToolTimeline({ timeline, activities, live = false }: { timeline: ChatTimelineItem[]; activities: ToolActivity[]; live?: boolean }) {
   const activitiesById = new Map(activities.map((activity) => [activity.id, activity]))
-  return <div className="chat-timeline" aria-label="助手回复和工具调用">
+  return <div className="chat-timeline" aria-label="助手回复、工具调用和图片">
     {timeline.map((item, index) => {
       if (item.type === 'text') {
         return item.content ? <div className="chat-response markdown-body" key={`text-${index}`}><ReactMarkdown remarkPlugins={[remarkGfm]}>{item.content}</ReactMarkdown></div> : null
       }
       if (item.type === 'user') return <div className="chat-user-message chat-inserted-message" key={`user-${index}`}>{item.content}</div>
+      if (item.type === 'question_answer') return <QuestionAnswerSummary key={item.questionId} result={item.result} />
+      if (item.type === 'image') {
+        const activity = activitiesById.get(item.activityId)
+        return <ChatImagePreview key={`image-${index}`} imageId={item.imageId} source={activity?.name} />
+      }
       const activity = activitiesById.get(item.activityId)
       return activity ? <div className="chat-tool-list" key={`activity-${item.activityId}`}><ToolActivityCard activity={activity} live={live} /></div> : null
     })}
   </div>
 }
 
+function ChatImagePreview({ imageId, source }: { imageId?: string; source?: string }) {
+  const [preview, setPreview] = useState<{ id: string; url?: string }>()
+  const [failedUrl, setFailedUrl] = useState<string>()
+
+  useEffect(() => {
+    if (!imageId) return
+    let active = true
+    let url: string | undefined
+    void readChatImage(imageId).then((image) => {
+      if (!active) return
+      if (image) url = URL.createObjectURL(image)
+      setPreview({ id: imageId, url })
+    }).catch(() => {
+      if (active) setPreview({ id: imageId })
+    })
+    return () => {
+      active = false
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [imageId])
+
+  const label = source ? `发送给 AI 的图片 · ${source}` : '发送给 AI 的图片'
+  const current = preview?.id === imageId ? preview : undefined
+  return <figure className="chat-image">
+    <figcaption>{label}</figcaption>
+    {current?.url && current.url !== failedUrl
+      ? <img src={current.url} alt={label} onError={() => setFailedUrl(current.url)} />
+      : <span role="status">{imageId && !current ? '正在加载图片…' : '图片无法预览'}</span>}
+  </figure>
+}
+
 function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: boolean }) {
   const lcscResult = parseLcscCatalogResult(activity.result)
-  return <details className="chat-tool-call">
+  const call = <details className="chat-tool-call">
     <summary>
       <span className={`chat-tool-status ${activity.status}`} />
       <strong>{activity.kind === 'command' ? '命令' : '工具'} · {activity.name}</strong>
@@ -1077,6 +1384,15 @@ function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: bo
       {activity.durationMs !== undefined && <span className="chat-tool-duration">耗时 {(activity.durationMs / 1000).toFixed(2)} 秒</span>}
     </div>
   </details>
+  if (!activity.pcbNotice) return call
+  const failed = activity.status === 'failed'
+  return <div className="pcb-write-receipt">
+    <div className={`pcb-write-notice ${activity.status}`} role={failed ? 'alert' : 'status'}>
+      <strong>{failed ? '⚠ PCB 写入异常' : 'PCB 写入结果'}</strong>
+      <div>{activity.pcbNotice}</div>
+    </div>
+    {call}
+  </div>
 }
 
 type LcscComponent = {
@@ -1262,6 +1578,11 @@ function stageLabel(stage: string) {
   return labels[stage] ?? stage
 }
 
+function receiptStatus(r: SheetReceipt) {
+  const written = { unknown: '写入结果待核对', none: '未写入', partial: '部分写入', all: '已写入' }[r.written]
+  return `${written} · ${r.verified ? '核验通过' : '未通过核验'} · ${r.saved ? '已保存' : '未确认保存'}`
+}
+
 function readStoredApprovalMode(): ApprovalMode {
   try {
     const value = window.localStorage.getItem('forge-command-approval-mode')
@@ -1303,8 +1624,8 @@ function CommandSettings({ approvalMode, onChange, fontScale, onFontScaleChange 
       <section className="page-heading settings-heading">
         <div>
           <div className="eyebrow"><span className="eyebrow-line" /> EXECUTION POLICY</div>
-          <h1>命令执行设置</h1>
-          <p className="page-subtitle">控制 Agent 命令的审批方式。</p>
+          <h1>应用设置</h1>
+          <p className="page-subtitle">调整界面字号和 Agent 命令审批方式。</p>
         </div>
       </section>
       <section className="font-size-settings" aria-labelledby="font-size-heading">

@@ -1,3 +1,6 @@
+import type { UserQuestionResult } from '../shared/user-question'
+import type { DrawingMode, SheetReceipt } from '../shared/schematic-history.js'
+
 export type DesignStages = { requirements: string; components: string; schematic: string; simulation: string; pcb: string }
 export type ToolActivity = {
   id: string
@@ -7,12 +10,17 @@ export type ToolActivity = {
   args: unknown
   status: 'running' | 'completed' | 'failed'
   result?: string
+  pcbNotice?: string
+  sheetReceipt?: SheetReceipt
+  sheetError?: string
   durationMs?: number
 }
 export type ChatTimelineItem =
   | { type: 'text'; content: string }
   | { type: 'user'; content: string }
   | { type: 'activity'; activityId: string }
+  | { type: 'image'; activityId: string; imageId?: string }
+  | { type: 'question_answer'; questionId: string; result: UserQuestionResult }
 export type Run = {
   id: string
   prompt: string
@@ -40,6 +48,7 @@ export type BoardxProject = {
   name: string
   edaProjectUuid: string
   workspacePath?: string
+  drawingMode?: DrawingMode
   sessions: DesignSession[]
 }
 

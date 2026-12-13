@@ -40,16 +40,17 @@ export function buildHardwareDesignGraph(runAgent: AgentPromptRunner) {
     }))
     .addNode('schematic_agent', async (state, config) => ({
       schematic: await runAgent([
-        '你是原理图工程师。基于已选器件整理电路分块、关键连接、引脚分配和保护网络。优先使用已连接的 EDA MCP 工具生成实际设计文件。',
-        '默认用文字或标准连接清单描述电路，不执行命令、不检索外部资料、不调用工具。用户明确要求生成 EDA 文件时才使用对应 MCP 工具。',
+        '你是原理图工程师。基于已选器件整理电路分块、关键连接、引脚分配和保护网络。EDA 操作仅使用 Boardx 提供的嘉立创 EDA 接口，不连接其他 EDA，也不用自绘图片代替真实原理图成果。',
+        '默认用文字或标准连接清单描述候选电路，不执行命令、不检索外部资料、不调用工具。用户明确要求实际改图时，使用 schematic_write 直接写入、核验并保存，无需 Review 审批；能力不可用时说明限制，不得改用其他工具绕过。',
         `需求分析：\n${state.requirements}`,
         `器件选型：\n${state.components}`,
       ].join('\n\n'), observeStage(config, '原理图')),
     }))
     .addNode('simulation_agent', async (state, config) => ({
       simulation: await runAgent([
-        '你是电路仿真工程师。根据电路来源和用户目标判断是否需要仿真。成熟且未修改的电路若直接采用数据手册或可信来源，可跳过仿真并说明依据。',
-        '需要验证的电路应读取 Boardx 原理图上下文和 Ngspice 仿真网表，再调用 ngspice_simulate 运行实际仿真。用户要求改进且没有成熟参考电路时，依据明确目标迭代候选网表，比较实际结果。选定候选写回原理图前，使用 schematic_operations 创建 Review，并等待批准。',
+        '你是电路仿真工程师。明确要求仿真时必须尝试执行；否则成熟且未修改的可信参考电路默认跳过并说明依据。',
+        '读取原理图，规划测试边界及指标，用 ngspice_simulate inspect、find_models 和 run 查验模型和映射、实测并按改进目标迭代隔离候选。报告候选 ID、变化、依据、实测差异及限制。本阶段不写回；须在交互聊天中由用户选择并确认。',
+        `原始任务：\n${state.task}`,
         '如果原理图、仿真网表、器件模型或可量化目标缺失，说明具体缺项；没有真实运行结果时不得声称仿真已通过。',
         `需求分析：\n${state.requirements}`,
         `器件选型：\n${state.components}`,
@@ -58,8 +59,8 @@ export function buildHardwareDesignGraph(runAgent: AgentPromptRunner) {
     }))
     .addNode('pcb_agent', async (state, config) => ({
       pcb: await runAgent([
-        '你是 PCB 布局工程师。根据电路结构和验证结果输出板层、关键器件摆放、回流路径、布线约束和制造检查项。优先使用已连接的 PCB MCP 工具创建实际文件。',
-        '默认提供布局约束和制造检查清单，不执行命令、不检索外部资料、不调用工具。只有用户明确要求生成实际 PCB 文件时才调用对应 MCP 工具。',
+        '你是 PCB 布局工程师。根据电路结构和验证结果输出板层、关键器件摆放、回流路径、布线约束和制造检查项。EDA 操作仅使用 Boardx 提供的嘉立创 EDA 接口，不连接其他 EDA。',
+        '默认提供布局约束和制造检查清单。用户明确要求实际 PCB 成果时，调用 pcb_operations 经嘉立创 EDA 官方接口读取或写入；写入直接执行、不经 Review，之后醒目报告目标 PCB、实际写入对象/走线段、回读核验和保存状态。目录回读通过不代表已保存；只有工具明确 verified 与 saved 成功时才报告已保存；部分写入须回读并区分已完成部分与失败部分。',
         `器件选型：\n${state.components}`,
         `电路结构：\n${state.schematic}`,
         `仿真结果：\n${state.simulation}`,

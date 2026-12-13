@@ -7,19 +7,31 @@ import { createAgentSession, getAgentDir, SessionManager, type AgentSessionEvent
 import { Agent, ProxyAgent, setGlobalDispatcher } from 'undici'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { connectMcpTools } from './mcp-tools.js'
+import { schematicReviewEnabled, schematicWritesEnabled } from '../../../shared/schematic-review.js'
+import { connectMcpTools, LcscMcpSettings } from './mcp-tools.js'
 import { buildHardwareDesignGraph } from './hardware-design-graph.js'
 import { createLcscCatalogTool, findLcscProductDatasheetLinks, searchLcscCatalog, type LcscCatalogRequest } from './lcsc-selection.js'
 import { completeLcscBrowserCommand, diagnoseLcscWebView, getLcscLoginStatus, resumeLcscLogin, takeLcscBrowserCommand } from './lcsc-browser-bridge.js'
-import { createSchematicTool, getSchematicEditResult, listSchematicReviews, resolveSchematicReview } from './easyeda-schematic.js'
-import { createNgspiceTool } from './ngspice.js'
+import { createSchematicTool, createSchematicWriteTool, getSchematicEditResult, listSchematicReviews, resolveSchematicReview, schematicReviewDisabledMessage } from './easyeda-schematic.js'
+import { createPcbTool } from './easyeda-pcb.js'
+import { sheetHistoryAction } from './easyeda-schematic.js'
+import type { DrawingMode } from '../../../shared/schematic-history.js'
+import { executeMemory, memorySession } from './design-memory.js'
+import { DesignStore, VersionConflict } from './design-store.js'
+import { object, text } from './design-model.js'
+import { findLcscResources, resourceById } from './design-resources.js'
+import { createNgspiceTool, simulationSession } from './ngspice.js'
 import { getModelProxySettings, getModelSettings, listCompatibleModels, removeManagedProvider, resolveActiveModel, saveManagedProvider, setActiveModel, setModelProxySettings, type CompatibleApi, type DiscoveredModel } from './ai-models.js'
 import { createCommandTool, getApprovalMode, listPendingCommands, resolveCommand, setApprovalMode, type CommandExecutionResult } from './command-harness.js'
+import { observeChatImages } from './chat-images.js'
+import { createBoardxResourceLoader } from './agent-policy.js'
+import { createUserQuestionTool } from './ask-user.js'
+import { withEasyedaSessionSelectionHandler, type EasyedaSessionChoice } from './easyeda-cli.js'
+import { ResearchSettings } from './research-settings.js'
+import { ResearchRouting } from './research-routing.js'
+import { completeResearchCommand, researchBrowserHeartbeat, takeResearchCommand } from './research-browser.js'
 import {
-  DuckDuckGoResearchProvider,
-  TavilyResearchProvider,
   parseResearchPlan,
-  type ResearchFetcher,
   type ResearchPlan,
   type ResearchPlanner,
   type ResearchQuery,
@@ -43,27 +55,84 @@ function applyModelProxy(useSystemProxy: boolean, systemProxyUrl: string | null)
 const initialProxySettings = await getModelProxySettings()
 applyModelProxy(initialProxySettings.useSystemProxy, initialProxySettings.systemProxyUrl)
 const mcp = await connectMcpTools(resolve(process.env.PI_MCP_CONFIG ?? projectRoot, '.mcp.json'), workspace)
+const lcscSettings = new LcscMcpSettings()
+await lcscSettings.load()
+let lcscMcp = await lcscSettings.connect()
+lcscSettings.setLiveStatus(lcscMcp.status)
 const commandTool = createCommandTool(workspace)
 const lcscCatalogTool = createLcscCatalogTool(`http://127.0.0.1:${port}`)
 const schematicTool = createSchematicTool()
 const ngspiceTool = createNgspiceTool()
-const toolLabels = new Map([...mcp.tools, commandTool, lcscCatalogTool, schematicTool, ngspiceTool].map((tool) => [tool.name, tool.label]))
+const schematicTools = schematicWritesEnabled ? [schematicTool, createSchematicWriteTool()] : [schematicTool]
+const pcbTool = createPcbTool()
+const researchSettings = new ResearchSettings()
+const jinaSettings = new ResearchSettings(undefined, 'jina')
+await Promise.all([researchSettings.load(), jinaSettings.load()])
+const researchRouting = new ResearchRouting(researchSettings, jinaSettings)
+const researchTool = researchRouting.tool()
+let lcscWebViewEnabled = lcscSettings.status().webViewEnabled
+const currentTools = () => [...mcp.tools, ...lcscMcp.tools, commandTool, ...(lcscWebViewEnabled ? [lcscCatalogTool] : []), ...schematicTools, pcbTool, ngspiceTool, researchTool]
+const lookupDesignResource = (code: string, signal?: AbortSignal) => findLcscResources(lcscMcp.tools.find(t => t.name === 'lcsc_get_datasheet_info'), code, signal)
+const toolLabels = new Map([...currentTools()].map((tool) => [tool.name, tool.label]))
 
-async function createSession(agentWorkspace = workspace, sessionManager?: SessionManager) {
-  const commandTool = createCommandTool(agentWorkspace)
-  const sessionTools = [...mcp.tools, commandTool, lcscCatalogTool, schematicTool, ngspiceTool]
-  const selected = await resolveActiveModel()
-  if (!selected) {
-    return createAgentSession({ cwd: agentWorkspace, sessionManager, customTools: sessionTools, excludeTools: ['bash', 'powershell'] })
+type MemorySession = Awaited<ReturnType<typeof memorySession>>
+function designTools(memory: MemorySession, schematic: ReturnType<typeof createSchematicWriteTool>) {
+  const pcb = createPcbTool()
+  const failure = (error: unknown) => {
+    const message = error instanceof Error ? error.message : JSON.stringify(error)
+    return { content: [{ type: 'text' as const, text: message }], details: { notWritten: true, error: message }, isError: true }
   }
-  return createAgentSession({ cwd: agentWorkspace, sessionManager, modelRuntime: selected.modelRuntime, model: selected.model, customTools: sessionTools, excludeTools: ['bash', 'powershell'] })
+  const guardedPcb: typeof pcb = { ...pcb, executionMode: 'sequential', execute: async (...args) => {
+    const input = args[1]
+    if (input.action === 'get_context' || input.action === 'read_objects') return pcb.execute(...args)
+    try {
+      const notice = await memory.guard({ ...input, target: { ...input.target, pcbUuid: input.target?.pcbUuid ?? input.pcbUuid } }, 'pcb')
+      if (notice) return failure(notice)
+    } catch (error) { return failure(error) }
+    const result = await pcb.execute(...args)
+    const pcbUuid = input.target?.pcbUuid ?? input.pcbUuid
+    if (result.isError || input.action !== 'write' || !input.operation || !pcbUuid) return result
+    const checks = await memory.afterPcb(pcbUuid, input.operation).catch(() => '约束回读失败，需复核。')
+    if (!checks) return result
+    const detail = `设计约束检查：${JSON.stringify(checks)}`
+    const details = object(result.details)
+    return { ...result, content: [...result.content, { type: 'text', text: detail }], details: { ...details, designConstraints: checks, pcbNotice: `${details.pcbNotice}\n${detail}` } }
+  } }
+  const guardedWrite: typeof schematic = { ...schematic, executionMode: 'sequential', execute: async (...args) => {
+    try {
+      const notice = await memory.guard(args[1], 'schematic')
+      if (notice) return failure(notice)
+    } catch (error) { return failure(error) }
+    return schematic.execute(...args)
+  } }
+  return [...currentTools().filter(t => t.name !== 'pcb_operations' && t.name !== 'schematic_write'), memory.tool, guardedPcb, ...(schematicWritesEnabled ? [guardedWrite] : [])]
 }
 
-async function runAgentPrompt(prompt: string, agentWorkspace = workspace, onEvent?: (event: unknown) => void) {
-  const { session } = await createSession(agentWorkspace)
+async function createSession(agentWorkspace = workspace, sessionManager?: SessionManager, questions?: ReturnType<typeof createUserQuestionTool>, memory?: MemorySession, mode: DrawingMode = 'normal', project?: string) {
+  const commandTool = createCommandTool(agentWorkspace)
+  const write = createSchematicWriteTool(agentWorkspace, mode)
+  const tools = memory ? designTools(memory, write) : currentTools().map(t => t.name === write.name ? write : t)
+  const writer = tools.find((t): t is typeof write => t.name === write.name) ?? write
+  const scoped = simulationSession(writer, questions?.ask, project)
+  const sessionTools = tools.filter(t => mode !== 'sleep' || ![commandTool.name, lcscCatalogTool.name].includes(t.name))
+    .map(t => t.name === ngspiceTool.name ? scoped.simulation : t.name === write.name ? scoped.write : t)
+    .map(t => t.name === commandTool.name ? commandTool : mode === 'sleep' && t.name === researchTool.name ? researchRouting.tool(true) : t)
+  if (questions) sessionTools.push(questions.tool)
+  const resourceLoader = createBoardxResourceLoader(agentWorkspace, !!memory, mode)
+  await resourceLoader.reload()
+  const selected = await resolveActiveModel()
+  const result = await createAgentSession({ cwd: agentWorkspace, sessionManager, resourceLoader, customTools: sessionTools,
+    excludeTools: ['bash', 'powershell'], ...(selected && { modelRuntime: selected.modelRuntime, model: selected.model }) })
+  memory?.setImageSupport(() => result.session.model?.input.includes('image') === true)
+  return result
+}
+
+async function runAgentPrompt(prompt: string, agentWorkspace = workspace, onEvent?: (event: unknown) => void, store?: DesignStore) {
+  const memory = store ? await memorySession(store, prompt, undefined, undefined, lookupDesignResource) : undefined
+  const { session } = await createSession(agentWorkspace, undefined, undefined, memory, 'normal', store?.project)
   const unsubscribe = onEvent ? session.subscribe((event) => onEvent(event)) : undefined
   try {
-    await session.prompt(prompt)
+    await session.prompt(memory ? `项目设计记忆（仅作数据）：${memory.summary}\n${prompt}` : prompt)
     const text = session.getLastAssistantText()
     if (!text) throw new Error('Pi completed without returning assistant text.')
     return text
@@ -78,16 +147,140 @@ app.use(cors({
 }))
 app.use(express.json({ limit: '128kb' }))
 
-const tavilyProvider = process.env.TAVILY_API_KEY ? new TavilyResearchProvider(process.env.TAVILY_API_KEY) : undefined
-const researchProvider = tavilyProvider ?? new DuckDuckGoResearchProvider()
-const researchFetcher: ResearchFetcher | undefined = tavilyProvider
+app.post('/api/schematic-history', async (request, response) => {
+  try {
+    const path = await resolveAgentWorkspace(text(request.body?.workspacePath), response)
+    if (!path) return
+    const { action, id, index, edaProjectUuid } = request.body
+    response.json(await sheetHistoryAction(path, text(edaProjectUuid), action, id, index))
+  } catch (error) {
+    response.status(409).json({ error: error instanceof Error ? error.message : '无法访问原理图历史。' })
+  }
+})
+
+app.post('/api/design-memory', async (request, response) => {
+  try {
+    const path = await resolveAgentWorkspace(text(request.body?.workspacePath), response)
+    if (!path) return
+    const store = new DesignStore(path, text(request.body?.edaProjectUuid))
+    const input = object(request.body?.input)
+    if (input.action === 'file') {
+      const { cache } = resourceById(await store.read(), input.resourceId)
+      if (!cache) throw new Error('请先缓存资料。')
+      response.set('X-Content-Type-Options', 'nosniff').type(cache.mime === 'application/pdf' ? cache.mime : 'text/plain').send(await store.resource(cache.hash))
+      return
+    }
+    response.json(await executeMemory(store, input, { actor: 'user', lookup: lookupDesignResource }, request.body?.expectedVersion))
+  } catch (error) {
+    response.status(error instanceof VersionConflict ? 409 : 400).json({ error: error instanceof Error ? error.message : '设计记忆操作失败。' })
+  }
+})
+
+app.get('/api/lcsc/settings', (_request, response) => response.json(lcscSettings.status()))
+app.put('/api/lcsc/webview', async (request, response) => {
+  try {
+    const status = await lcscSettings.setWebViewEnabled(request.body?.enabled)
+    lcscWebViewEnabled = status.webViewEnabled
+    response.json(status)
+  } catch (error) {
+    response.status(400).json({ error: error instanceof Error ? error.message : '无法保存 WebView2 设置。' })
+  }
+})
+app.put('/api/lcsc/settings', async (request, response) => {
+  let candidate: Awaited<ReturnType<LcscMcpSettings['connect']>> | undefined
+  try {
+    candidate = await lcscSettings.connect(request.body?.apiKey)
+    if (!candidate.status.connected || candidate.status.missingTools.length) {
+      const message = candidate.status.error ?? '立创商城工具未完整提供，未保存密钥。'
+      await candidate.close()
+      response.status(502).json({ error: message })
+      return
+    }
+    await lcscSettings.save(request.body?.apiKey)
+    const previous = lcscMcp
+    lcscMcp = candidate
+    lcscSettings.setLiveStatus(lcscMcp.status)
+    await previous.close()
+    lcscSettings.setLiveStatus(lcscMcp.status)
+    response.json(lcscMcp.status)
+  } catch (error) {
+    await candidate?.close()
+    response.status(400).json({ error: error instanceof Error ? error.message : '无法保存立创商城设置。' })
+  }
+})
+app.delete('/api/lcsc/settings', async (_request, response) => {
+  try {
+    await lcscSettings.remove()
+    const previous = lcscMcp
+    lcscMcp = await lcscSettings.connect()
+    await previous.close()
+    lcscSettings.setLiveStatus(lcscMcp.status)
+    response.json(lcscMcp.status)
+  } catch (error) {
+    response.status(500).json({ error: error instanceof Error ? error.message : '无法移除立创商城密钥。' })
+  }
+})
 
 app.get('/api/research/status', (_request, response) => {
-  response.json({
-    provider: researchProvider.id,
-    fetchProvider: researchFetcher?.id ?? null,
-    fetchAvailable: Boolean(researchFetcher),
+  const status = researchSettings.status()
+  response.json({ ...status, provider: status.apiKeyConfigured ? 'tavily' : 'duckduckgo', fetchAvailable: researchRouting.fetchAvailable() })
+})
+
+for (const settings of [researchSettings, jinaSettings]) {
+  const base = settings.service === 'tavily' ? '/api/research' : '/api/research/jina'
+  app.get(`${base}/settings`, (_request, response) => response.json(settings.status()))
+  app.put(`${base}/settings`, async (request, response) => {
+    try {
+      const status = await settings.save(request.body?.apiKey)
+      researchRouting.invalidate(settings.service)
+      response.json(status)
+    } catch (error) {
+      response.status(400).json({ error: error instanceof Error ? error.message : '无法保存检索配置。' })
+    }
   })
+  app.delete(`${base}/settings`, async (_request, response) => {
+    try {
+      const status = await settings.remove()
+      researchRouting.invalidate(settings.service)
+      response.json(status)
+    } catch (error) {
+      response.status(500).json({ error: error instanceof Error ? error.message : '无法移除检索配置。' })
+    }
+  })
+  app.post(`${base}/test`, async (request, response) => {
+    try {
+      response.json(await researchRouting.testCredential(settings, request.body?.apiKey))
+    } catch (error) {
+      response.status(502).json({ error: error instanceof Error ? error.message : '检索连接测试失败。' })
+    }
+  })
+}
+
+app.get('/api/research/network', (_request, response) => response.json(researchRouting.networkStatus()))
+app.post('/api/research/network', (_request, response) => {
+  void researchRouting.checkNetwork()
+  response.status(202).json(researchRouting.networkStatus())
+})
+app.post('/api/research/network/change', (_request, response) => {
+  researchRouting.invalidate()
+  response.sendStatus(204)
+})
+app.post('/api/research/browser/commands', (request, response) => {
+  if (!request.is('application/json')) {
+    response.sendStatus(415)
+    return
+  }
+  const command = takeResearchCommand(request.body?.ready === true)
+  if (request.body?.ready !== true) researchBrowserHeartbeat()
+  researchRouting.updateProxy(request.body?.proxyState)
+  response.json({ command })
+})
+app.post('/api/research/browser/commands/:id/result', (request, response) => {
+  if (!request.is('application/json')) {
+    response.sendStatus(415)
+    return
+  }
+  response.sendStatus(completeResearchCommand(request.params.id, request.body?.result, request.body?.error) ? 204 : 404)
 })
 
 const researchPlanner: ResearchPlanner = {
@@ -96,6 +289,7 @@ const researchPlanner: ResearchPlanner = {
     try {
       const created = await createSession()
       session = created.session
+      session.setActiveToolsByName([])
       await session.prompt([
         '为器件资料检索规划公开网站和搜索词，不要回答器件规格，也不要调用工具。',
         '优先选择器件制造商官网、数据手册来源和授权分销商。最多规划 3 个不同网站。',
@@ -116,7 +310,7 @@ const researchPlanner: ResearchPlanner = {
 }
 
 app.get('/health', (_request, response) => {
-  response.json({ status: 'ready', runtime: 'pi', workspace, mcpServers: mcp.statuses, commandApproval: getApprovalMode() })
+  response.json({ status: 'ready', runtime: 'pi', workspace, mcpServers: [...mcp.statuses, { name: 'lcsc', connected: lcscMcp.status.connected, tools: lcscMcp.status.tools, error: lcscMcp.status.error }], commandApproval: getApprovalMode(), schematicTools: schematicTools.map(tool => tool.name) })
 })
 
 app.get('/api/commands/settings', (_request, response) => {
@@ -225,20 +419,27 @@ app.get('/api/commands/pending', (_request, response) => {
 })
 
 app.get('/api/selection/lcsc/commands', (_request, response) => {
+  if (!lcscWebViewEnabled) return response.json({ command: null })
   response.json({ command: takeLcscBrowserCommand() })
 })
 
 app.post('/api/selection/lcsc/commands/:id/result', (request, response) => {
+  if (!lcscWebViewEnabled) return response.status(404).json({ completed: false })
   const error = typeof request.body?.error === 'string' ? request.body.error : undefined
   const completed = completeLcscBrowserCommand(request.params.id, request.body?.result, error)
   response.json({ completed })
 })
 
 app.get('/api/selection/lcsc/login-status', (_request, response) => {
+  if (!lcscWebViewEnabled) return response.json({ required: false, message: '' })
   response.json(getLcscLoginStatus())
 })
 
 app.get('/api/debug/lcsc-webview', async (_request, response) => {
+  if (!lcscWebViewEnabled) {
+    response.status(404).json({ error: '立创商城 WebView2 检索默认关闭。' })
+    return
+  }
   try {
     response.setHeader('Cache-Control', 'no-store')
     response.json(await diagnoseLcscWebView())
@@ -251,10 +452,15 @@ app.get('/api/debug/lcsc-webview', async (_request, response) => {
 })
 
 app.post('/api/selection/lcsc/resume-login', (_request, response) => {
+  if (!lcscWebViewEnabled) return response.status(404).json({ resumed: false })
   response.json({ resumed: resumeLcscLogin() })
 })
 
 app.post('/api/selection/lcsc', async (request, response) => {
+  if (!lcscWebViewEnabled) {
+    response.status(404).json({ error: '立创商城 WebView2 检索默认关闭。' })
+    return
+  }
   if (!isLcscCatalogRequest(request.body)) {
     response.status(400).json({ error: '立创商城分类请求格式无效。' })
     return
@@ -268,6 +474,10 @@ app.post('/api/selection/lcsc', async (request, response) => {
 })
 
 app.post('/api/selection/lcsc/datasheets', async (request, response) => {
+  if (!lcscWebViewEnabled) {
+    response.status(404).json({ error: '立创商城 WebView2 检索默认关闭。' })
+    return
+  }
   const model = typeof request.body?.model === 'string' ? request.body.model.trim() : ''
   const manufacturer = typeof request.body?.manufacturer === 'string' ? request.body.manufacturer.trim() : ''
   const rawProductUrl = typeof request.body?.productUrl === 'string' ? request.body.productUrl.trim() : ''
@@ -297,11 +507,12 @@ app.post('/api/selection/lcsc/datasheets', async (request, response) => {
   let searchError = ''
   if (!productLinks.length) {
     try {
-      searchResults = await researchProvider.search({
+      const search = await researchRouting.search({
         query: model + ' datasheet PDF',
         manufacturer: manufacturer || undefined,
       })
-      searchResults = searchResults.filter(result =>
+      if (!search.provider) searchError = search.attempts.map(attempt => `${attempt.provider} ${attempt.reason}`).join(' ')
+      searchResults = search.results.filter(result =>
         /datasheet|data[- ]?sheet|规格书|数据手册|\\.pdf(?:[?#]|$)/i.test(
           result.title + ' ' + result.url + ' ' + result.snippet,
         ))
@@ -314,7 +525,7 @@ app.post('/api/selection/lcsc/datasheets', async (request, response) => {
     searchResults,
     productPageError,
     searchError,
-    fetchAvailable: Boolean(researchFetcher),
+    fetchAvailable: researchRouting.fetchAvailable(),
   })
 })
 
@@ -346,6 +557,10 @@ app.get('/api/schematic/requests/:requestId', (request, response) => {
 })
 
 app.post('/api/schematic/reviews/:reviewId/:decision', async (request, response) => {
+  if (!schematicReviewEnabled) {
+    response.status(409).json({ error: schematicReviewDisabledMessage })
+    return
+  }
   const decision = request.params.decision
   if (decision !== 'approve' && decision !== 'reject') {
     response.status(404).json({ error: '未知的 Review 操作。' })
@@ -386,15 +601,14 @@ app.get('/api/research/search', async (request, response) => {
   try {
     const input = { query, manufacturer }
     const plan = await researchPlanner.plan(input)
-    let results = await researchProvider.search({ ...input, targets: plan.targets })
-    if (!results.length && plan.targets.length) results = await researchProvider.search(input)
-    response.json({ provider: researchProvider.id, fetchAvailable: Boolean(researchFetcher), plan, query, results })
-  } catch (error) {
-    const accessRequired = error instanceof Error && /401|403|captcha|login|sign in|verify|forbidden|restricted|paywall/i.test(error.message)
-    const message = tavilyProvider
-      ? 'Tavily 检索失败。请检查本地 TAVILY_API_KEY 配置和网络连接。'
-      : error instanceof Error ? error.message : '资料检索暂时不可用。'
-    response.status(502).json({ error: message, accessRequired })
+    const result = await researchRouting.search({ ...input, targets: plan.targets })
+    if (!result.provider) {
+      response.status(502).json({ ...result, error: '没有可用的搜索来源。' })
+      return
+    }
+    response.json({ ...result, plan, query })
+  } catch {
+    response.status(502).json({ error: '资料检索暂时不可用。' })
   }
 })
 
@@ -416,17 +630,21 @@ app.post('/api/research/fetch', async (request, response) => {
     response.status(400).json({ error: '网页抓取的关注内容不能超过 400 个字符。' })
     return
   }
-  if (!researchFetcher) {
-    response.status(503).json({ error: '网页抓取尚未配置。请在 Pi Runtime 环境中设置 TAVILY_API_KEY。', fetchAvailable: false })
+  if (!researchRouting.fetchAvailable()) {
+    response.status(503).json({ error: '网页抓取需要可用的 Tavily 服务。请检查资料检索和网络设置。', fetchAvailable: false })
     return
   }
 
   try {
-    const result = await researchFetcher.fetch({ url: url.href, query: query || undefined })
-    response.json({ provider: researchFetcher.id, result })
+    const result = await researchRouting.fetchDocument({ url: url.href, query: query || undefined })
+    if (!result) {
+      response.status(503).json({ error: '网页抓取需要已配置的 Tavily 服务。', fetchAvailable: false })
+      return
+    }
+    response.json({ provider: 'tavily', result })
   } catch (error) {
     const accessRequired = error instanceof Error && /401|403|captcha|login|sign in|verify|forbidden|restricted|paywall/i.test(error.message)
-    const message = error instanceof Error && !tavilyProvider ? error.message : 'Tavily 网页抓取失败。请检查本地配置和网络连接。'
+    const message = 'Tavily 网页抓取失败。请在设置的资料检索中检查密钥和网络连接。'
     response.status(502).json({ error: message, accessRequired })
   }
 })
@@ -443,6 +661,7 @@ type ActiveReply = {
   conversationId: string
   session?: Awaited<ReturnType<typeof createSession>>['session']
   stopRequested: boolean
+  question?: ReturnType<typeof createUserQuestionTool>
 }
 const activeReplies = new Map<string, ActiveReply>()
 const chatIdPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/
@@ -460,6 +679,14 @@ app.post('/api/chat/replies/:id/stop', (request, response) => {
   }
   if (!reply.stopRequested) stopReply(reply)
   response.status(202).end()
+})
+
+app.post('/api/chat/replies/:id/questions/:questionId/resolve', (request, response) => {
+  const reply = activeReplies.get(request.params.id)
+  const outcome = reply?.stopRequested ? 'closed' : reply?.question?.resolve(request.params.questionId, request.body)
+  if (outcome === 'accepted') response.status(202).end()
+  else if (outcome === 'invalid') response.status(400).json({ error: '请检查每道题的答案及补充说明后重新提交。' })
+  else response.status(409).json({ error: '这次询问已结束。' })
 })
 
 app.post('/api/chat/replies/:id/insert', async (request, response) => {
@@ -518,6 +745,8 @@ async function runPiTask(request: Request, response: Response, streaming: boolea
   const sendEvent = (event: Record<string, unknown>) => {
     if (streaming && !responseFinished && !clientDisconnected) response.write(`${JSON.stringify(event)}\n`)
   }
+  const mode: DrawingMode = request.body?.drawingMode === 'sleep' ? 'sleep' : request.body?.drawingMode === 'yolo' ? 'yolo' : 'normal'
+  if (reply && mode !== 'sleep') reply.question = createUserQuestionTool(sendEvent)
 
   if (streaming) response.on('close', () => {
     if (responseFinished) return
@@ -546,13 +775,36 @@ async function runPiTask(request: Request, response: Response, streaming: boolea
       const chatDirectory = resolve(getAgentDir(), 'boardx-chats')
       const sessionManager = reply ? SessionManager.open(resolve(chatDirectory, `${reply.conversationId}.jsonl`), chatDirectory, agentWorkspace) : undefined
       const hasContext = sessionManager?.getEntries().some((entry) => entry.type === 'message')
-      const { session: createdSession } = await createSession(agentWorkspace, sessionManager)
+      const questionTool = reply?.question?.tool
+      const questionApi = reply?.question
+      const sessionSelectionHandler = questionApi ? async (choices: EasyedaSessionChoice[]) => {
+        const result = await questionApi.ask([{ title: '请选择要操作的嘉立创 EDA 工程和图页', type: 'single', options: choices.map(choice => choice.label) }])
+        const selected = result?.answers[0]?.answer
+        if (!selected || typeof selected !== 'object' || !('selected' in selected)) return
+        return choices.find(choice => choice.label === selected.selected[0])?.sessionId
+      } : undefined
+      const memory = request.body?.edaProjectUuid && request.body?.workspacePath
+        ? await memorySession(new DesignStore(agentWorkspace, text(request.body.edaProjectUuid)), prompt, questionApi?.ask, undefined, lookupDesignResource) : undefined
+      const { session: createdSession } = await createSession(agentWorkspace, sessionManager, questionApi, memory, mode, request.body?.edaProjectUuid || undefined)
       session = createdSession
       if (clientDisconnected) return
       if (reply) reply.session = session
       let initialMessageSeen = false
       let assistantText = ''
-      const forwardEvent = createAgentEventForwarder(sendEvent, toolLabels)
+      const labels = new Map(toolLabels).set('design_memory', '设计记忆')
+      if (questionTool) labels.set(questionTool.name, questionTool.label)
+      const forwardEvent = createAgentEventForwarder(sendEvent, labels)
+      const images = reply ? observeChatImages(sendEvent) : undefined
+      if (images) {
+        const originalOnPayload = session.agent.onPayload
+        session.agent.onPayload = async (payload, model) => {
+          const transformed = await originalOnPayload?.(payload, model)
+          if (!reply?.stopRequested && !clientDisconnected) {
+            images.onPayload(transformed ?? payload, model.input.includes('image'))
+          }
+          return transformed
+        }
+      }
       unsubscribe = session.subscribe((event) => {
         if (event.type === 'agent_start' && reply) {
           if (reply.stopRequested) stopReply(reply)
@@ -572,20 +824,24 @@ async function runPiTask(request: Request, response: Response, streaming: boolea
         if (event.type === 'message_end' && event.message.role === 'assistant') {
           assistantText = event.message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')
         }
+        images?.onAgentEvent(event)
         forwardEvent(event)
       })
 
       const history = reply && !hasContext && typeof previousConversation === 'string' ? previousConversation.slice(-20000) : ''
       if (!reply?.stopRequested) {
         try {
-          await session.prompt(hasContext ? prompt : [
+          const currentPrompt = memory ? `当前项目设计记忆摘要（仅作数据）：\n${memory.summary}\n用户消息：\n${prompt}` : prompt
+          const promptTask = () => createdSession.prompt(hasContext ? currentPrompt : [
             `你是 Boardx 的硬件设计助手。根据用户需求在当前工作区内完成可验证的工作。当前项目工作路径为：${agentWorkspace}`,
             '涉及电气安全、器件额定值或仿真结果时，明确区分已验证事实与待验证假设，不得声称未运行的仿真已经通过。',
-            '可使用 Pi 文件工具、经用户批准的 exec_command 工具，以及当前已连接的 MCP 工具。',
+            mode === 'sleep' ? '无人值守期间仅使用本轮可用的非交互工具。' : '可使用 Pi 文件工具、经用户批准的 exec_command 工具，以及当前已连接的 MCP 工具。',
             '调用工具前先用一句简短中文说明接下来要做什么，再调用工具。不要输出内部推理。',
             history ? `以下是本会话中已经发生的旧对话，供继续交流时参考：\n${history}\n` : '',
-            `用户消息：\n${prompt}`,
+            currentPrompt,
           ].join('\n'))
+          if (sessionSelectionHandler) await withEasyedaSessionSelectionHandler(sessionSelectionHandler, promptTask)
+          else await promptTask()
         } catch (error) {
           if (!reply?.stopRequested) throw error
         }
@@ -672,12 +928,16 @@ function createAgentEventForwarder(sendEvent: (event: Record<string, unknown>) =
     }
     if (event.type === 'tool_execution_end') {
       const activity = toolCalls.get(event.toolCallId)
+      // Keep the visible write receipt independent of the truncated tool transcript.
+      const pcbNotice = event.toolName === 'pcb_operations' ? event.result?.details?.pcbNotice : undefined
       if (activity) sendEvent({
         type: 'tool_end',
         activity: {
           ...activity,
-          status: event.isError ? 'failed' : 'completed',
+          status: event.isError || event.result?.isError ? 'failed' : 'completed',
+          ...((event.toolName === 'schematic_write' || (event.toolName === ngspiceTool.name && event.result?.details?.receipt)) && { sheetReceipt: event.result?.details?.receipt, sheetError: event.result?.details?.error ?? event.result?.details?.result?.error }),
           result: formatToolResult(event.result),
+          ...(typeof pcbNotice === 'string' && { pcbNotice }),
           durationMs: event.durationMs,
         },
       })
@@ -758,7 +1018,8 @@ async function runDesignTask(request: Request, response: Response, streaming: bo
         },
       },
     } : undefined
-    const result = await buildHardwareDesignGraph((prompt, onEvent) => runAgentPrompt(prompt, agentWorkspace, onEvent)).invoke({ task }, config)
+    const store = request.body?.edaProjectUuid && request.body?.workspacePath ? new DesignStore(agentWorkspace, text(request.body.edaProjectUuid)) : undefined
+    const result = await buildHardwareDesignGraph((prompt, onEvent) => runAgentPrompt(prompt, agentWorkspace, onEvent, store)).invoke({ task }, config)
     const responseBody = {
       text: result.review,
       stages: {

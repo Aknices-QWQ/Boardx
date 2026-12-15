@@ -4,6 +4,8 @@ import { invoke } from '@tauri-apps/api/core'
 
 type CompatibleApi = 'openai-completions' | 'openai-responses'
 type DiscoveredModel = { id: string; name: string; supportsImages?: boolean }
+type DesignModelRole = 'fast' | 'quality'
+type DesignModelAssignment = { providerId: string; modelId: string }
 
 type StoredProvider = {
   id: string
@@ -18,6 +20,7 @@ type ProviderSettingsResponse = {
   providers: StoredProvider[]
   activeProviderId: string
   activeModelId: string
+  designModelPools: Record<DesignModelRole, DesignModelAssignment | null>
   useSystemProxy: boolean
   legacyModel?: { id: string; baseUrl: string }
 }
@@ -25,7 +28,7 @@ type ProviderSettingsResponse = {
 type ModelSettingsProps = { apiBase: string }
 
 function ModelSettings({ apiBase }: ModelSettingsProps) {
-  const [settings, setSettings] = useState<ProviderSettingsResponse>({ providers: [], activeProviderId: '', activeModelId: '', useSystemProxy: false })
+  const [settings, setSettings] = useState<ProviderSettingsResponse>({ providers: [], activeProviderId: '', activeModelId: '', designModelPools: { fast: null, quality: null }, useSystemProxy: false })
   const [editingProviderId, setEditingProviderId] = useState('')
   const [name, setName] = useState('')
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1')
@@ -39,19 +42,14 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
   const selectedModel = models.find((model) => model.id === activeModelId)
 
   useEffect(() => {
-    void refreshSettings()
-  }, [])
-
-  async function refreshSettings() {
-    try {
-      const response = await fetchLocalApi(`${apiBase}/api/models/providers`)
-      const body = await response.json() as ProviderSettingsResponse & { error?: string }
-      if (!response.ok) throw new Error(body.error ?? '无法读取模型服务。')
-      setSettings(body)
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '无法连接 Pi Runtime。')
-    }
-  }
+    let active = true
+    void fetchProviderSettings(apiBase).then((value) => {
+      if (active) setSettings(value)
+    }).catch((cause: unknown) => {
+      if (active) setError(cause instanceof Error ? cause.message : '无法连接 Pi Runtime。')
+    })
+    return () => { active = false }
+  }, [apiBase])
 
   async function syncSystemProxy(url: string, enabled: boolean) {
     const proxyUrl = enabled ? await invoke<string | null>('resolve_system_proxy_for_url', { url }) : null
@@ -119,9 +117,9 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: editingProviderId || undefined, name, baseUrl, api, apiKey, models, activeModelId }),
       })
-      const body = await response.json() as ProviderSettingsResponse & { error?: string }
+      const body = await response.json() as Partial<ProviderSettingsResponse> & { error?: string }
       if (!response.ok) throw new Error(body.error ?? '模型服务保存失败。')
-      setSettings(body)
+      setSettings(normalizeProviderSettings(body))
       resetForm()
       setNotice('模型服务已保存，当前模型已设为活动模型。')
     } catch (cause) {
@@ -152,14 +150,36 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
     }
   }
 
+  async function selectDesignModel(role: DesignModelRole, value: string) {
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const assignment = value ? JSON.parse(value) as DesignModelAssignment : null
+      const response = await fetch(`${apiBase}/api/models/design-pools`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [role]: assignment }),
+      })
+      const body = await response.json() as Partial<ProviderSettingsResponse> & { error?: string }
+      if (!response.ok) throw new Error(body.error ?? '长程设计模型保存失败。')
+      setSettings(normalizeProviderSettings(body))
+      setNotice(`${role === 'fast' ? '快速模型' : '质量模型'}已更新。`)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '长程设计模型保存失败。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function deleteProvider(provider: StoredProvider) {
     if (!window.confirm(`删除模型服务“${provider.name}”？`)) return
     setError('')
     try {
       const response = await fetch(`${apiBase}/api/models/providers/${encodeURIComponent(provider.id)}`, { method: 'DELETE' })
-      const body = await response.json() as ProviderSettingsResponse & { error?: string }
+      const body = await response.json() as Partial<ProviderSettingsResponse> & { error?: string }
       if (!response.ok) throw new Error(body.error ?? '模型服务删除失败。')
-      setSettings(body)
+      setSettings(normalizeProviderSettings(body))
       if (editingProviderId === provider.id) resetForm()
       setNotice('模型服务已删除。')
     } catch (cause) {
@@ -192,9 +212,9 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
   return (
     <section className="model-settings-page">
       <header className="editor-page-heading">
-        <div className="file-breadcrumb"><span>设置</span><span>/</span><strong>模型服务</strong></div>
-        <h1>AI 模型服务</h1>
-        <p>连接 OpenAI 兼容 API，并选择 Boardx 任务使用的模型。</p>
+        <div className="file-breadcrumb"><span>设置</span><span>/</span><strong>AI 服务</strong></div>
+        <h1>模型与服务</h1>
+        <p>管理模型服务、活动模型，以及长程硬件设计使用的快速与质量模型。</p>
       </header>
 
       <section className="model-proxy-setting" aria-label="AI 服务网络">
@@ -216,6 +236,33 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
           <button className="ide-icon-button" title="编辑服务" aria-label={`编辑 ${provider.name}`} onClick={() => editProvider(provider)}><KeyRound size={14} /></button>
           <button className="ide-icon-button danger" title="删除服务" aria-label={`删除 ${provider.name}`} onClick={() => void deleteProvider(provider)}><Trash2 size={14} /></button>
         </article>)}
+      </section>
+
+      <section className="design-model-pools" aria-labelledby="design-model-pools-title">
+        <div className="ide-section-heading"><h2 id="design-model-pools-title">长程设计模型</h2><span className="design-pool-caption">使用上方已配置的模型服务</span></div>
+        <p>为多阶段设计任务指定执行模型。选择“自动匹配”时，将从已配置服务中寻找兼容候选。</p>
+        <div className="design-pool-grid">
+          {([
+            { role: 'fast' as const, title: '快速模型', detail: '阶段执行、资料整理与工具工作项' },
+            { role: 'quality' as const, title: '质量模型', detail: '总体计划、关键决策与阶段审查' },
+          ]).map(({ role, title, detail }) => {
+            const selected = settings.designModelPools[role]
+            const value = selected ? JSON.stringify(selected) : ''
+            const provider = selected && settings.providers.find((item) => item.id === selected.providerId)
+            const model = provider?.models.find((item) => item.id === selected?.modelId)
+            return <label className="design-pool-card" key={role}>
+              <span className="design-pool-card-heading"><strong>{title}</strong><small>{detail}</small></span>
+              <select aria-label={title} disabled={busy} value={value} onChange={(event) => void selectDesignModel(role, event.target.value)}>
+                <option value="">自动匹配候选</option>
+                {settings.providers.flatMap((item) => item.models.map((configuredModel) => <option
+                  value={JSON.stringify({ providerId: item.id, modelId: configuredModel.id })}
+                  key={`${item.id}:${configuredModel.id}`}
+                >{item.name} · {configuredModel.name}{item.apiKeyConfigured ? '' : '（需配置 Key）'}</option>))}
+              </select>
+              <small className="design-pool-status">{selected ? model ? `${provider?.name} · ${model.name}` : '已选择的模型不可用' : '按兼容候选自动选择'}</small>
+            </label>
+          })}
+        </div>
       </section>
 
       <section className="provider-editor" aria-labelledby="provider-editor-title">
@@ -256,4 +303,25 @@ async function fetchLocalApi(url: string, init?: RequestInit): Promise<Response>
     }
   }
   throw lastError instanceof Error ? lastError : new Error('Pi Runtime 未连接。')
+}
+
+function normalizeProviderSettings(value: Partial<ProviderSettingsResponse>): ProviderSettingsResponse {
+  return {
+    providers: Array.isArray(value.providers) ? value.providers : [],
+    activeProviderId: typeof value.activeProviderId === 'string' ? value.activeProviderId : '',
+    activeModelId: typeof value.activeModelId === 'string' ? value.activeModelId : '',
+    designModelPools: {
+      fast: value.designModelPools?.fast ?? null,
+      quality: value.designModelPools?.quality ?? null,
+    },
+    useSystemProxy: value.useSystemProxy === true,
+    legacyModel: value.legacyModel,
+  }
+}
+
+async function fetchProviderSettings(apiBase: string) {
+  const response = await fetchLocalApi(`${apiBase}/api/models/providers`)
+  const body = await response.json() as Partial<ProviderSettingsResponse> & { error?: string }
+  if (!response.ok) throw new Error(body.error ?? '无法读取模型服务。')
+  return normalizeProviderSettings(body)
 }

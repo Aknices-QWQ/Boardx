@@ -33,9 +33,12 @@ struct StartRequest {
     prompt: String,
     #[serde(default)]
     workspace_path: String,
+    #[serde(default)]
+    eda_project_uuid: Option<String>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct StartResponse {
     workflow_id: String,
     status: &'static str,
@@ -49,6 +52,14 @@ struct EventQuery {
 #[derive(Deserialize)]
 struct WorkflowEvent {
     events: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnswerRequest {
+    question_id: String,
+    answers: Vec<serde_json::Value>,
+    supplement: String,
 }
 
 #[tokio::main]
@@ -84,6 +95,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(workflow_events).post(record_workflow_event),
         )
         .route("/workflows/{id}/approve", post(approve_workflow))
+        .route("/workflows/{id}/pause", post(pause_workflow))
+        .route("/workflows/{id}/resume", post(resume_workflow))
+        .route("/workflows/{id}/answer", post(answer_workflow))
         .layer(
             CorsLayer::new()
                 .allow_origin([
@@ -132,8 +146,9 @@ async fn start_workflow(
             DesignInput {
                 prompt: prompt.to_owned(),
                 workspace_path: request.workspace_path,
-                agent_runtime_url: state.agent_runtime_url,
-                event_callback_url: state.event_callback_url,
+                eda_project_uuid: request.eda_project_uuid,
+                agent_runtime_url: state.agent_runtime_url.clone(),
+                event_callback_url: state.event_callback_url.clone(),
                 workflow_id: workflow_id.clone(),
             },
             WorkflowStartOptions::new(state.task_queue, workflow_id.clone()).build(),
@@ -169,9 +184,38 @@ async fn record_workflow_event(
     Path(id): Path<String>,
     Json(event): Json<WorkflowEvent>,
 ) -> StatusCode {
+    for item in &event.events {
+        let handle = state
+            .client
+            .get_workflow_handle::<DesignWorkflow>(id.clone());
+        match item.get("type").and_then(serde_json::Value::as_str) {
+            Some("user_question") => {
+                if let Some(question) = item.get("request") {
+                    let _ = handle
+                        .signal(
+                            DesignWorkflow::question_opened,
+                            question.clone(),
+                            WorkflowSignalOptions::default(),
+                        )
+                        .await;
+                }
+            }
+            Some("user_question_closed") => {
+                let _ = handle
+                    .signal(
+                        DesignWorkflow::question_closed,
+                        item.clone(),
+                        WorkflowSignalOptions::default(),
+                    )
+                    .await;
+            }
+            _ => {}
+        }
+    }
     let mut workflows = state.workflow_events.lock().await;
     let events = workflows.entry(id).or_default();
-    events.extend(event.events);
+    let remaining = 20_000usize.saturating_sub(events.len());
+    events.extend(event.events.into_iter().take(remaining));
     StatusCode::ACCEPTED
 }
 
@@ -201,4 +245,69 @@ async fn approve_workflow(
         .await
         .map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
     Ok(Json(serde_json::json!({ "status": "approved" })))
+}
+
+async fn pause_workflow(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let handle = state.client.get_workflow_handle::<DesignWorkflow>(id);
+    handle
+        .signal(DesignWorkflow::pause, (), WorkflowSignalOptions::default())
+        .await
+        .map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
+    Ok(Json(serde_json::json!({ "status": "pausing" })))
+}
+
+async fn resume_workflow(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let handle = state.client.get_workflow_handle::<DesignWorkflow>(id);
+    handle
+        .signal(DesignWorkflow::resume, (), WorkflowSignalOptions::default())
+        .await
+        .map_err(|error| (StatusCode::NOT_FOUND, error.to_string()))?;
+    Ok(Json(serde_json::json!({ "status": "running" })))
+}
+
+async fn answer_workflow(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(answer): Json<AnswerRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if Uuid::parse_str(&id).is_err()
+        || Uuid::parse_str(&answer.question_id).is_err()
+        || answer.supplement.len() > 2000
+        || answer.answers.len() > 8
+    {
+        return Err((StatusCode::BAD_REQUEST, "询问答复格式无效。".into()));
+    }
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/api/designs/tasks/{}/questions/{}/resolve",
+            state.agent_runtime_url.trim_end_matches('/'),
+            id,
+            answer.question_id
+        ))
+        .json(&serde_json::json!({
+            "answers": answer.answers,
+            "supplement": answer.supplement,
+        }))
+        .send()
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    if response.status() == StatusCode::ACCEPTED {
+        return Ok(Json(serde_json::json!({ "status": "answered" })));
+    }
+    let status = if response.status().is_client_error() {
+        response.status()
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    let message = response
+        .text()
+        .await
+        .unwrap_or_else(|_| "Pi Runtime 未能接收询问答复。".into());
+    Err((status, message))
 }

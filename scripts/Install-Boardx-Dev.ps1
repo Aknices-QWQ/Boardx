@@ -139,7 +139,7 @@ Update-UserPath $installDirectory $true
 
 Write-Host "已安装 boardx-dev 并绑定工作区：$workspace"
 Write-Host "当前用户 PATH 已包含：$installDirectory"
-Write-Host '可运行 boardx-dev status、start、stop 或 restart。'
+Write-Host '可运行 boardx-dev status、start、stop、restart 或 update。'
 } finally {
   if ($installerLockTaken) { $installerMutex.ReleaseMutex() }
   $installerMutex.Dispose()

@@ -22,10 +22,14 @@ export type ManagedProvider = {
   models: DiscoveredModel[]
 }
 
+export type DesignModelRole = 'fast' | 'quality'
+export type DesignModelAssignment = { providerId: string; modelId: string }
+
 type ModelSettingsFile = {
   providers: ManagedProvider[]
   activeProviderId: string
   activeModelId: string
+  designModelPools: Record<DesignModelRole, DesignModelAssignment | null>
   useSystemProxy: boolean
   systemProxyUrl: string | null
 }
@@ -80,6 +84,7 @@ export async function getModelSettings() {
     })),
     activeProviderId: settings.activeProviderId,
     activeModelId: settings.activeModelId,
+    designModelPools: settings.designModelPools,
     useSystemProxy: settings.useSystemProxy,
     legacyModel,
   }
@@ -117,6 +122,12 @@ export async function saveManagedProvider(input: {
       : [...settings.providers, provider],
     activeProviderId: id,
     activeModelId: input.activeModelId,
+    designModelPools: {
+      fast: settings.designModelPools.fast?.providerId === id && !models.some((model) => model.id === settings.designModelPools.fast?.modelId)
+        ? null : settings.designModelPools.fast,
+      quality: settings.designModelPools.quality?.providerId === id && !models.some((model) => model.id === settings.designModelPools.quality?.modelId)
+        ? null : settings.designModelPools.quality,
+    },
     useSystemProxy: settings.useSystemProxy,
     systemProxyUrl: settings.systemProxyUrl,
   }
@@ -170,6 +181,31 @@ export async function setActiveModel(providerId: string, modelId: string) {
   return { activeProviderId: providerId, activeModelId: modelId }
 }
 
+export async function setDesignModelPools(input: Partial<Record<DesignModelRole, DesignModelAssignment | null>>) {
+  const settings = await readModelSettings()
+  const designModelPools = { ...settings.designModelPools }
+  for (const role of ['fast', 'quality'] as const) {
+    if (!(role in input)) continue
+    const assignment = input[role]
+    if (assignment === null) {
+      designModelPools[role] = null
+      continue
+    }
+    if (!assignment || typeof assignment.providerId !== 'string' || typeof assignment.modelId !== 'string') {
+      throw new Error('长程设计模型配置无效。')
+    }
+    const configured = findConfiguredDesignModel(assignment, settings.providers)
+    if (!configured) throw new Error('所选模型不在已配置服务中，请先在 AI 服务设置中添加该模型。')
+    const credential = readStoredCredential(assignment.providerId, authPath)
+    if (credential?.type !== 'api_key' || !isAsciiApiKey(credential.key) || !credential.key) {
+      throw new Error(`模型服务“${configured.provider.name}”尚未配置有效 API Key。`)
+    }
+    designModelPools[role] = { providerId: assignment.providerId, modelId: assignment.modelId }
+  }
+  await writeModelSettings({ ...settings, designModelPools })
+  return getModelSettings()
+}
+
 export async function getModelProxySettings() {
   const settings = await readModelSettings()
   return { useSystemProxy: settings.useSystemProxy, systemProxyUrl: settings.systemProxyUrl }
@@ -190,9 +226,15 @@ export async function removeManagedProvider(providerId: string) {
   if (!provider) throw new Error('模型服务不存在。')
 
   const providers = settings.providers.filter((item) => item.id !== providerId)
-  const nextSettings: ModelSettingsFile = settings.activeProviderId === providerId
-    ? { ...settings, providers, activeProviderId: '', activeModelId: '' }
-    : { ...settings, providers }
+  const nextSettings: ModelSettingsFile = {
+    ...settings,
+    providers,
+    ...(settings.activeProviderId === providerId && { activeProviderId: '', activeModelId: '' }),
+    designModelPools: { ...settings.designModelPools },
+  }
+  for (const role of ['fast', 'quality'] as const) {
+    if (nextSettings.designModelPools[role]?.providerId === providerId) nextSettings.designModelPools[role] = null
+  }
   await writeModelSettings(nextSettings)
   const runtime = await getRuntime(settings)
   runtime.unregisterProvider(providerId)
@@ -229,6 +271,94 @@ export async function resolveActiveModel(): Promise<{ modelRuntime: ModelRuntime
   })
   const model = runtime.getModel('custom-openai', modelId)
   return model ? { modelRuntime: runtime, model } : undefined
+}
+
+export type ResolvedDesignModel = NonNullable<Awaited<ReturnType<typeof resolveActiveModel>>> & {
+  role: DesignModelRole
+  candidate: string
+  providerId: string
+  modelId: string
+}
+
+const designModelCandidates: Record<DesignModelRole, string[]> = {
+  fast: ['deepseekv4-flash', 'gpt luna'],
+  quality: ['sol', 'astra'],
+}
+const designModelPoolOffsets: Record<DesignModelRole, number> = { fast: 0, quality: 0 }
+
+/** Resolve compatibility labels against the models and credentials configured on this machine. */
+export async function resolveDesignModel(role: DesignModelRole): Promise<ResolvedDesignModel> {
+  const settings = await readModelSettings()
+  const runtime = await getRuntime(settings)
+  const assignment = settings.designModelPools[role]
+  if (assignment) {
+    const configured = findConfiguredDesignModel(assignment, settings.providers)
+    if (!configured) throw new Error(`长程设计${role === 'fast' ? '快速' : '质量'}模型配置已失效，请在设置中重新选择。`)
+    const credential = readStoredCredential(configured.provider.id, authPath)
+    if (credential?.type !== 'api_key' || !isAsciiApiKey(credential.key) || !credential.key) {
+      throw new Error(`长程设计${role === 'fast' ? '快速' : '质量'}模型的 API Key 不可用，请检查 AI 服务设置。`)
+    }
+    const model = runtime.getModel(configured.provider.id, configured.model.id)
+    if (!model) throw new Error(`长程设计模型 ${configured.model.id} 当前不可用，请检查 AI 服务配置。`)
+    return {
+      modelRuntime: runtime,
+      model,
+      role,
+      candidate: matchDesignModelCandidate(role, configured.model.id, configured.model.name) ?? configured.model.id,
+      providerId: configured.provider.id,
+      modelId: configured.model.id,
+    }
+  }
+  const available: ResolvedDesignModel[] = []
+
+  for (const provider of settings.providers) {
+    const credential = readStoredCredential(provider.id, authPath)
+    if (credential?.type !== 'api_key' || !isAsciiApiKey(credential.key) || !credential.key) continue
+    for (const configuredModel of provider.models) {
+      const model = runtime.getModel(provider.id, configuredModel.id)
+      if (!model) continue
+      const candidate = matchDesignModelCandidate(role, configuredModel.id, configuredModel.name)
+      if (!candidate) continue
+      available.push({ modelRuntime: runtime, model, role, candidate, providerId: provider.id, modelId: configuredModel.id })
+    }
+  }
+
+  if (available.length === 0) {
+    throw new Error(`模型池“${role === 'fast' ? '快速' : '质量'}”没有可用的已配置模型；请检查候选名称、供应商模型 ID 和 API Key。`)
+  }
+
+  // Sort all matches together: candidate labels are compatibility alternatives, not a priority list.
+  available.sort((left, right) => `${left.providerId}/${left.modelId}`.localeCompare(`${right.providerId}/${right.modelId}`))
+  const selected = available[designModelPoolOffsets[role] % available.length]
+  designModelPoolOffsets[role] = (designModelPoolOffsets[role] + 1) % available.length
+  return selected
+}
+
+export function findConfiguredDesignModel(assignment: DesignModelAssignment, providers: ManagedProvider[]) {
+  const provider = providers.find((item) => item.id === assignment.providerId)
+  const model = provider?.models.find((item) => item.id === assignment.modelId)
+  return provider && model ? { provider, model } : undefined
+}
+
+export function matchDesignModelCandidate(role: DesignModelRole, id: string, name: string) {
+  const candidates = designModelCandidates[role]
+  return candidates.find((label) => matchesModelLabel(label, id, name))
+}
+
+function matchesModelLabel(label: string, id: string, name: string) {
+  const wanted = normalizeModelLabel(label)
+  const idLabel = normalizeModelLabel(id)
+  const nameLabel = normalizeModelLabel(name)
+  if (wanted.length === 3) {
+    const exactToken = (value: string) => value.toLocaleLowerCase().split(/[^a-z0-9]+/).includes(wanted)
+    if (exactToken(id) || exactToken(name)) return true
+  }
+  return idLabel === wanted || nameLabel === wanted
+    || (wanted.length >= 6 && (idLabel.includes(wanted) || nameLabel.includes(wanted)))
+}
+
+function normalizeModelLabel(value: string) {
+  return value.toLocaleLowerCase().replace(/[^a-z0-9]/g, '')
 }
 
 async function getRuntime(settings?: ModelSettingsFile): Promise<ModelRuntime> {
@@ -277,6 +407,7 @@ async function readModelSettings(): Promise<ModelSettingsFile> {
       providers,
       activeProviderId: typeof parsed.activeProviderId === 'string' ? parsed.activeProviderId : '',
       activeModelId: typeof parsed.activeModelId === 'string' ? parsed.activeModelId : '',
+      designModelPools: normalizeDesignModelPools(parsed.designModelPools, providers),
       useSystemProxy: parsed.useSystemProxy === true,
       systemProxyUrl: typeof parsed.systemProxyUrl === 'string' ? parsed.systemProxyUrl : null,
     }
@@ -294,7 +425,21 @@ async function writeModelSettings(settings: ModelSettingsFile) {
 }
 
 function emptySettings(): ModelSettingsFile {
-  return { providers: [], activeProviderId: '', activeModelId: '', useSystemProxy: false, systemProxyUrl: null }
+  return { providers: [], activeProviderId: '', activeModelId: '', designModelPools: { fast: null, quality: null }, useSystemProxy: false, systemProxyUrl: null }
+}
+
+function normalizeDesignModelPools(value: unknown, providers: ManagedProvider[]): ModelSettingsFile['designModelPools'] {
+  const parsed = value && typeof value === 'object' ? value as Partial<Record<DesignModelRole, unknown>> : {}
+  const normalize = (role: DesignModelRole): DesignModelAssignment | null => {
+    const assignment = parsed[role]
+    if (!assignment || typeof assignment !== 'object') return null
+    const candidate = assignment as Partial<DesignModelAssignment>
+    if (typeof candidate.providerId !== 'string' || typeof candidate.modelId !== 'string') return null
+    return findConfiguredDesignModel({ providerId: candidate.providerId, modelId: candidate.modelId }, providers)
+      ? { providerId: candidate.providerId, modelId: candidate.modelId }
+      : null
+  }
+  return { fast: normalize('fast'), quality: normalize('quality') }
 }
 
 function normalizeBaseUrl(value: string): string {

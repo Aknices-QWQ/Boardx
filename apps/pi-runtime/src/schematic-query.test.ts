@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { decode } from '@toon-format/toon'
 import { schematicImageScript } from './easyeda-schematic-image.js'
-import { createSchematicTool } from './easyeda-schematic.js'
+import { createSchematicTool, planSchematicGroupMove, wireCoversPath, wirePaths } from './easyeda-schematic.js'
 import { placementIsSettled, placementSettlingScript, placementState } from './schematic-history.js'
 import { parseProtel2 } from './schematic-netlist.js'
 import { buildQueryGraph } from './schematic-query-graph.js'
@@ -39,10 +39,43 @@ const cap = (number: string): Selector => ({ kind: 'pin', unique: true, where: [
   { field: 'designator', op: 'eq', value: 'C1' }, { field: 'number', op: 'eq', value: number },
 ] })
 
+test('get_context drops unused model arguments but preserves requested fields and explicit targets', () => {
+  const { prepareArguments } = createSchematicTool()
+  assert.ok(prepareArguments)
+  const request = { action: 'get_context', contextFields: ['components', 'wires', 'netlist'] }
+  const extras = { graph: { snapshotId: 'unused' }, hotspot: { label: 'unused' }, pins: [], query: '', limit: 1, reviewFilter: {} }
+  for (const id of ['unused', ' UNUSED ', 'x', ' X ', '', ' ']) {
+    const target = { projectUuid: id, sheetId: id }
+    assert.deepEqual(prepareArguments({ ...request, ...extras, target }), request)
+  }
+  const target = { projectUuid: 'OtherProject', sheetId: 'OtherSheet' }
+  assert.deepEqual(prepareArguments({ ...request, ...extras, target }), { ...request, target })
+  const graph = { action: 'query_graph', graph: { version: 1, target: { sheetIds: ['main'] } } }
+  assert.deepEqual(prepareArguments(graph), graph)
+})
+
+test('get_context recognizes repeated filler across graph and hotspot without dropping other explicit targets', () => {
+  const { prepareArguments } = createSchematicTool()
+  assert.ok(prepareArguments)
+  const request = { action: 'get_context', contextFields: ['components', 'wires', 'netlist'] }
+  for (const id of ['x', 'dummy']) {
+    const target = { projectUuid: id, sheetId: id }
+    const graph = { version: 1, snapshotId: id, target: { projectUuid: id, schematicUuid: id, sheetIds: [id], sheetNames: [id] } }
+    const extras = { graph, hotspot: { label: id }, pins: [], reviewFilter: {}, query: '', limit: 1 }
+    assert.deepEqual(prepareArguments({ ...request, ...extras, target }), request)
+    const explicit = { projectUuid: 'WrongProject', sheetId: 'OtherSheet' }
+    assert.deepEqual(prepareArguments({ ...request, ...extras, target: explicit }), { ...request, target: explicit })
+  }
+  const sameIds = { ...request, target: { projectUuid: 'same', sheetId: 'same' } }
+  assert.deepEqual(prepareArguments(sameIds), sameIds)
+})
+
 test('incomplete schematic targets return actionable errors before accessing EDA', async () => {
   const tool = createSchematicTool()
-  for (const target of [{ projectUuid: 'project', sheetId: '' }, { projectUuid: ' ', sheetId: 'sheet' }]) {
-    const result = await tool.execute('invalid-target', { action: 'get_context', target } as never, new AbortController().signal, undefined, undefined as never)
+  for (const target of [{ projectUuid: 'project', sheetId: '' }, { projectUuid: ' ', sheetId: 'sheet' },
+    { projectUuid: 'project', sheetId: 'x' }, { projectUuid: 'x', sheetId: 'sheet' },
+    { projectUuid: 'project', sheetId: 'unused' }, { projectUuid: 'unused', sheetId: 'sheet' }]) {
+    const result = await tool.execute('invalid-target', { action: 'get_context', target }, new AbortController().signal, undefined, undefined as never)
     assert.match(JSON.stringify(result.details), /target 不完整/)
     assert.match(JSON.stringify(result.details), /省略 target/)
   }
@@ -272,6 +305,148 @@ test('an implicit single-page snapshot cannot be reused for a cross-page query',
   const narrowed = await query.execute({ version: 1, steps, snapshotId: crossSheet.snapshot.id })
   assert.ok('reason' in narrowed)
   assert.equal(narrowed.reason, 'snapshot_scope_mismatch')
+})
+
+test('merged EDA wires cover the requested bends and split branches but never jump gaps', () => {
+  const paths = [[840, 650, 750, 650], [840, 650, 840, 590], [990, 650, 840, 650], [990, 650, 990, 590]]
+  assert.deepEqual(wirePaths(paths.flat()), wirePaths(paths))
+  assert.ok(wireCoversPath(wirePaths(paths.flat()), [750, 650, 990, 650, 990, 590]))
+  assert.ok(wireCoversPath(paths, [840, 590, 840, 650]))
+  assert.ok(!wireCoversPath(paths, [840, 590, 990, 590]))
+  assert.ok(!wireCoversPath(paths, [840, 590, 990, 650]))
+  assert.ok(!wireCoversPath([[0, 0, 20, 0], [30, 0, 40, 0]], [0, 0, 40, 0]))
+})
+
+function groupMoveSnapshot(wires: Array<{ id: string; net: string; line: number[]; paths: number[][] }>, components: Array<{
+  id: string; designator: string; x: number; y: number; pins: Array<{ number: string; x: number; y: number }>
+}>, netlist: string) {
+  return {
+    projectUuid: 'project', projectName: 'fixture', sheetId: 'main', sheetName: 'Main', coordinateUnit: '10mil', gridSpacing: null,
+    components: components.map(component => ({ ...component, componentType: 'part', uniqueId: component.id, name: component.designator, rotation: 0,
+      pins: component.pins.map(pin => ({ ...pin, name: pin.number, rotation: 0 })) })),
+    wires: wires.map(wire => ({ ...wire, width: 10, color: null, lineType: null, bounds: { minX: 0, minY: 0, maxX: 100, maxY: 100 } })),
+    obstacles: [], netlist, hash: 'fixture',
+  }
+}
+
+test('group movement shifts selected components and simple internal wires as one plan', () => {
+  const snapshot = groupMoveSnapshot([
+    { id: 'wire-internal', net: 'RAIL', line: [0, 0, 50, 0, 100, 0], paths: [[0, 0, 50, 0, 100, 0]] },
+  ], [
+    { id: 'c1', designator: 'C1', x: 0, y: 0, pins: [{ number: '1', x: 0, y: 0 }] },
+    { id: 'r1', designator: 'R1', x: 100, y: 0, pins: [{ number: '1', x: 100, y: 0 }] },
+  ], `PROTEL NETLIST 2.0
+(
+RAIL
+C1-1 cap-1 1
+R1-1 res-1 1
+)`)
+  const plan = planSchematicGroupMove(snapshot, { type: 'moveComponentGroup', componentIds: ['c1', 'r1'], dx: 10, dy: 20 })
+  assert.deepEqual(plan.components.map(component => component.after), [{ x: 10, y: 20 }, { x: 110, y: 20 }])
+  assert.deepEqual(plan.internalWires[0].afterRoute, [10, 20, 60, 20, 110, 20])
+  assert.deepEqual(plan.disconnected, [])
+  assert.deepEqual(plan.unprocessed, [])
+})
+
+test('group movement plans a simple selected-to-unselected wire for disconnection', () => {
+  const snapshot = groupMoveSnapshot([
+    { id: 'wire-boundary', net: 'BOUNDARY', line: [0, 0, 50, 0, 100, 0], paths: [[0, 0, 50, 0, 100, 0]] },
+  ], [
+    { id: 'c1', designator: 'C1', x: 0, y: 0, pins: [{ number: '1', x: 0, y: 0 }] },
+    { id: 'c2', designator: 'C2', x: 300, y: 0, pins: [{ number: '1', x: 300, y: 0 }] },
+    { id: 'r1', designator: 'R1', x: 100, y: 0, pins: [{ number: '1', x: 100, y: 0 }] },
+  ], `PROTEL NETLIST 2.0
+(
+BOUNDARY
+C1-1 cap-1 1
+R1-1 res-1 1
+)`)
+  const plan = planSchematicGroupMove(snapshot, { type: 'moveComponentGroup', componentIds: ['c1', 'c2'], dx: 10, dy: 0 })
+  assert.equal(plan.internalWires.length, 0)
+  assert.equal(plan.disconnected.length, 1)
+  assert.equal(plan.disconnected[0].id, 'wire-boundary')
+  assert.deepEqual(plan.unprocessed, [])
+})
+
+test('group movement refuses shared or branched connections during preflight', () => {
+  const shared = groupMoveSnapshot([
+    { id: 'wire-shared', net: 'SHARED', line: [0, 0, 50, 0, 100, 0], paths: [[0, 0, 50, 0, 100, 0]] },
+  ], [
+    { id: 'c1', designator: 'C1', x: 0, y: 0, pins: [{ number: '1', x: 0, y: 0 }] },
+    { id: 'c2', designator: 'C2', x: 300, y: 0, pins: [{ number: '1', x: 300, y: 0 }] },
+    { id: 'r1', designator: 'R1', x: 100, y: 0, pins: [{ number: '1', x: 100, y: 0 }] },
+  ], `PROTEL NETLIST 2.0
+(
+SHARED
+C1-1 cap-1 1
+R1-1 res-1 1
+C2-1 cap-2 1
+)`)
+  const sharedPlan = planSchematicGroupMove(shared, { type: 'moveComponentGroup', componentIds: ['c1', 'c2'], dx: 10, dy: 0 })
+  assert.match(sharedPlan.unprocessed[0].reason, /其他成员/)
+
+  const branched = groupMoveSnapshot([
+    { id: 'wire-branch', net: 'BRANCH', line: [0, 0, 50, 0, 100, 0, 50, 50], paths: [[0, 0, 50, 0], [50, 0, 100, 0], [50, 0, 50, 50]] },
+  ], [
+    { id: 'c1', designator: 'C1', x: 0, y: 0, pins: [{ number: '1', x: 0, y: 0 }] },
+    { id: 'c2', designator: 'C2', x: 300, y: 0, pins: [{ number: '1', x: 300, y: 0 }] },
+    { id: 'r1', designator: 'R1', x: 100, y: 0, pins: [{ number: '1', x: 100, y: 0 }] },
+  ], `PROTEL NETLIST 2.0
+(
+BRANCH
+C1-1 cap-1 1
+R1-1 res-1 1
+)`)
+  const branchedPlan = planSchematicGroupMove(branched, { type: 'moveComponentGroup', componentIds: ['c1', 'c2'], dx: 10, dy: 0 })
+  assert.match(branchedPlan.unprocessed[0].reason, /分叉/)
+})
+
+test('group movement resolves unnamed wires from endpoint pins in the netlist', () => {
+  const snapshot = groupMoveSnapshot([
+    { id: 'wire-internal', net: '', line: [940, 620, 925, 620, 925, 620, 925, 585], paths: [[940, 620, 925, 620], [925, 620, 925, 585]] },
+    { id: 'wire-boundary', net: '', line: [990, 590, 990, 620, 990, 620, 980, 620], paths: [[990, 590, 990, 620], [990, 620, 980, 620]] },
+  ], [
+    { id: 'r1', designator: 'R1', x: 960, y: 620, pins: [{ number: '1', x: 940, y: 620 }, { number: '2', x: 980, y: 620 }] },
+    { id: 'r2', designator: 'R2', x: 925, y: 565, pins: [{ number: '1', x: 925, y: 585 }, { number: '2', x: 925, y: 545 }] },
+    { id: 'c1', designator: 'C1', x: 990, y: 570, pins: [{ number: '1', x: 990, y: 590 }, { number: '2', x: 990, y: 550 }] },
+  ], `PROTEL NETLIST 2.0
+(
+$1N25
+R1-1 res-1 1
+R2-1 res-2 1
+)
+(
+$1N26
+R1-2 res-1 2
+C1-1 cap-1 1
+)`)
+  const plan = planSchematicGroupMove(snapshot, { type: 'moveComponentGroup', componentIds: ['r1', 'r2'], dx: -3, dy: 0 })
+  assert.equal(plan.internalWires.length, 1)
+  assert.equal(plan.internalWires[0].id, 'wire-internal')
+  assert.equal(plan.internalWires[0].net, '$1N25')
+  assert.deepEqual(plan.internalWires[0].afterRoute, [937, 620, 922, 620, 922, 585])
+  assert.equal(plan.disconnected.length, 1)
+  assert.equal(plan.disconnected[0].id, 'wire-boundary')
+  assert.equal(plan.disconnected[0].net, '$1N26')
+  assert.deepEqual(plan.unprocessed, [])
+})
+
+test('group movement refuses unnamed wires whose endpoint pins have no unique netlist network', () => {
+  const snapshot = groupMoveSnapshot([
+    { id: 'wire-unknown', net: '', line: [0, 0, 100, 0], paths: [[0, 0, 100, 0]] },
+  ], [
+    { id: 'c1', designator: 'C1', x: 0, y: 0, pins: [{ number: '1', x: 0, y: 0 }] },
+    { id: 'r1', designator: 'R1', x: 100, y: 0, pins: [{ number: '1', x: 100, y: 0 }] },
+  ], `PROTEL NETLIST 2.0
+(
+$1N1
+C1-1 cap-1 1
+)`)
+  const plan = planSchematicGroupMove(snapshot, { type: 'moveComponentGroup', componentIds: ['c1', 'r1'], dx: 10, dy: 0 })
+  assert.equal(plan.internalWires.length, 0)
+  assert.equal(plan.disconnected.length, 0)
+  assert.equal(plan.unprocessed.length, 1)
+  assert.match(plan.unprocessed[0].reason, /无法唯一对应网表/)
 })
 
 function placementBody(designator: string | null, uniqueId: string, zIndex = 2, x = 210) {

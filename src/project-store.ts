@@ -1,7 +1,27 @@
-import type { UserQuestionResult } from '../shared/user-question'
+import type { UserQuestionRequest, UserQuestionResult } from '../shared/user-question'
 import type { DrawingMode, SheetReceipt } from '../shared/schematic-history.js'
 
 export type DesignStages = { requirements: string; components: string; schematic: string; simulation: string; pcb: string }
+export type DesignModelMetric = {
+  role: 'fast' | 'quality'
+  candidate: string
+  providerId: string
+  modelId: string
+  durationMs: number
+  modelCalls: number
+  toolCalls: number
+  toolDurationMs: number
+  error?: string
+}
+export type DesignStageCheckpoint = {
+  stage: string
+  artifact: string
+  passed: boolean
+  retryCount: number
+  verification: unknown
+  metrics: DesignModelMetric[]
+  toolReceipts: unknown[]
+}
 export type ToolActivity = {
   id: string
   name: string
@@ -10,6 +30,7 @@ export type ToolActivity = {
   args: unknown
   status: 'running' | 'completed' | 'failed'
   result?: string
+  modelResult?: string
   pcbNotice?: string
   sheetReceipt?: SheetReceipt
   sheetError?: string
@@ -28,7 +49,14 @@ export type Run = {
   time: string
   mode: 'single' | 'multi' | 'temporal'
   stages?: DesignStages
+  plan?: string
+  checkpoints?: DesignStageCheckpoint[]
+  metrics?: DesignModelMetric[]
+  currentStage?: string
+  question?: UserQuestionRequest
+  paused?: boolean
   workflowId?: string
+  sourceReplyId?: string
   status?: string
   activities?: ToolActivity[]
   timeline?: ChatTimelineItem[]

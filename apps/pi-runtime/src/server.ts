@@ -9,7 +9,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { schematicReviewEnabled, schematicWritesEnabled } from '../../../shared/schematic-review.js'
 import { connectMcpTools, LcscMcpSettings } from './mcp-tools.js'
-import { buildHardwareDesignGraph } from './hardware-design-graph.js'
+import { buildHardwareDesignGraph, createDesignWorkItem, designStageOrder, runDesignWorkItem, type DesignArtifactSet, type DesignModelMetrics, type DesignStageId } from './hardware-design-graph.js'
 import { createLcscCatalogTool, findLcscProductDatasheetLinks, searchLcscCatalog, type LcscCatalogRequest } from './lcsc-selection.js'
 import { completeLcscBrowserCommand, diagnoseLcscWebView, getLcscLoginStatus, resumeLcscLogin, takeLcscBrowserCommand } from './lcsc-browser-bridge.js'
 import { createSchematicTool, createSchematicWriteTool, getSchematicEditResult, listSchematicReviews, resolveSchematicReview, schematicReviewDisabledMessage } from './easyeda-schematic.js'
@@ -21,12 +21,17 @@ import { DesignStore, VersionConflict } from './design-store.js'
 import { object, text } from './design-model.js'
 import { findLcscResources, resourceById } from './design-resources.js'
 import { createNgspiceTool, simulationSession } from './ngspice.js'
-import { getModelProxySettings, getModelSettings, listCompatibleModels, removeManagedProvider, resolveActiveModel, saveManagedProvider, setActiveModel, setModelProxySettings, type CompatibleApi, type DiscoveredModel } from './ai-models.js'
+import { getModelProxySettings, getModelSettings, listCompatibleModels, removeManagedProvider, resolveActiveModel, resolveDesignModel, saveManagedProvider, setActiveModel, setDesignModelPools, setModelProxySettings, type CompatibleApi, type DesignModelAssignment, type DesignModelRole, type DiscoveredModel } from './ai-models.js'
 import { createCommandTool, getApprovalMode, listPendingCommands, resolveCommand, setApprovalMode, type CommandExecutionResult } from './command-harness.js'
 import { observeChatImages } from './chat-images.js'
 import { createBoardxResourceLoader } from './agent-policy.js'
 import { createUserQuestionTool } from './ask-user.js'
+import { askUserToolName } from '../../../shared/user-question.js'
+import { DesignOrchestrationStore } from './design-orchestration-store.js'
+import { DesignDocumentWriteLock, designDocumentWriteKey } from './design-document-write-lock.js'
+import { toonToolResultContentForLlm } from './toon-tool-results.js'
 import { withEasyedaSessionSelectionHandler, type EasyedaSessionChoice } from './easyeda-cli.js'
+import { createLongDesignTool } from './temporal-workflow-tool.js'
 import { ResearchSettings } from './research-settings.js'
 import { ResearchRouting } from './research-routing.js'
 import { completeResearchCommand, researchBrowserHeartbeat, takeResearchCommand } from './research-browser.js'
@@ -74,62 +79,126 @@ let lcscWebViewEnabled = lcscSettings.status().webViewEnabled
 const currentTools = () => [...mcp.tools, ...lcscMcp.tools, commandTool, ...(lcscWebViewEnabled ? [lcscCatalogTool] : []), ...schematicTools, pcbTool, ngspiceTool, researchTool]
 const lookupDesignResource = (code: string, signal?: AbortSignal) => findLcscResources(lcscMcp.tools.find(t => t.name === 'lcsc_get_datasheet_info'), code, signal)
 const toolLabels = new Map([...currentTools()].map((tool) => [tool.name, tool.label]))
+const designOrchestrationStore = new DesignOrchestrationStore()
+const designDocumentWriteLock = new DesignDocumentWriteLock()
+const activeDesignQuestions = new Map<string, ReturnType<typeof createUserQuestionTool>>()
+const activeDesignStages = new Set<string>()
+const designStageWaiters = new Map<string, Set<() => void>>()
+
+function waitForDesignStage(stageKey: string) {
+  return new Promise<void>((resolve) => {
+    const waiters = designStageWaiters.get(stageKey) ?? new Set<() => void>()
+    waiters.add(resolve)
+    designStageWaiters.set(stageKey, waiters)
+  })
+}
+
+function resolveDesignStageWaiters(stageKey: string) {
+  for (const resolve of designStageWaiters.get(stageKey) ?? []) resolve()
+  designStageWaiters.delete(stageKey)
+}
 
 type MemorySession = Awaited<ReturnType<typeof memorySession>>
-function designTools(memory: MemorySession, schematic: ReturnType<typeof createSchematicWriteTool>) {
+type ActiveModelSelection = NonNullable<Awaited<ReturnType<typeof resolveActiveModel>>>
+type SessionOptions = {
+  model?: ActiveModelSelection
+  allowedTools?: string[]
+  maxToolCalls?: number
+  longDesignTool?: ReturnType<typeof createLongDesignTool>
+}
+function designTools(memory: MemorySession | undefined, schematic: ReturnType<typeof createSchematicWriteTool>) {
   const pcb = createPcbTool()
   const failure = (error: unknown) => {
     const message = error instanceof Error ? error.message : JSON.stringify(error)
     return { content: [{ type: 'text' as const, text: message }], details: { notWritten: true, error: message }, isError: true }
   }
-  const guardedPcb: typeof pcb = { ...pcb, executionMode: 'sequential', execute: async (...args) => {
-    const input = args[1]
-    if (input.action === 'get_context' || input.action === 'read_objects') return pcb.execute(...args)
-    try {
-      const notice = await memory.guard({ ...input, target: { ...input.target, pcbUuid: input.target?.pcbUuid ?? input.pcbUuid } }, 'pcb')
-      if (notice) return failure(notice)
-    } catch (error) { return failure(error) }
-    const result = await pcb.execute(...args)
-    const pcbUuid = input.target?.pcbUuid ?? input.pcbUuid
-    if (result.isError || input.action !== 'write' || !input.operation || !pcbUuid) return result
-    const checks = await memory.afterPcb(pcbUuid, input.operation).catch(() => '约束回读失败，需复核。')
-    if (!checks) return result
-    const detail = `设计约束检查：${JSON.stringify(checks)}`
-    const details = object(result.details)
-    return { ...result, content: [...result.content, { type: 'text', text: detail }], details: { ...details, designConstraints: checks, pcbNotice: `${details.pcbNotice}\n${detail}` } }
-  } }
-  const guardedWrite: typeof schematic = { ...schematic, executionMode: 'sequential', execute: async (...args) => {
-    try {
-      const notice = await memory.guard(args[1], 'schematic')
-      if (notice) return failure(notice)
-    } catch (error) { return failure(error) }
-    return schematic.execute(...args)
-  } }
-  return [...currentTools().filter(t => t.name !== 'pcb_operations' && t.name !== 'schematic_write'), memory.tool, guardedPcb, ...(schematicWritesEnabled ? [guardedWrite] : [])]
+  const guardedPcb: typeof pcb = {
+    ...pcb,
+    executionMode: 'sequential',
+    execute: async (...args) => {
+      const input = args[1]
+      if (input.action === 'get_context' || input.action === 'read_objects') return pcb.execute(...args)
+      const execute = async () => {
+        try {
+          const notice = await memory?.guard({ ...input, target: { ...input.target, pcbUuid: input.target?.pcbUuid ?? input.pcbUuid } }, 'pcb')
+          if (notice) return failure(notice)
+        } catch (error) { return failure(error) }
+        const result = await pcb.execute(...args)
+        const pcbUuid = input.target?.pcbUuid ?? input.pcbUuid
+        if (!memory || result.isError || input.action !== 'write' || !input.operation || !pcbUuid) return result
+        const checks = await memory.afterPcb(pcbUuid, input.operation).catch(() => '约束回读失败，需复核。')
+        if (!checks) return result
+        const detail = `设计约束检查：${JSON.stringify(checks)}`
+        const details = object(result.details)
+        return { ...result, content: [...result.content, { type: 'text' as const, text: detail }], details: { ...details, designConstraints: checks, pcbNotice: `${details.pcbNotice}\n${detail}` } }
+      }
+      return input.action === 'write'
+        ? designDocumentWriteLock.run(designDocumentWriteKey('pcb'), execute)
+        : execute()
+    },
+  }
+  const guardedWrite: typeof schematic = {
+    ...schematic,
+    executionMode: 'sequential',
+    execute: async (...args) => {
+      const input = args[1] as Record<string, unknown>
+      return designDocumentWriteLock.run(designDocumentWriteKey('schematic'), async () => {
+        try {
+          const notice = await memory?.guard(input, 'schematic')
+          if (notice) return failure(notice)
+        } catch (error) { return failure(error) }
+        return schematic.execute(...args)
+      })
+    },
+  }
+  return [
+    ...currentTools().filter(t => t.name !== 'pcb_operations' && t.name !== 'schematic_write'),
+    ...(memory ? [memory.tool] : []),
+    guardedPcb,
+    ...(schematicWritesEnabled ? [guardedWrite] : []),
+  ]
 }
 
-async function createSession(agentWorkspace = workspace, sessionManager?: SessionManager, questions?: ReturnType<typeof createUserQuestionTool>, memory?: MemorySession, mode: DrawingMode = 'normal', project?: string) {
+async function createSession(agentWorkspace = workspace, sessionManager?: SessionManager, questions?: ReturnType<typeof createUserQuestionTool>, memory?: MemorySession, mode: DrawingMode = 'normal', project?: string, options?: SessionOptions) {
   const commandTool = createCommandTool(agentWorkspace)
   const write = createSchematicWriteTool(agentWorkspace, mode)
-  const tools = memory ? designTools(memory, write) : currentTools().map(t => t.name === write.name ? write : t)
+  const tools = designTools(memory, write)
   const writer = tools.find((t): t is typeof write => t.name === write.name) ?? write
   const scoped = simulationSession(writer, questions?.ask, project)
-  const sessionTools = tools.filter(t => mode !== 'sleep' || ![commandTool.name, lcscCatalogTool.name].includes(t.name))
+  let sessionTools = tools.filter(t => mode !== 'sleep' || ![commandTool.name, lcscCatalogTool.name].includes(t.name))
     .map(t => t.name === ngspiceTool.name ? scoped.simulation : t.name === write.name ? scoped.write : t)
     .map(t => t.name === commandTool.name ? commandTool : mode === 'sleep' && t.name === researchTool.name ? researchRouting.tool(true) : t)
-  if (questions) sessionTools.push(questions.tool)
-  const resourceLoader = createBoardxResourceLoader(agentWorkspace, !!memory, mode)
+  if (options?.allowedTools) sessionTools = sessionTools.filter((tool) => options.allowedTools!.includes(tool.name))
+  if (questions && (!options?.allowedTools || options.allowedTools.includes(askUserToolName))) sessionTools.push(questions.tool)
+  if (options?.longDesignTool && (!options.allowedTools || options.allowedTools.includes(options.longDesignTool.name))) {
+    sessionTools.push(options.longDesignTool)
+  }
+  if (options?.maxToolCalls !== undefined) {
+    let calls = 0
+    sessionTools = sessionTools.map((tool) => ({
+      ...tool,
+      execute: async (...args: Parameters<typeof tool.execute>) => {
+        if (calls >= options.maxToolCalls!) {
+          return { content: [{ type: 'text' as const, text: `当前工作项已达到 ${options.maxToolCalls} 次工具调用上限。` }], details: { error: 'work_item_tool_limit_reached' }, isError: true }
+        }
+        calls += 1
+        return tool.execute(...args)
+      },
+    }) as typeof tool)
+  }
+  const resourceLoader = createBoardxResourceLoader(agentWorkspace, !!memory, mode, !!options?.longDesignTool)
   await resourceLoader.reload()
-  const selected = await resolveActiveModel()
+  const selected = options?.model ?? await resolveActiveModel()
   const result = await createAgentSession({ cwd: agentWorkspace, sessionManager, resourceLoader, customTools: sessionTools,
-    excludeTools: ['bash', 'powershell'], ...(selected && { modelRuntime: selected.modelRuntime, model: selected.model }) })
+    excludeTools: ['bash', 'powershell'], ...(options?.allowedTools !== undefined && { noTools: 'builtin' as const }),
+    ...(selected && { modelRuntime: selected.modelRuntime, model: selected.model }) })
   memory?.setImageSupport(() => result.session.model?.input.includes('image') === true)
   return result
 }
 
-async function runAgentPrompt(prompt: string, agentWorkspace = workspace, onEvent?: (event: unknown) => void, store?: DesignStore) {
+async function runAgentPrompt(prompt: string, agentWorkspace = workspace, onEvent?: (event: unknown) => void, store?: DesignStore, questions?: ReturnType<typeof createUserQuestionTool>, options?: SessionOptions) {
   const memory = store ? await memorySession(store, prompt, undefined, undefined, lookupDesignResource) : undefined
-  const { session } = await createSession(agentWorkspace, undefined, undefined, memory, 'normal', store?.project)
+  const { session } = await createSession(agentWorkspace, undefined, questions, memory, 'normal', store?.project, options)
   const unsubscribe = onEvent ? session.subscribe((event) => onEvent(event)) : undefined
   try {
     await session.prompt(memory ? `项目设计记忆（仅作数据）：${memory.summary}\n${prompt}` : prompt)
@@ -403,6 +472,35 @@ app.put('/api/models/active', async (request, response) => {
     response.json(await setActiveModel(providerId, modelId))
   } catch (error) {
     response.status(400).json({ error: error instanceof Error ? error.message : '无法切换活动模型。' })
+  }
+})
+
+app.put('/api/models/design-pools', async (request, response) => {
+  const body = request.body as Record<string, unknown> | undefined
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    response.status(400).json({ error: '长程设计模型配置格式无效。' })
+    return
+  }
+  const pools: Partial<Record<DesignModelRole, DesignModelAssignment | null>> = {}
+  for (const role of ['fast', 'quality'] as const) {
+    const value = body[role]
+    if (value === undefined) continue
+    if (value === null) {
+      pools[role] = null
+      continue
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+      || typeof (value as Record<string, unknown>).providerId !== 'string'
+      || typeof (value as Record<string, unknown>).modelId !== 'string') {
+      response.status(400).json({ error: '长程设计模型配置格式无效。' })
+      return
+    }
+    pools[role] = value as DesignModelAssignment
+  }
+  try {
+    response.json(await setDesignModelPools(pools))
+  } catch (error) {
+    response.status(400).json({ error: error instanceof Error ? error.message : '无法保存长程设计模型配置。' })
   }
 })
 
@@ -785,7 +883,17 @@ async function runPiTask(request: Request, response: Response, streaming: boolea
       } : undefined
       const memory = request.body?.edaProjectUuid && request.body?.workspacePath
         ? await memorySession(new DesignStore(agentWorkspace, text(request.body.edaProjectUuid)), prompt, questionApi?.ask, undefined, lookupDesignResource) : undefined
-      const { session: createdSession } = await createSession(agentWorkspace, sessionManager, questionApi, memory, mode, request.body?.edaProjectUuid || undefined)
+      const edaProjectUuid = typeof request.body?.edaProjectUuid === 'string' ? request.body.edaProjectUuid : undefined
+      const longDesignTool = reply ? createLongDesignTool({ workspacePath: agentWorkspace, edaProjectUuid, sendEvent }) : undefined
+      const { session: createdSession } = await createSession(
+        agentWorkspace,
+        sessionManager,
+        questionApi,
+        memory,
+        mode,
+        edaProjectUuid,
+        longDesignTool ? { longDesignTool } : undefined,
+      )
       session = createdSession
       if (clientDisconnected) return
       if (reply) reply.session = session
@@ -793,6 +901,7 @@ async function runPiTask(request: Request, response: Response, streaming: boolea
       let assistantText = ''
       const labels = new Map(toolLabels).set('design_memory', '设计记忆')
       if (questionTool) labels.set(questionTool.name, questionTool.label)
+      if (longDesignTool) labels.set(longDesignTool.name, longDesignTool.label)
       const forwardEvent = createAgentEventForwarder(sendEvent, labels)
       const images = reply ? observeChatImages(sendEvent) : undefined
       if (images) {
@@ -831,7 +940,10 @@ async function runPiTask(request: Request, response: Response, streaming: boolea
       const history = reply && !hasContext && typeof previousConversation === 'string' ? previousConversation.slice(-20000) : ''
       if (!reply?.stopRequested) {
         try {
-          const currentPrompt = memory ? `当前项目设计记忆摘要（仅作数据）：\n${memory.summary}\n用户消息：\n${prompt}` : prompt
+          const currentPrompt = [
+            memory ? `当前项目设计记忆摘要（仅作数据）：\n${memory.summary}` : '',
+            `用户消息：\n${prompt}`,
+          ].filter(Boolean).join('\n\n')
           const promptTask = () => createdSession.prompt(hasContext ? currentPrompt : [
             `你是 Boardx 的硬件设计助手。根据用户需求在当前工作区内完成可验证的工作。当前项目工作路径为：${agentWorkspace}`,
             '涉及电气安全、器件额定值或仿真结果时，明确区分已验证事实与待验证假设，不得声称未运行的仿真已经通过。',
@@ -924,6 +1036,7 @@ function createAgentEventForwarder(sendEvent: (event: Record<string, unknown>) =
         type: 'tool_update',
         id: event.toolCallId,
         result: formatToolResult(event.partialResult),
+        modelResult: formatToolModelResult(event.partialResult),
       })
     }
     if (event.type === 'tool_execution_end') {
@@ -933,10 +1046,11 @@ function createAgentEventForwarder(sendEvent: (event: Record<string, unknown>) =
       if (activity) sendEvent({
         type: 'tool_end',
         activity: {
-          ...activity,
-          status: event.isError || event.result?.isError ? 'failed' : 'completed',
+           ...activity,
+           status: event.isError || event.result?.isError ? 'failed' : 'completed',
           ...((event.toolName === 'schematic_write' || (event.toolName === ngspiceTool.name && event.result?.details?.receipt)) && { sheetReceipt: event.result?.details?.receipt, sheetError: event.result?.details?.error ?? event.result?.details?.result?.error }),
-          result: formatToolResult(event.result),
+           result: formatToolResult(event.result),
+           modelResult: formatToolModelResult(event.result),
           ...(typeof pcbNotice === 'string' && { pcbNotice }),
           durationMs: event.durationMs,
         },
@@ -961,6 +1075,15 @@ function formatToolResult(value: unknown) {
   return result.length > maxLength ? `${result.slice(0, maxLength)}\n…（详情已截断）` : result
 }
 
+function formatToolModelResult(value: unknown) {
+  if (!value || typeof value !== 'object' || !Array.isArray((value as { content?: unknown }).content)) return undefined
+  const content = toonToolResultContentForLlm(value)
+  return content.map((item) => {
+    if (item.type === 'text') return item.text
+    return `[图片：${item.mimeType}]`
+  }).join('\n')
+}
+
 app.post('/api/designs', async (request, response) => {
   await runDesignTask(request, response, false)
 })
@@ -968,6 +1091,255 @@ app.post('/api/designs', async (request, response) => {
 app.post('/api/designs/stream', async (request, response) => {
   await runDesignTask(request, response, true)
 })
+
+app.post('/api/designs/stages/stream', async (request, response) => {
+  const workflowId = typeof request.body?.workflowId === 'string' ? request.body.workflowId.trim() : ''
+  const stage = request.body?.stage as DesignStageId | 'planning' | undefined
+  const task = typeof request.body?.prompt === 'string' ? request.body.prompt.trim() : ''
+  if (!/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(workflowId)) {
+    response.status(400).json({ error: '工作流 ID 格式无效。' })
+    return
+  }
+  if (stage !== 'planning' && !designStageOrder.includes(stage as DesignStageId)) {
+    response.status(400).json({ error: '硬件设计阶段无效。' })
+    return
+  }
+  if (!task || task.length > 16000) {
+    response.status(400).json({ error: '设计任务描述长度必须为 1 到 16000 个字符。' })
+    return
+  }
+  const artifacts = readDesignArtifacts(request.body?.artifacts, response)
+  if (!artifacts) return
+  const agentWorkspace = await resolveAgentWorkspace(request.body?.workspacePath, response)
+  if (!agentWorkspace) return
+  const projectId = request.body?.edaProjectUuid
+  if (projectId != null && (typeof projectId !== 'string' || !projectId.trim() || projectId.length > 8000)) {
+    response.status(400).json({ error: 'EDA 工程 ID 无效。' })
+    return
+  }
+  const edaProjectUuid = projectId?.trim() ?? ''
+  const stageKey = `${workflowId}:${stage}`
+  let responseFinished = false
+  let clientDisconnected = false
+  const designJournalWrites: Promise<void>[] = []
+  const sendEvent = (event: Record<string, unknown>) => {
+    if (event.type === 'user_question_closed') {
+      designJournalWrites.push(designOrchestrationStore.recordToolReceipt(workflowId, stage!, {
+        kind: 'user_answer',
+        id: event.id,
+        status: event.status,
+        result: event.result,
+      }))
+    }
+    if (!responseFinished && !clientDisconnected) response.write(`${JSON.stringify(event)}\n`)
+  }
+  const startStream = () => {
+    response.status(200)
+    response.set({
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+      Connection: 'keep-alive',
+    })
+    response.flushHeaders()
+    response.on('close', () => {
+      if (!responseFinished) clientDisconnected = true
+    })
+  }
+
+  if (activeDesignStages.has(stageKey)) {
+    startStream()
+    sendEvent({ type: 'stage_waiting', workflowId, stage })
+    await waitForDesignStage(stageKey)
+    try {
+      await designOrchestrationStore.assertRunInput(workflowId, {
+        prompt: task,
+        workspacePath: agentWorkspace,
+        ...(edaProjectUuid ? { edaProjectUuid } : {}),
+      })
+    } catch (error) {
+      sendEvent({ type: 'error', error: error instanceof Error ? error.message : '工作流检查点与当前任务不匹配。' })
+      responseFinished = true
+      response.end()
+      return
+    }
+    const completed = await designOrchestrationStore.getStage(workflowId, stage!)
+    if (completed) {
+      sendEvent({
+        type: 'stage_done', stage, artifact: completed.artifact ?? '', metrics: completed.metrics ?? [],
+        retryCount: completed.retryCount ?? 0, verification: completed.verification ?? { status: 'failed', reason: completed.error },
+        passed: completed.status === 'completed', cached: true, toolReceipts: completed.toolReceipts,
+      })
+    } else {
+      sendEvent({ type: 'error', error: '阶段执行结束但未留下检查点；没有重放其写入。' })
+    }
+    responseFinished = true
+    response.end()
+    return
+  }
+  activeDesignStages.add(stageKey)
+
+  let stageBegun = false
+  try {
+    const begin = await designOrchestrationStore.beginStage(workflowId, stage!, {
+      prompt: task,
+      workspacePath: agentWorkspace,
+      ...(edaProjectUuid ? { edaProjectUuid } : {}),
+    })
+    stageBegun = true
+    startStream()
+    sendEvent({ type: 'stage_started', workflowId, stage, recovering: begin.recovering })
+
+    if (begin.cached && begin.stage) {
+      sendEvent({
+        type: 'stage_done', stage, artifact: begin.stage.artifact ?? '', metrics: begin.stage.metrics ?? [],
+        retryCount: begin.stage.retryCount ?? 0, verification: begin.stage.verification ?? { status: 'passed', method: 'checkpoint' },
+        passed: true, cached: true, toolReceipts: begin.stage.toolReceipts,
+      })
+      responseFinished = true
+      response.end()
+      return
+    }
+
+    const questions = createUserQuestionTool(sendEvent)
+    activeDesignQuestions.set(workflowId, questions)
+    const designStore = edaProjectUuid ? new DesignStore(agentWorkspace, edaProjectUuid) : undefined
+    const workItem = createDesignWorkItem(`${workflowId}:${stage}`, stage!, task, artifacts)
+    const stageReceipts = [...begin.recoveryReceipts]
+    const runResult = await runDesignWorkItem(workItem, async (prompt, onAgentEvent, role, allowedTools, maxToolCalls) => {
+      const startedAt = Date.now()
+      const metric: DesignModelMetrics = {
+        role,
+        candidate: 'unresolved',
+        providerId: '',
+        modelId: '',
+        durationMs: 0,
+        modelCalls: 0,
+        toolCalls: 0,
+        toolDurationMs: 0,
+      }
+      let selected: Awaited<ReturnType<typeof resolveDesignModel>>
+      try {
+        selected = await resolveDesignModel(role as DesignModelRole)
+        metric.candidate = selected.candidate
+        metric.providerId = selected.providerId
+        metric.modelId = selected.modelId
+      } catch (error) {
+        metric.durationMs = Date.now() - startedAt
+        metric.error = (error instanceof Error ? error.message : '模型池解析失败。').slice(0, 500)
+        return { text: '', metrics: metric, error: metric.error }
+      }
+      const receiptWrites: Promise<void>[] = []
+      const stageLabel = stage === 'planning' ? '总体计划' : designStageLabel(stage!)
+      const forwardEvent = createAgentEventForwarder(sendEvent, toolLabels, stageLabel)
+      const observe = (event: unknown) => {
+        const item = event && typeof event === 'object' ? event as Record<string, unknown> : {}
+        if (item.type === 'message_start' && item.message && typeof item.message === 'object'
+          && (item.message as Record<string, unknown>).role === 'assistant') metric.modelCalls += 1
+        if (item.type === 'tool_execution_start') metric.toolCalls += 1
+        if (item.type === 'tool_execution_end') {
+          const duration = Number(item.durationMs)
+          if (Number.isFinite(duration) && duration >= 0) metric.toolDurationMs += duration
+          const receipt = {
+            toolName: typeof item.toolName === 'string' ? item.toolName : 'unknown',
+            toolCallId: typeof item.toolCallId === 'string' ? item.toolCallId : undefined,
+            isError: item.isError === true,
+            durationMs: Number.isFinite(duration) ? duration : undefined,
+            result: formatToolResult(item.result).slice(0, 4000),
+          }
+          stageReceipts.push(receipt)
+          receiptWrites.push(designOrchestrationStore.recordToolReceipt(workflowId, stage!, receipt))
+        }
+        onAgentEvent(event)
+        forwardEvent(event as AgentSessionEvent)
+      }
+      try {
+        const result = await runAgentPrompt(prompt, agentWorkspace, observe, designStore, questions, {
+          model: selected,
+          allowedTools,
+          maxToolCalls,
+        })
+        await Promise.all(receiptWrites)
+        metric.durationMs = Date.now() - startedAt
+        metric.modelCalls = Math.max(1, metric.modelCalls)
+        return { text: result, metrics: metric }
+      } catch (error) {
+        await Promise.all(receiptWrites)
+        metric.durationMs = Date.now() - startedAt
+        metric.error = (error instanceof Error ? error.message : '模型调用失败。').slice(0, 500)
+        return { text: '', metrics: metric, error: metric.error }
+      }
+    }, () => undefined, {
+      recoveryReceipts: stageReceipts,
+      availableTools: [...currentTools().map((tool) => tool.name), askUserToolName],
+      recovering: begin.recovering,
+    })
+
+    await Promise.all(designJournalWrites)
+    await designOrchestrationStore.completeStage(workflowId, stage!, runResult)
+    const checkpoint = await designOrchestrationStore.beginStage(workflowId, stage!, {
+      prompt: task,
+      workspacePath: agentWorkspace,
+      ...(edaProjectUuid ? { edaProjectUuid } : {}),
+    })
+    sendEvent({
+      type: 'stage_done',
+      stage,
+      artifact: runResult.artifact,
+      metrics: runResult.metrics,
+      retryCount: runResult.retryCount,
+      verification: runResult.verification,
+      passed: runResult.passed,
+      cached: false,
+      toolReceipts: checkpoint.stage?.toolReceipts ?? [],
+    })
+    responseFinished = true
+    response.end()
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '硬件设计阶段执行失败。'
+    if (stageBegun) await designOrchestrationStore.failStage(workflowId, stage!, message).catch(() => undefined)
+    if (response.headersSent) {
+      sendEvent({ type: 'error', error: message })
+      responseFinished = true
+      response.end()
+    } else {
+      response.status(409).json({ error: message })
+    }
+  } finally {
+    activeDesignStages.delete(stageKey)
+    resolveDesignStageWaiters(stageKey)
+    if (activeDesignQuestions.get(workflowId)) activeDesignQuestions.delete(workflowId)
+  }
+})
+
+app.post('/api/designs/tasks/:workflowId/questions/:questionId/resolve', (request, response) => {
+  const questions = activeDesignQuestions.get(request.params.workflowId)
+  const outcome = questions?.resolve(request.params.questionId, request.body)
+  if (outcome === 'accepted') response.status(202).end()
+  else if (outcome === 'invalid') response.status(400).json({ error: '请检查每道题的答案及补充说明后重新提交。' })
+  else response.status(409).json({ error: '这次设计询问已结束。' })
+})
+
+function readDesignArtifacts(value: unknown, response: Response): DesignArtifactSet | undefined {
+  if (value === undefined) return {}
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    response.status(400).json({ error: '阶段检查点格式无效。' })
+    return
+  }
+  const artifacts: DesignArtifactSet = {}
+  for (const [key, artifact] of Object.entries(value)) {
+    if (!designStageOrder.includes(key as DesignStageId) || typeof artifact !== 'string' || artifact.length > 12000) {
+      response.status(400).json({ error: '阶段检查点包含无效或过长的产物。' })
+      return
+    }
+    artifacts[key as DesignStageId] = artifact
+  }
+  return artifacts
+}
+
+function designStageLabel(stage: DesignStageId | 'planning') {
+  return ({ planning: '总体计划', requirements: '需求分析', components: '器件选型', schematic: '原理图', simulation: '仿真验证', pcb: 'PCB 布局', review: '最终审查' } as const)[stage]
+}
 
 async function runDesignTask(request: Request, response: Response, streaming: boolean) {
   const task = typeof request.body?.prompt === 'string' ? request.body.prompt.trim() : ''

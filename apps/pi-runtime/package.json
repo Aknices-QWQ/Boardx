@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
-    "test": "tsx --test src/agent-policy.test.ts src/ask-user.test.ts src/design-memory.test.ts src/easyeda-pcb.test.ts src/hardware-design-graph.test.ts src/ngspice.test.ts src/research.test.ts src/schematic-query.test.ts src/toon-tool-results.test.ts",
+    "test": "tsx --test src/agent-policy.test.ts src/ai-models.test.ts src/ask-user.test.ts src/design-document-write-lock.test.ts src/design-memory.test.ts src/design-orchestration-store.test.ts src/easyeda-pcb.test.ts src/hardware-design-graph.test.ts src/ngspice.test.ts src/research.test.ts src/schematic-query.test.ts src/temporal-workflow-tool.test.ts src/toon-tool-results.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

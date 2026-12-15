@@ -32,19 +32,38 @@ type Component = {
   bounds?: Bounds
   pins: Pin[]
 }
-type Wire = { id: string; net: string; width: number | null; color: string | null; lineType: string | number | null; line: number[]; bounds: Bounds }
+type Wire = { id: string; net: string; width: number | null; color: string | null; lineType: string | number | null; line: number[]; paths: number[][]; bounds: Bounds }
 type Snapshot = { projectUuid: string; projectName: string; sheetId: string; sheetName: string; coordinateUnit: string; gridSpacing: number | null; components: Component[]; wires: Wire[]; obstacles: PrimitiveObstacle[]; netlist: string; hash: string }
 type Endpoint = { componentId?: string; designator?: string; pinNumber?: string; x?: number; y?: number }
+type PinIdentity = { designator: string; pinNumber: string }
+type GroupMovePin = PinIdentity & { componentId: string }
+type MoveComponentGroupOperation = { type: 'moveComponentGroup'; componentIds: string[]; dx: number; dy: number }
+type GroupMoveComponent = { id: string; designator: string; before: Point; after: Point }
+type GroupMoveWire = { id: string; net: string; beforeRoute: number[]; afterRoute: number[]; pins: GroupMovePin[] }
+type GroupMoveBoundary = { id: string; net: string; beforeRoute: number[]; pins: GroupMovePin[]; reason: string }
+type GroupMoveUnprocessed = { id: string; net: string; beforeRoute: number[]; selectedPins: GroupMovePin[]; unselectedPins: GroupMovePin[]; reason: string }
+type GroupMovePlan = {
+  operationIndex: number
+  operationKey: string
+  componentIds: string[]
+  dx: number
+  dy: number
+  components: GroupMoveComponent[]
+  internalWires: GroupMoveWire[]
+  disconnected: GroupMoveBoundary[]
+  unprocessed: GroupMoveUnprocessed[]
+}
 type Operation =
   | { type: 'placeComponent'; deviceUuid: string; libraryUuid: string; x: number; y: number; rotation?: number; tempId: string; addIntoBom?: boolean; addIntoPcb?: boolean }
   | { type: 'connect'; from: Endpoint; to: Endpoint; via?: Point[]; netName?: string; lineWidth?: number }
   | { type: 'placeNetSymbol'; kind: 'Power' | 'Ground' | 'AnalogGround' | 'ProtectGround' | 'Port'; netName: string; x: number; y: number; rotation?: number; direction?: 'IN' | 'OUT' | 'BI' }
+  | MoveComponentGroupOperation
   | { type: 'modifyObject'; objectType: 'component' | 'wire'; objectId: string; patch: Record<string, unknown> }
   | { type: 'removeObject'; objectType: 'component' | 'wire'; objectId: string }
+type AtomicOperation = Exclude<Operation, MoveComponentGroupOperation>
 type ManagedObjectType = 'board' | 'schematic' | 'page' | 'pcb' | 'device' | 'symbol' | 'footprint'
 type ManagedOperation = { type: 'management'; action: 'create' | 'rename' | 'delete'; objectType: ManagedObjectType; objectId?: string; name?: string; newName?: string; boardName?: string; schematicUuid?: string; pcbUuid?: string; libraryUuid?: string; symbolUuid?: string; footprintUuid?: string; symbolLibraryUuid?: string; footprintLibraryUuid?: string; description?: string }
 type ExpectedConnection = { from: { designator: string; pinNumber: string }; to: { designator: string; pinNumber: string } }
-type PinIdentity = { designator: string; pinNumber: string }
 type ExpectedConnectivity = { sameNet?: ExpectedConnection[]; separateNet?: ExpectedConnection[]; disconnected?: PinIdentity[]; netNames?: string[] }
 type GridRule = { spacing: number; originX?: number; originY?: number }
 type ReviewStatus = 'draft' | 'pendingReview' | 'approved' | 'rejected' | 'applying' | 'applied' | 'stale' | 'failed' | 'needsReconcile'
@@ -68,6 +87,7 @@ type Review = {
   grid?: GridRule
   baseNetMembership?: Record<string, string[]>
   changes: ReviewChange[]
+  groupMoves?: GroupMovePlan[]
   createdAt: string
   result?: Record<string, unknown>
   receipt?: SheetReceipt
@@ -81,10 +101,18 @@ const endpointSchema = Type.Object({
   y: Type.Optional(Type.Number()),
 })
 
+const moveComponentGroupSchema = Type.Object({
+  type: Type.Literal('moveComponentGroup'),
+  componentIds: Type.Array(Type.String({ minLength: 1 }), { minItems: 2, maxItems: 50, description: 'Stable primitive IDs from get_context; select parts, not designators.' }),
+  dx: Type.Number({ description: 'Shared horizontal displacement in the schematic coordinateUnit.' }),
+  dy: Type.Number({ description: 'Shared vertical displacement in the schematic coordinateUnit.' }),
+})
+
 const operationSchema = Type.Union([
   Type.Object({ type: Type.Literal('placeComponent'), deviceUuid: Type.String(), libraryUuid: Type.String(), x: Type.Number(), y: Type.Number(), rotation: Type.Optional(Type.Number()), tempId: Type.String(), addIntoBom: Type.Optional(Type.Boolean()), addIntoPcb: Type.Optional(Type.Boolean()) }),
   Type.Object({ type: Type.Literal('connect'), from: endpointSchema, to: endpointSchema, via: Type.Optional(Type.Array(Type.Object({ x: Type.Number(), y: Type.Number() }))), netName: Type.Optional(Type.String()), lineWidth: Type.Optional(Type.Number({ minimum: 1, maximum: 10 })) }),
   Type.Object({ type: Type.Literal('placeNetSymbol'), kind: Type.Union([Type.Literal('Power'), Type.Literal('Ground'), Type.Literal('AnalogGround'), Type.Literal('ProtectGround'), Type.Literal('Port')]), netName: Type.String(), x: Type.Number(), y: Type.Number(), rotation: Type.Optional(Type.Number()), direction: Type.Optional(Type.Union([Type.Literal('IN'), Type.Literal('OUT'), Type.Literal('BI')])) }),
+  moveComponentGroupSchema,
   Type.Object({ type: Type.Literal('modifyObject'), objectType: Type.Union([Type.Literal('component'), Type.Literal('wire')]), objectId: Type.String(), patch: Type.Record(Type.String(), Type.Union([Type.String(), Type.Number(), Type.Boolean(), Type.Array(Type.Number()), Type.Null()])) }),
   Type.Object({ type: Type.Literal('removeObject'), objectType: Type.Union([Type.Literal('component'), Type.Literal('wire')]), objectId: Type.String() }),
 ])
@@ -110,7 +138,7 @@ const readActions = [
   Type.Literal('query_graph'), Type.Literal('read_image'), Type.Literal('get_context'),
   Type.Literal('list_objects'), Type.Literal('get_simulation_netlist'), Type.Literal('get_connectivity'),
   Type.Literal('search_devices'),
-]
+] as const
 const reviewActions = [Type.Literal('preview_edits'), Type.Literal('preview_management'), Type.Literal('list_reviews')]
 
 const readProperties = {
@@ -163,6 +191,28 @@ const writeSchema = Type.Object({
   expectedConnectivity: requestSchema.properties.expectedConnectivity,
 }, { additionalProperties: false })
 type SchematicRequest = Static<typeof requestSchema>
+
+function normalizeReadTarget({ action, target, graph, hotspot }: SchematicRequest) {
+  if (target == null) return undefined
+  const { projectUuid, sheetId } = target
+  if (typeof projectUuid !== 'string' || typeof sheetId !== 'string') {
+    throw new Error('target 必须同时提供有效的 projectUuid 和 sheetId；读取当前活动页时请省略 target。')
+  }
+  const project = projectUuid.trim()
+  const sheet = sheetId.trim()
+  if (!project && !sheet) return undefined
+  // Detect a repeated filler across unrelated fields before Pi drops them.
+  const context = action === 'get_context'
+  const repeated = context && graph?.snapshotId === project && graph.target?.schematicUuid === project
+    && hotspot && typeof hotspot === 'object' && 'label' in hotspot && hotspot.label === project
+  const placeholder = (id: string) => context && /^(unused|x)$/i.test(id)
+  if (project === sheet && (placeholder(project) || repeated)) return undefined
+  if (!project || !sheet || placeholder(project) || placeholder(sheet)) {
+    throw new Error('target 不完整：必须同时提供有效的 projectUuid 和 sheetId；读取当前活动页时请省略 target。')
+  }
+  return target
+}
+
 export const schematicReviewDisabledMessage = '原理图 Review 审批已取消，请使用 schematic_write 直接写入、核验并保存。'
 const reviews = new Map<string, Review>()
 const requestResults = new Map<string, Record<string, unknown>>()
@@ -348,9 +398,16 @@ return {projectUuid:project.uuid,projectName:project.friendlyName||project.name|
   throw new Error('未知的嘉立创 EDA 操作。')
 }
 
-function normalizeLine(line: number[] | number[][]): number[] {
-  if (Array.isArray(line[0])) return (line as number[][]).flat()
-  return line as number[]
+// Pro returns independent paths for a merged wire. Keep the flat coordinates
+// for existing consumers and bounds, never for traversing a junction.
+export function wirePaths(line: number[] | number[][]): number[][] {
+  if (Array.isArray(line[0])) return line as number[][]
+  // getAll() on Pro 4.1 serializes the same segments as flat x1,y1,x2,y2 tuples.
+  const flat = line as number[]
+  if (flat.length % 4) return [flat]
+  const paths: number[][] = []
+  for (let i = 0; i < flat.length; i += 4) paths.push(flat.slice(i, i + 4))
+  return paths
 }
 
 function boundsFromLine(line: number[]): Bounds {
@@ -398,15 +455,16 @@ async function readSnapshot(target: Target, fields?: Array<'components' | 'wires
     coordinateUnit: string
     gridSpacing: number | null
     components: Component[]
-    wires: Array<Omit<Wire, 'line' | 'bounds'> & { line: number[] | number[][] }>
+    wires: Array<Omit<Wire, 'line' | 'paths' | 'bounds'> & { line: number[] | number[][] }>
     obstacles: PrimitiveObstacle[]
     netlist: string
     source?: string
   }>(getOperationScript('context', { ...target, fields, capture }), target, { verifiesProject: true }))
   const components = raw.components.map(component => ({ ...component, pins: [...component.pins].sort((a, b) => a.number.localeCompare(b.number)) })).sort((a, b) => a.id.localeCompare(b.id))
   const wires = raw.wires.map(wire => {
-    const line = normalizeLine(wire.line)
-    return { ...wire, line, bounds: boundsFromLine(line) }
+    const paths = wirePaths(wire.line)
+    const line = paths.flat()
+    return { ...wire, line, paths, bounds: boundsFromLine(line) }
   }).sort((a, b) => a.id.localeCompare(b.id))
   const obstacles = raw.obstacles.sort((a, b) => a.id.localeCompare(b.id))
   const snapshotWithoutHash = { ...raw, components, wires, obstacles }
@@ -452,7 +510,11 @@ function pointOnGrid(point: Point, grid: GridRule) {
   return Math.abs(xSteps - Math.round(xSteps)) <= 1e-6 && Math.abs(ySteps - Math.round(ySteps)) <= 1e-6
 }
 
-function wireContainsPoint(line: number[], point: Point) {
+function wireContainsPoint(wire: Wire, point: Point) {
+  return wire.paths.some(line => pathContainsPoint(line, point))
+}
+
+function pathContainsPoint(line: number[], point: Point) {
   for (let index = 0; index < line.length - 2; index += 2) {
     const x1 = line[index]
     const y1 = line[index + 1]
@@ -547,7 +609,7 @@ function buildRoute(snapshot: Snapshot, operation: Extract<Operation, { type: 'c
   const nets = [operation.netName, getPinNetForEndpoint(snapshot, operation.from), getPinNetForEndpoint(snapshot, operation.to)].filter(Boolean)
   if (new Set(nets).size > 1) throw new Error('导线端点与目标网络冲突，请先核对已有连接。')
   const intendedNet = nets[0]
-  const crossesOtherNet = snapshot.wires.filter(wire => segmentsIntersect(line, wire.line) && (!intendedNet || !wire.net || wire.net !== intendedNet))
+  const crossesOtherNet = snapshot.wires.filter(wire => wire.paths.some(path => segmentsIntersect(line, path)) && (!intendedNet || !wire.net || wire.net !== intendedNet))
   if (crossesOtherNet.length) throw new Error(`路径与已有导线相交，网络可能冲突：${crossesOtherNet.map(wire => wire.net || '未命名网络').join(', ')}。`)
   return line
 }
@@ -560,11 +622,235 @@ function findObject(snapshot: Snapshot, operation: Extract<Operation, { type: 'm
   return object
 }
 
+function pointKey(point: Point) {
+  return `${point.x},${point.y}`
+}
+
+type GroupMoveRouteResult = { ok: true; route: number[] } | { ok: false; error: string }
+
+function groupMoveRoute(wire: Wire): GroupMoveRouteResult {
+  const adjacency = new Map<string, Point[]>()
+  const edges: Array<{ first: Point; second: Point }> = []
+  const addNeighbor = (point: Point, neighbor: Point) => {
+    const key = pointKey(point)
+    const neighbors = adjacency.get(key) ?? []
+    neighbors.push(neighbor)
+    adjacency.set(key, neighbors)
+  }
+  for (const path of wire.paths) {
+    try {
+      const points = validateLineShape(path)
+      for (let index = 0; index < points.length - 1; index += 1) {
+        const first = points[index]
+        const second = points[index + 1]
+        edges.push({ first, second })
+        addNeighbor(first, second)
+        addNeighbor(second, first)
+      }
+    } catch {
+      return { ok: false, error: '导线几何不是有效的水平/垂直路径。' }
+    }
+  }
+  if (!edges.length || [...adjacency.values()].some(neighbors => neighbors.length > 2)) {
+    return { ok: false, error: '导线包含分叉或空几何，无法安全平移。' }
+  }
+  const endpoints = [...adjacency].filter(([, neighbors]) => neighbors.length === 1).map(([key]) => key)
+  if (endpoints.length !== 2) return { ok: false, error: '导线不是具有两个明确端点的简单路径。' }
+  const route: Point[] = []
+  const visited = new Set<string>()
+  let currentKey = endpoints[0]
+  let previousKey = ''
+  while (currentKey) {
+    if (visited.has(currentKey)) return { ok: false, error: '导线路径包含回环，无法安全平移。' }
+    visited.add(currentKey)
+    const [x, y] = currentKey.split(',').map(Number)
+    route.push({ x, y })
+    const next = (adjacency.get(currentKey) ?? []).find(point => pointKey(point) !== previousKey)
+    if (!next) break
+    previousKey = currentKey
+    currentKey = pointKey(next)
+  }
+  if (visited.size !== adjacency.size || route.length !== edges.length + 1) return { ok: false, error: '导线路径包含互不连接的部分。' }
+  return { ok: true, route: route.flatMap(point => [point.x, point.y]) }
+}
+
+function groupMovePinIdentity(pin: GroupMovePin): PinIdentity {
+  return { designator: pin.designator, pinNumber: pin.pinNumber }
+}
+
+type GroupMoveNetworkResult = { ok: true; network: ReturnType<typeof parseProtel2>['nets'][number]; members: Set<string> } | { ok: false; error: string }
+
+function groupMoveNetwork(snapshot: Snapshot, wire: Wire, pins: GroupMovePin[]): GroupMoveNetworkResult {
+  const index = snapshotNetlist(snapshot)
+  if (index.status !== 'ok') return { ok: false, error: 'Protel2 网表不可用，无法核验导线网络成员。' }
+  let matching: typeof index.nets
+  if (wire.net) {
+    matching = index.nets.filter(net => net.name === wire.net)
+  } else {
+    const memberships = pins.map(pin => index.byPin.get(pinKey(pin)) ?? [])
+    if (!pins.length || memberships.some(list => list.length !== 1)) {
+      return { ok: false, error: `网络 ${wire.net || '(未命名)'} 无法唯一对应网表。` }
+    }
+    const ids = new Set(memberships.map(list => list[0].id))
+    matching = ids.size === 1 ? [memberships[0][0]] : []
+  }
+  if (matching.length !== 1) return { ok: false, error: `网络 ${wire.net || '(未命名)'} 无法唯一对应网表。` }
+  const network = matching[0]
+  if (!network) return { ok: false, error: `网络 ${wire.net || '(未命名)'} 无法唯一对应网表。` }
+  if (network.members.some(member => index.duplicateRefs.has(member.designator.toUpperCase()))) {
+    return { ok: false, error: `网络 ${wire.net} 包含重复位号，无法安全处理。` }
+  }
+  const memberSet = new Set(network.members.map(member => pinKey(member)))
+  if (memberSet.size !== network.members.length) return { ok: false, error: `网络 ${wire.net} 在网表中包含重复引脚成员。` }
+  const attached = new Set(pins.map(pin => pinKey(pin)))
+  if (attached.size !== pins.length || [...attached].some(pin => !memberSet.has(pin))) return { ok: false, error: `网表未确认导线 ${wire.id} 的全部端点。` }
+  for (const pin of pins) {
+    const owners = snapshot.components.filter(component => component.designator.toUpperCase() === pin.designator.toUpperCase())
+    if (owners.length !== 1 || owners[0].id !== pin.componentId
+      || !owners[0].pins.some(item => item.number.toUpperCase() === pin.pinNumber.toUpperCase())) {
+      return { ok: false, error: `引脚 ${pin.designator}:${pin.pinNumber} 的器件归属不唯一。` }
+    }
+    const ref = pin.designator.toUpperCase()
+    const netlistId = index.components.get(ref)?.properties['Unique ID']
+    if (netlistId && netlistId !== owners[0].uniqueId) return { ok: false, error: `引脚 ${pin.designator}:${pin.pinNumber} 的网表器件 ID 与图页不符。` }
+    const memberships = index.byPin.get(pinKey(pin)) ?? []
+    if (memberships.length !== 1 || memberships[0].id !== network.id) {
+      return { ok: false, error: `引脚 ${pin.designator}:${pin.pinNumber} 的网络归属不唯一。` }
+    }
+  }
+  return { ok: true, network, members: memberSet }
+}
+
+export function planSchematicGroupMove(snapshot: Snapshot, operation: MoveComponentGroupOperation, operationIndex = 0, grid?: GridRule): GroupMovePlan {
+  if (operation.componentIds.length < 2 || operation.componentIds.length > 50) throw new Error('器件组必须包含 2 到 50 个器件。')
+  if (!Number.isFinite(operation.dx) || !Number.isFinite(operation.dy) || (!operation.dx && !operation.dy)) {
+    throw new Error('器件组位移必须是有限且非零的 dx、dy。')
+  }
+  if (new Set(operation.componentIds).size !== operation.componentIds.length) throw new Error('器件组包含重复的器件 ID。')
+  const selected = operation.componentIds.map(id => {
+    const component = snapshot.components.find(item => item.id === id && item.componentType === 'part')
+    if (!component) throw new Error(`找不到稳定 ID 对应的器件：${id}。`)
+    return component
+  })
+  const selectedIds = new Set(operation.componentIds)
+  const components = selected.map(component => ({
+    id: component.id,
+    designator: component.designator,
+    before: { x: component.x, y: component.y },
+    after: { x: component.x + operation.dx, y: component.y + operation.dy },
+  }))
+  if (components.some(component => !Number.isFinite(component.before.x) || !Number.isFinite(component.before.y)
+    || !Number.isFinite(component.after.x) || !Number.isFinite(component.after.y))) {
+    throw new Error('器件组包含无效坐标，无法安全计算整体位移。')
+  }
+  if (grid && components.some(component => !pointOnGrid(component.after, grid))) {
+    throw new Error(`器件组移动后的坐标不符合 ${grid.spacing} 单位的栅格约束。`)
+  }
+  const internalWires: GroupMoveWire[] = []
+  const disconnected: GroupMoveBoundary[] = []
+  const unprocessed: GroupMoveUnprocessed[] = []
+  for (const wire of snapshot.wires) {
+    const selectedPins = snapshot.components.filter(component => selectedIds.has(component.id))
+      .flatMap(component => component.pins.filter(pin => wireContainsPoint(wire, pin)).map(pin => ({
+        componentId: component.id, designator: component.designator, pinNumber: pin.number,
+      })))
+    if (!selectedPins.length) continue
+    const routeResult = groupMoveRoute(wire)
+    const fail = (reason: string, unselectedPins: GroupMovePin[] = []) => {
+      unprocessed.push({ id: wire.id, net: wire.net, beforeRoute: routeResult.ok ? routeResult.route : wire.line, selectedPins, unselectedPins, reason })
+    }
+    if (!routeResult.ok) {
+      fail(routeResult.error)
+      continue
+    }
+    const route = routeResult.route
+    const first = { x: route[0], y: route[1] }
+    const last = { x: route[route.length - 2], y: route[route.length - 1] }
+    const attachedPins = snapshot.components.flatMap(component => component.pins
+      .filter(pin => wireContainsPoint(wire, pin))
+      .map(pin => ({ componentId: component.id, designator: component.designator, pinNumber: pin.number })))
+    const unselectedPins = attachedPins.filter(pin => !selectedIds.has(pin.componentId))
+    const externalAnchors = snapshot.components.filter(component => component.componentType !== 'part' && component.componentType !== 'sheet'
+      && wireContainsPoint(wire, { x: component.x, y: component.y }))
+    const interiorPins = attachedPins.filter(pin => {
+      const component = snapshot.components.find(item => item.id === pin.componentId)!
+      const point = component.pins.find(item => item.number === pin.pinNumber)!
+      return !((point.x === first.x && point.y === first.y) || (point.x === last.x && point.y === last.y))
+    })
+    const endpointPins = attachedPins.filter(pin => !interiorPins.includes(pin))
+    const endpointKeys = new Set(endpointPins.map(pin => `${pin.componentId}\0${pin.pinNumber}`))
+    const pinsAt = (point: Point) => attachedPins.filter(pin => {
+      const component = snapshot.components.find(item => item.id === pin.componentId)!
+      const attached = component.pins.find(item => item.number === pin.pinNumber)!
+      return attached.x === point.x && attached.y === point.y
+    })
+    const firstEndPins = pinsAt(first)
+    const lastEndPins = pinsAt(last)
+    const hasBothEnds = wireContainsPoint(wire, first) && wireContainsPoint(wire, last)
+      && firstEndPins.length === 1 && lastEndPins.length === 1 && endpointPins.length === 2 && endpointKeys.size === 2
+      && (firstEndPins[0].componentId !== lastEndPins[0].componentId || firstEndPins[0].pinNumber !== lastEndPins[0].pinNumber)
+    if (externalAnchors.length) {
+      fail(`导线连接到未选中的网络符号或其他图元：${externalAnchors.map(component => component.designator || component.name || component.id).join('、')}。`, unselectedPins)
+      continue
+    }
+    if (interiorPins.length || endpointPins.some(pin => !pin.designator
+      || snapshot.components.find(item => item.id === pin.componentId)?.componentType !== 'part')) {
+      fail('导线端点并非唯一的两个器件引脚，可能存在分叉、共享连接或符号连接。', unselectedPins)
+      continue
+    }
+    if (!hasBothEnds) {
+      fail('导线端点并非唯一的两个器件引脚，可能存在分叉、共享连接或符号连接。', unselectedPins)
+      continue
+    }
+    const networkResult = groupMoveNetwork(snapshot, wire, endpointPins)
+    if (!networkResult.ok) {
+      fail(networkResult.error, unselectedPins)
+      continue
+    }
+    const networkMembers = networkResult.network.members.map(pin => pinKey(pin))
+    const allMembersSelected = networkMembers.every(member => snapshot.components.some(component => selectedIds.has(component.id)
+      && component.designator && component.pins.some(pin => pinKey({ designator: component.designator, pinNumber: pin.number }) === member)))
+    const selectedCount = endpointPins.filter(pin => selectedIds.has(pin.componentId)).length
+    if (selectedCount === 2 && allMembersSelected) {
+      const shifted = route.map((coordinate, index) => coordinate + (index % 2 === 0 ? operation.dx : operation.dy))
+      if (grid) validateLineShape(shifted, grid)
+      internalWires.push({ id: wire.id, net: networkResult.network.name, beforeRoute: route, afterRoute: shifted, pins: endpointPins })
+    } else if (selectedCount === 1 && unselectedPins.length === 1 && networkMembers.length === 2
+      && new Set(networkMembers).size === 2 && endpointPins.every(pin => networkResult.members.has(pinKey(pin)))) {
+      disconnected.push({ id: wire.id, net: networkResult.network.name, beforeRoute: route, pins: endpointPins, reason: '仅连接一个选中器件和一个未选中器件，且网表确认该网络只有这两个引脚。' })
+    } else {
+      fail('网表显示该网络还包含其他成员，不能安全断开或平移。', unselectedPins)
+    }
+  }
+  for (const candidate of [...internalWires, ...disconnected]) {
+    const route = candidate.beforeRoute
+    const touches = snapshot.wires.filter(wire => wire.id !== candidate.id && wire.paths.some(path => segmentsIntersect(route, path)))
+    if (touches.length) {
+      unprocessed.push({ id: candidate.id, net: candidate.net, beforeRoute: candidate.beforeRoute,
+        selectedPins: candidate.pins.filter(pin => selectedIds.has(pin.componentId)),
+        unselectedPins: candidate.pins.filter(pin => !selectedIds.has(pin.componentId)),
+        reason: `导线与其他导线相交或共享路径，无法确认是否存在连接：${touches.map(wire => wire.id).join(', ')}。` })
+    }
+  }
+  return {
+    operationIndex,
+    operationKey: `group-${operationIndex}`,
+    componentIds: operation.componentIds,
+    dx: operation.dx,
+    dy: operation.dy,
+    components,
+    internalWires,
+    disconnected,
+    unprocessed,
+  }
+}
+
 function createChanges(snapshot: Snapshot, operations: Operation[], grid?: GridRule) {
   const tempIds = new Set<string>()
   const changes: ReviewChange[] = []
   const normalizedOperations: Operation[] = []
-  for (const operation of operations) {
+  const groupMoves: GroupMovePlan[] = []
+  for (const [operationIndex, operation] of operations.entries()) {
     if (operation.type === 'placeComponent') {
       if (tempIds.has(operation.tempId)) throw new Error(`临时器件 ID 重复：${operation.tempId}。`)
       tempIds.add(operation.tempId)
@@ -587,12 +873,33 @@ function createChanges(snapshot: Snapshot, operations: Operation[], grid?: GridR
       const bounds = makeBounds(operation.x, operation.y, 25)
       changes.push({ operation, label: `新增网络符号 ${operation.netName}`, bounds, afterBounds: bounds, newValue: { kind: operation.kind, netName: operation.netName } })
       normalizedOperations.push(operation)
+    } else if (operation.type === 'moveComponentGroup') {
+      if (operations.length !== 1) throw new Error('器件组移动必须单独提交，以便独立核验其导线和网络变化。')
+      const plan = planSchematicGroupMove(snapshot, operation, operationIndex, grid)
+      if (plan.unprocessed.length) {
+        throw new GroupMovePreflightError({
+          error: '器件组移动预检发现无法安全处理的连接，未写入任何图元。',
+          groupMove: { ...plan, status: 'notApplied', writeStatus: 'none', readbackVerified: false, saved: false },
+        })
+      }
+      groupMoves.push(plan)
+      const bounds = plan.components.reduce((result, component) => ({
+        minX: Math.min(result.minX, component.before.x, component.after.x),
+        minY: Math.min(result.minY, component.before.y, component.after.y),
+        maxX: Math.max(result.maxX, component.before.x, component.after.x),
+        maxY: Math.max(result.maxY, component.before.y, component.after.y),
+      }), { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity })
+      changes.push({ operation, label: `整体移动 ${plan.components.length} 个器件`, bounds, beforeBounds: bounds, afterBounds: bounds,
+        oldValue: { components: plan.components, internalWires: plan.internalWires, boundaryWires: plan.disconnected },
+        newValue: { dx: plan.dx, dy: plan.dy, components: plan.components, internalWires: plan.internalWires },
+        warnings: ['移动计划会删除经网表确认的简单边界导线。'] })
+      normalizedOperations.push(operation)
     } else {
       const object = findObject(snapshot, operation)
       if (operation.type === 'removeObject') {
         const bounds = object.bounds ?? makeBounds((object as Component).x, (object as Component).y)
         const component = operation.objectType === 'component' ? object as Component : undefined
-        const connectedWireIds = component?.pins.length ? snapshot.wires.filter(wire => component.pins.some(pin => wireContainsPoint(wire.line, pin))).map(wire => wire.id) : []
+        const connectedWireIds = component?.pins.length ? snapshot.wires.filter(wire => component.pins.some(pin => wireContainsPoint(wire, pin))).map(wire => wire.id) : []
         changes.push({ operation, label: `删除${operation.objectType === 'wire' ? '导线' : '器件'} ${operation.objectId}`, bounds, beforeBounds: bounds, beforeRoute: operation.objectType === 'wire' ? (object as Wire).line : undefined, oldValue: object, warnings: connectedWireIds.length ? [`器件删除后，${connectedWireIds.length} 条现有导线不会自动删除或重连。`] : undefined })
         normalizedOperations.push(operation)
       } else if (operation.objectType === 'wire') {
@@ -602,18 +909,18 @@ function createChanges(snapshot: Snapshot, operations: Operation[], grid?: GridR
         if (unknownFields.length) throw new Error(`不支持修改导线字段：${unknownFields.join(', ')}。`)
         if ('lineWidth' in operation.patch && (typeof operation.patch.lineWidth !== 'number' || operation.patch.lineWidth < 1 || operation.patch.lineWidth > 10)) throw new Error('导线线宽范围为 1 到 10。')
         const nextLine = Array.isArray(operation.patch.line) ? operation.patch.line as number[] : wire.line
-        validateLineShape(nextLine, grid)
-        const endpointPoints = [
-          { x: nextLine[0], y: nextLine[1] },
-          { x: nextLine[nextLine.length - 2], y: nextLine[nextLine.length - 1] },
-        ]
-        const endpointComponents = new Set(snapshot.components.filter(component => component.componentType === 'part' && component.pins.some(pin => endpointPoints.some(point => point.x === pin.x && point.y === pin.y))).map(component => component.id))
-        const componentConflicts = snapshot.components.filter(component => component.componentType === 'part' && component.bounds && !endpointComponents.has(component.id) && lineHitsBounds(nextLine, component.bounds))
-        const obstacleConflicts = snapshot.obstacles.filter(obstacle => lineHitsBounds(nextLine, obstacle.bounds))
-        const wireConflicts = snapshot.wires.filter(existing => existing.id !== wire.id && segmentsIntersect(nextLine, existing.line) && (!wire.net || !existing.net || wire.net !== existing.net))
-        if (componentConflicts.length) throw new Error(`修改后的导线穿过器件：${componentConflicts.map(component => component.designator || component.id).join(', ')}。`)
-        if (obstacleConflicts.length) throw new Error(`修改后的导线穿过图面障碍：${obstacleConflicts.map(item => item.type).join(', ')}。`)
-        if (wireConflicts.length) throw new Error(`修改后的导线与其他网络相交：${wireConflicts.map(item => item.net || '未命名网络').join(', ')}。`)
+        if ('line' in operation.patch) {
+          if (!Array.isArray(operation.patch.line)) throw new Error('导线路径必须是坐标数组。')
+          const points = validateLineShape(nextLine, grid)
+          const endpointPoints = [points[0], points[points.length - 1]]
+          const endpointComponents = new Set(snapshot.components.filter(component => component.componentType === 'part' && component.pins.some(pin => endpointPoints.some(point => point.x === pin.x && point.y === pin.y))).map(component => component.id))
+          const componentConflicts = snapshot.components.filter(component => component.componentType === 'part' && component.bounds && !endpointComponents.has(component.id) && lineHitsBounds(nextLine, component.bounds))
+          const obstacleConflicts = snapshot.obstacles.filter(obstacle => lineHitsBounds(nextLine, obstacle.bounds))
+          const wireConflicts = snapshot.wires.filter(existing => existing.id !== wire.id && existing.paths.some(path => segmentsIntersect(nextLine, path)) && (!wire.net || !existing.net || wire.net !== existing.net))
+          if (componentConflicts.length) throw new Error(`修改后的导线穿过器件：${componentConflicts.map(component => component.designator || component.id).join(', ')}。`)
+          if (obstacleConflicts.length) throw new Error(`修改后的导线穿过图面障碍：${obstacleConflicts.map(item => item.type).join(', ')}。`)
+          if (wireConflicts.length) throw new Error(`修改后的导线与其他网络相交：${wireConflicts.map(item => item.net || '未命名网络').join(', ')}。`)
+        }
         const nextBounds = boundsFromLine(nextLine)
         changes.push({ operation, label: `修改导线 ${operation.objectId}`, bounds: { minX: Math.min(wire.bounds.minX, nextBounds.minX), minY: Math.min(wire.bounds.minY, nextBounds.minY), maxX: Math.max(wire.bounds.maxX, nextBounds.maxX), maxY: Math.max(wire.bounds.maxY, nextBounds.maxY) }, beforeBounds: wire.bounds, afterBounds: nextBounds, beforeRoute: wire.line, route: nextLine, oldValue: { lineWidth: wire.width, line: wire.line, netName: wire.net }, newValue: operation.patch })
         normalizedOperations.push(operation)
@@ -624,7 +931,7 @@ function createChanges(snapshot: Snapshot, operations: Operation[], grid?: GridR
         const unknownFields = Object.keys(operation.patch).filter(field => !allowedFields.has(field))
         if (unknownFields.length) throw new Error(`不支持修改器件字段：${unknownFields.join(', ')}。`)
         const movesComponent = 'x' in operation.patch || 'y' in operation.patch || 'rotation' in operation.patch
-        if (movesComponent && snapshot.wires.some(wire => component.pins.some(pin => wireContainsPoint(wire.line, pin)))) throw new Error(`器件 ${component.designator || component.id} 已连接导线。嘉立创 EDA 移动器件后旧导线不会跟随，请先安排拆线和重新连接的操作。`)
+        if (movesComponent && snapshot.wires.some(wire => component.pins.some(pin => wireContainsPoint(wire, pin)))) throw new Error(`器件 ${component.designator || component.id} 已连接导线。嘉立创 EDA 移动器件后旧导线不会跟随，请先安排拆线和重新连接的操作。`)
         const newX = typeof operation.patch.x === 'number' ? operation.patch.x : component.x
         const newY = typeof operation.patch.y === 'number' ? operation.patch.y : component.y
         const bounds = component.bounds ?? makeBounds(component.x, component.y)
@@ -634,7 +941,13 @@ function createChanges(snapshot: Snapshot, operations: Operation[], grid?: GridR
       }
     }
   }
-  return { operations: normalizedOperations, changes }
+  return { operations: normalizedOperations, changes, groupMoves }
+}
+
+class GroupMovePreflightError extends Error {
+  constructor(readonly details: Record<string, unknown>) {
+    super(String(details.error ?? '器件组移动预检失败。'))
+  }
 }
 
 const reviewNetlists = new WeakMap<Snapshot, ReturnType<typeof parseProtel2>>()
@@ -700,18 +1013,33 @@ function verifyConnectivity(snapshot: Snapshot, expected: ExpectedConnectivity, 
   return { status, netlistStatus: index.status, sameNet, separateNet, disconnected, namedNets }
 }
 
-function requiresConnectivityCheck(operations: Operation[]) {
-  return operations.some(operation => operation.type === 'connect'
-    || operation.type === 'placeNetSymbol'
-    || operation.type === 'removeObject'
-    || operation.type === 'modifyObject' && operation.objectType === 'wire' && ('line' in operation.patch || 'net' in operation.patch))
+function requiresConnectivityCheck(operations: Operation[], groupMoves: GroupMovePlan[] = []) {
+  return operations.some((operation, operationIndex) => {
+    if (operation.type === 'connect' || operation.type === 'placeNetSymbol' || operation.type === 'removeObject') return true
+    if (operation.type === 'moveComponentGroup') {
+      const plan = groupMoves.find(item => item.operationIndex === operationIndex)
+      return Boolean(plan?.internalWires.length || plan?.disconnected.length)
+    }
+    return operation.type === 'modifyObject' && operation.objectType === 'wire' && ('line' in operation.patch || 'net' in operation.patch)
+  })
 }
 
-function getExpectedConnectivity(snapshot: Snapshot, operations: Operation[], requested: ExpectedConnectivity = {}): ExpectedConnectivity {
+function getExpectedConnectivity(snapshot: Snapshot, operations: Operation[], requested: ExpectedConnectivity = {}, groupMoves: GroupMovePlan[] = []): ExpectedConnectivity {
   const sameNet = [...(requested.sameNet ?? [])]
   const disconnected = [...(requested.disconnected ?? [])]
   const netNames = [...(requested.netNames ?? [])]
-  for (const operation of operations) {
+  for (const [operationIndex, operation] of operations.entries()) {
+    if (operation.type === 'moveComponentGroup') {
+      const plan = groupMoves.find(item => item.operationIndex === operationIndex)
+      for (const wire of plan?.internalWires ?? []) {
+        const [from, to] = wire.pins
+        if (from && to) sameNet.push({ from: groupMovePinIdentity(from), to: groupMovePinIdentity(to) })
+      }
+      for (const wire of plan?.disconnected ?? []) {
+        for (const pin of wire.pins) disconnected.push(groupMovePinIdentity(pin))
+      }
+      continue
+    }
     if (operation.type === 'placeNetSymbol' && !netNames.includes(operation.netName)) netNames.push(operation.netName)
     if (operation.type === 'removeObject' && operation.objectType === 'component') {
       const component = snapshot.components.find(item => item.id === operation.objectId)
@@ -723,7 +1051,8 @@ function getExpectedConnectivity(snapshot: Snapshot, operations: Operation[], re
     if (operation.type === 'connect') endpoints = [operation.from, operation.to]
     else if (operation.type === 'modifyObject' && operation.objectType === 'wire' && ('net' in operation.patch || 'line' in operation.patch)) {
       const wire = findObject(snapshot, operation) as Wire
-      endpoints = wireEndpoints(snapshot, Array.isArray(operation.patch.line) ? operation.patch.line : wire.line)
+      endpoints = Array.isArray(operation.patch.line) ? wireEndpoints(snapshot, operation.patch.line)
+        : wire.paths.flatMap(path => wireEndpoints(snapshot, path)).filter(endpoint => endpoint.pinNumber)
       if (typeof operation.patch.net === 'string' && operation.patch.net && !netNames.includes(operation.patch.net)) netNames.push(operation.patch.net)
     } else continue
     const [a, b] = endpoints
@@ -774,7 +1103,7 @@ async function getConnectivity(target: Target, pins: PinIdentity[]) {
   return { sheetId: sheet.uuid, sheetName: sheet.name, netlistAvailable: Boolean(sheet.netlist?.trim()), netlistStatus: index.status, pins: results }
 }
 
-function makeApplyScript(operation: Operation, target: Target, line?: number[], resolvedNet?: string, baseline?: string) {
+function makeApplyScript(operation: AtomicOperation, target: Target, line?: number[], resolvedNet?: string, baseline?: string) {
   const input = { operation, target, line, resolvedNet, baseline }
   const encoded = asJsonLiteral(input)
   return `const input=JSON.parse(${encoded});
@@ -814,11 +1143,9 @@ if(op.type==='placeNetSymbol'){
   const symbol=op.kind==='Port' ? await eda.sch_PrimitiveComponent.createNetPort(op.direction||'BI',op.netName,op.x,op.y,op.rotation||0,false)
     : await eda.sch_PrimitiveComponent.createNetFlag(op.kind,op.netName,op.x,op.y,op.rotation||0,false);
   if(!symbol)throw Error('嘉立创EDA未能创建网络符号。');
-  await checkTarget();
-  const anchor=await eda.sch_PrimitiveWire.create([op.x,op.y,op.x,op.y],op.netName);
-  if(!anchor)throw Error('网络符号已创建，但锚点导线未创建。');
-  return {id:symbol.getState_PrimitiveId(),anchorId:anchor.getState_PrimitiveId(),net:op.netName};
+  return {id:symbol.getState_PrimitiveId(),net:op.netName};
 }
+if(op.type==='moveComponentGroup') throw Error('器件组移动未展开为可写入的原子计划。');
 const api=op.objectType==='wire'?eda.sch_PrimitiveWire:eda.sch_PrimitiveComponent;
 if(op.type==='removeObject'){
   if(!await api.delete(op.objectId))throw Error('嘉立创EDA未能删除图元。');
@@ -836,25 +1163,57 @@ if(op.type==='modifyObject'){
 throw Error('不支持的操作类型。');`
 }
 
-function resolveOperations(snapshot: Snapshot, operations: Operation[], grid?: GridRule) {
-  return operations.map(operation => {
-    if (operation.type !== 'connect') return { operation }
+type ResolvedOperation = { operation: AtomicOperation; line?: number[]; resolvedNet?: string; groupMoveKey?: string; groupMoveRole?: 'boundaryWire' | 'internalWire' | 'component' }
+
+function resolveOperations(snapshot: Snapshot, operations: Operation[], grid?: GridRule, groupMoves: GroupMovePlan[] = []): ResolvedOperation[] {
+  const resolved: ResolvedOperation[] = []
+  for (const [operationIndex, operation] of operations.entries()) {
+    if (operation.type === 'moveComponentGroup') {
+      const plan = groupMoves.find(item => item.operationIndex === operationIndex)
+      if (!plan) throw new Error('缺少器件组移动预检计划。')
+      const groupMoveKey = plan.operationKey
+      for (const wire of plan.disconnected) resolved.push({ operation: { type: 'removeObject', objectType: 'wire', objectId: wire.id }, groupMoveKey, groupMoveRole: 'boundaryWire' })
+      for (const wire of plan.internalWires) resolved.push({ operation: { type: 'modifyObject', objectType: 'wire', objectId: wire.id, patch: { line: wire.afterRoute } }, groupMoveKey, groupMoveRole: 'internalWire' })
+      for (const component of plan.components) resolved.push({ operation: { type: 'modifyObject', objectType: 'component', objectId: component.id,
+        patch: { x: component.after.x, y: component.after.y } }, groupMoveKey, groupMoveRole: 'component' })
+      continue
+    }
+    if (operation.type !== 'connect') {
+      resolved.push({ operation })
+      continue
+    }
     const line = buildRoute(snapshot, operation, grid)
     const resolvedNet = operation.netName || getPinNetForEndpoint(snapshot, operation.from) || getPinNetForEndpoint(snapshot, operation.to)
-    return { operation, line, resolvedNet }
-  })
+    resolved.push({ operation, line, resolvedNet })
+  }
+  return resolved
 }
 
-function samePath(actual: number[], expected: number[]) {
-  const segments = (line: number[]) => {
-    const result: string[] = []
-    for (let i = 2; i < line.length; i += 2) {
-      const a = `${line[i - 2]},${line[i - 1]}`, b = `${line[i]},${line[i + 1]}`
-      if (a !== b) result.push(a < b ? `${a}/${b}` : `${b}/${a}`)
+// A connection may extend an existing wire or be split at a junction. Compare
+// coverage along each axis, without bridging gaps or inventing branch edges.
+export function wireCoversPath(paths: number[][], line: number[]) {
+  for (let i = 2; i < line.length; i += 2) {
+    const horizontal = line[i - 1] === line[i + 1]
+    if (!horizontal && line[i - 2] !== line[i]) return false
+    const axis = horizontal ? 0 : 1
+    const fixed = line[i + 1 - axis]
+    let cursor = Math.min(line[i - 2 + axis], line[i + axis])
+    const end = Math.max(line[i - 2 + axis], line[i + axis])
+    const intervals: [number, number][] = []
+    for (const path of paths) {
+      for (let j = 2; j < path.length; j += 2) {
+        if (path[j - 1 - axis] !== fixed || path[j + 1 - axis] !== fixed) continue
+        const a = path[j - 2 + axis], b = path[j + axis]
+        intervals.push([Math.min(a, b), Math.max(a, b)])
+      }
     }
-    return result.sort().join('|')
+    for (const [start, stop] of intervals.sort(([a], [b]) => a - b)) {
+      if (start > cursor) break
+      cursor = Math.max(cursor, stop)
+    }
+    if (cursor < end) return false
   }
-  return segments(actual) === segments(expected)
+  return line.length >= 4
 }
 
 function verifyAppliedOperations(resolved: ReturnType<typeof resolveOperations>, applied: Array<Record<string, unknown>>, snapshot: Snapshot) {
@@ -865,20 +1224,20 @@ function verifyAppliedOperations(resolved: ReturnType<typeof resolveOperations>,
     let details: Record<string, unknown> = { operation: operation.type, id }
     if (operation.type === 'placeComponent') {
       const component = snapshot.components.find(item => item.id === id)
-      verified = Boolean(component && component.x === operation.x && component.y === operation.y && component.rotation === (operation.rotation ?? 0)
+      // Pro's create angle and component state use opposite rotation directions.
+      verified = Boolean(component && component.x === operation.x && component.y === operation.y && (component.rotation + (operation.rotation ?? 0)) % 360 === 0
         && (!result?.deviceName || component.device?.name === result.deviceName))
       details = { ...details, found: Boolean(component), designator: component?.designator, x: component?.x, y: component?.y, rotation: component?.rotation }
     } else if (operation.type === 'connect') {
       const wire = snapshot.wires.find(item => item.id === id)
       const pins = [operation.from, operation.to].filter(p => p.pinNumber)
       const correctNet = pins.every(p => getPinNetForEndpoint(snapshot, p) === (resolvedNet || wire?.net))
-      verified = Boolean(wire && correctNet && (!resolvedNet || wire.net === resolvedNet) && line && samePath(wire.line, line) && (operation.lineWidth === undefined || wire.width === operation.lineWidth))
+      verified = Boolean(wire && correctNet && (!resolvedNet || wire.net === resolvedNet) && line && wireCoversPath(wire.paths, line) && (operation.lineWidth === undefined || wire.width === operation.lineWidth))
       details = { ...details, found: Boolean(wire), lineWidth: wire?.width, expectedLineWidth: operation.lineWidth ?? null, net: wire?.net, line: wire?.line }
     } else if (operation.type === 'placeNetSymbol') {
       const symbol = snapshot.components.find(item => item.id === id)
-      const anchorId = typeof result?.anchorId === 'string' ? result.anchorId : ''
-      const anchor = snapshot.wires.find(item => item.id === anchorId)
-      verified = Boolean(symbol && symbol.x === operation.x && symbol.y === operation.y && symbol.rotation === (operation.rotation ?? 0) && anchor && anchor.net === operation.netName && wireContainsPoint(anchor.line, operation))
+      const anchor = snapshot.wires.find(item => item.net === operation.netName && wireContainsPoint(item, operation))
+      verified = Boolean(symbol && symbol.name === operation.netName && symbol.x === operation.x && symbol.y === operation.y && symbol.rotation === (operation.rotation ?? 0) && anchor)
       details = { ...details, found: Boolean(symbol), anchorFound: Boolean(anchor), anchorNet: anchor?.net }
     } else if (operation.type === 'removeObject') {
       const objects = operation.objectType === 'wire' ? snapshot.wires : snapshot.components
@@ -888,14 +1247,18 @@ function verifyAppliedOperations(resolved: ReturnType<typeof resolveOperations>,
       const wire = snapshot.wires.find(item => item.id === operation.objectId)
       const matches = wire ? Object.entries(operation.patch).every(([key, value]) => {
         if (key === 'lineWidth') return wire.width === value
-        if (key === 'line') return Array.isArray(value) && samePath(wire.line, value)
+        if (key === 'line') return Array.isArray(value) && wireCoversPath(wire.paths, value) && wire.paths.every(path => wireCoversPath([value], path))
         if (key === 'net') return wire.net === value
         if (key === 'color') return wire.color === value
         if (key === 'lineType') return String(wire.lineType) === String(value)
         return false
       }) : false
-      const endpoints = wire && ('line' in operation.patch || 'net' in operation.patch) ? wireEndpoints(snapshot, wire.line) : []
-      verified = matches && endpoints.every(p => !p.pinNumber || getPinNetForEndpoint(snapshot, p) === wire?.net)
+      const endpoints = wire && ('line' in operation.patch || 'net' in operation.patch) ? wire.paths.flatMap(path => wireEndpoints(snapshot, path)) : []
+      const pinNets = endpoints.filter(p => p.pinNumber).map(p => getPinNetForEndpoint(snapshot, p))
+      const endpointNetsMatch = wire?.net
+        ? endpoints.every(p => !p.pinNumber || getPinNetForEndpoint(snapshot, p) === wire.net)
+        : pinNets.every(net => Boolean(net) && net === pinNets[0])
+      verified = matches && endpointNetsMatch
       details = { ...details, found: Boolean(wire), actual: wire ? { lineWidth: wire.width, line: wire.line, net: wire.net, color: wire.color, lineType: wire.lineType } : undefined, requested: operation.patch }
     } else {
       const component = snapshot.components.find(item => item.id === operation.objectId)
@@ -916,6 +1279,57 @@ function verifyAppliedOperations(resolved: ReturnType<typeof resolveOperations>,
   })
 }
 
+function groupMoveResults(plans: GroupMovePlan[], resolved: ResolvedOperation[], applied: Array<Record<string, unknown>>,
+  failures: Array<{ index: number; error: string }>, operationVerification: ReturnType<typeof verifyAppliedOperations>,
+  connectivity: ReturnType<typeof verifyConnectivity> | undefined, after: Snapshot | undefined, saved: boolean) {
+  return plans.map(plan => {
+    const checks = resolved.flatMap((item, index) => item.groupMoveKey === plan.operationKey
+      ? [{ item, index, verification: operationVerification.find(result => result.index === index), write: applied.find(result => result.index === index) }]
+      : [])
+    const movedComponents = plan.components.map(component => {
+      const actual = after?.components.find(item => item.id === component.id)
+      return { componentId: component.id, designator: component.designator, from: component.before, to: component.after,
+        actual: actual ? { x: actual.x, y: actual.y } : undefined, verified: Boolean(actual && actual.x === component.after.x && actual.y === component.after.y) }
+    })
+    const adjustedInternalWires = plan.internalWires.map(wire => {
+      const actual = after?.wires.find(item => item.id === wire.id)
+      const verified = Boolean(actual && wireCoversPath(actual.paths, wire.afterRoute) && actual.paths.every(path => wireCoversPath([wire.afterRoute], path)))
+      return { wireId: wire.id, net: wire.net, beforeRoute: wire.beforeRoute, afterRoute: wire.afterRoute,
+        actualRoute: actual?.line, verified: verified && checks.filter(check => check.item.groupMoveRole === 'internalWire')
+          .some(check => check.item.operation.type === 'modifyObject' && check.item.operation.objectId === wire.id && check.verification?.verified) }
+    })
+    const disconnectedConnections = plan.disconnected.map(wire => {
+      const pinChecks = connectivity?.disconnected.filter(check => wire.pins.some(pin => pinKey(pin) === pinKey(check.pin))) ?? []
+      const removed = !after?.wires.some(item => item.id === wire.id)
+      return { wireId: wire.id, net: wire.net, pins: wire.pins.map(groupMovePinIdentity), beforeRoute: wire.beforeRoute,
+        reason: wire.reason, removed, connectivity: pinChecks, verified: removed && pinChecks.length === wire.pins.length && pinChecks.every(check => check.verified) }
+    })
+    const writtenCount = checks.filter(check => check.write || check.verification?.verified).length
+    const readbackVerified = checks.length > 0 && checks.every(check => check.verification?.verified)
+    const completedWriteCalls = checks.filter(check => check.write).length
+    const writeStatus = completedWriteCalls === 0 ? 'none' : completedWriteCalls === checks.length ? 'all' : 'partial'
+    const status = saved ? 'applied' : writtenCount ? 'partial' : after ? 'notApplied' : 'unknown'
+    return {
+      operationKey: plan.operationKey,
+      status,
+      writeStatus,
+      readbackVerified,
+      saved,
+      displacement: { dx: plan.dx, dy: plan.dy },
+      movedComponents,
+      adjustedInternalWires,
+      disconnectedConnections,
+      unprocessed: plan.unprocessed,
+      writeOperations: checks.map(({ item, verification, write }) => ({ role: item.groupMoveRole, operation: item.operation,
+        written: Boolean(write), verified: verification?.verified ?? false })),
+      failures: checks.flatMap(({ index }) => {
+        const failure = failures.find(item => item.index === index)
+        return failure ? [{ index, error: failure.error }] : []
+      }),
+    }
+  })
+}
+
 type CapturedSheet = Snapshot & { source: string }
 
 async function captureSheet(target: Target): Promise<CapturedSheet> {
@@ -927,9 +1341,37 @@ async function captureSheet(target: Target): Promise<CapturedSheet> {
 
 // In Pro 4.1 a new part still has R? and an empty unique ID in the create call.
 // A subsequent editor invocation allocates those two attributes and their z-order.
-async function settlePlacement(target: Target, id: string, baseline: string) {
-  const script = placementSettlingScript(target, id, baseline)
+async function settlePlacement(target: Target, id: string, source: string) {
+  const script = placementSettlingScript(target, id, source)
   return documentBody(await queueEasyeda(() => invokeEasyedaCli<string>(script, target, { verifiesProject: true })), target)
+}
+
+function validateGeneratedRefresh(baseline: string, current: string, target: Target, generatedIds: Set<string>) {
+  const oldLines = new Map(documentBody(baseline, target).split('|\n').map(line => {
+    const separator = line.indexOf('||')
+    return [JSON.parse(line.slice(0, separator)).id as string, line]
+  }))
+  for (const line of documentBody(current, target).split('|\n')) {
+    const separator = line.indexOf('||')
+    const header = JSON.parse(line.slice(0, separator)) as { type: string; id: string }
+    const data = JSON.parse(line.slice(separator + 2)) as { parentId?: string; lineGroup?: string }
+    if (oldLines.get(header.id) === line) continue
+    if (generatedIds.has(header.id) || generatedIds.has(data.parentId ?? '') || generatedIds.has(data.lineGroup ?? '')) continue
+    throw new Error('读取期间原理图内容发生变化。')
+  }
+}
+
+async function settleGeneratedRefresh(target: Target, baseline: string, generatedIds: Set<string>) {
+  let previous = ''
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const current = await queueEasyeda(() => invokeEasyedaCli<string>(sheetScript(target, 'return await source()'), target, { verifiesProject: true }))
+    validateGeneratedRefresh(baseline, current, target, generatedIds)
+    const body = stableBody(documentBody(current, target))
+    if (body === previous) return documentBody(current, target)
+    previous = body
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  throw new Error('EDA 新增图元的属性尚未稳定，已停止保存。')
 }
 
 // Reimport may reorder attributes, regenerate tickets and renumber z-indices.
@@ -1267,7 +1709,7 @@ async function applyReview(review: Review, signal?: AbortSignal, workspace = pro
     review.status = 'stale'
     throw new Error('原理图在预检后发生变化。请刷新上下文后重新提交改动。')
   }
-  const resolved = resolveOperations(snapshot, review.operations, review.grid)
+  const resolved = resolveOperations(snapshot, review.operations, review.grid, review.groupMoves)
   const applied: Array<Record<string, unknown>> = []
   const failures: Array<{ index: number; error: string }> = []
   const temporaryIds: Record<string, string> = {}
@@ -1277,6 +1719,7 @@ async function applyReview(review: Review, signal?: AbortSignal, workspace = pro
   const entry = await history.begin(target, snapshot.sheetName, mode, version)
   const receipt = review.receipt = entry.receipt
   let baseline = documentBody(snapshot.source, target)
+  const generatedIds = new Set<string>()
   let conflict = false
   review.status = 'applying'
   for (const [index, item] of resolved.entries()) {
@@ -1287,10 +1730,13 @@ async function applyReview(review: Review, signal?: AbortSignal, workspace = pro
         `const result=await (async()=>{${script}})();return {result,source:await eda.sys_FileManager.getDocumentSource()};`,
         { method: 'applyOperation', params: { target, operation: item.operation, line: item.line, resolvedNet: item.resolvedNet } },
       )
-      baseline = documentBody(source, target)
       if (typeof result.tempId === 'string' && typeof result.id === 'string') temporaryIds[result.tempId] = result.id
       applied.push({ index, operation: item.operation.type, ...result })
-      if (item.operation.type === 'placeComponent' && typeof result.id === 'string') baseline = await settlePlacement(target, result.id, baseline)
+      if (typeof result.id === 'string' && ['placeComponent', 'connect', 'placeNetSymbol'].includes(item.operation.type)) generatedIds.add(result.id)
+      if (typeof result.anchorId === 'string') generatedIds.add(result.anchorId)
+      baseline = item.operation.type === 'placeComponent' && typeof result.id === 'string'
+        ? await settlePlacement(target, result.id, source)
+        : documentBody(source, target)
     } catch (error) {
       failures.push({ index, error: error instanceof Error ? error.message : '应用失败。' })
       break
@@ -1300,6 +1746,7 @@ async function applyReview(review: Review, signal?: AbortSignal, workspace = pro
   let connectivity: ReturnType<typeof verifyConnectivity> | undefined
   let operationVerification: ReturnType<typeof verifyAppliedOperations> = []
   try {
+    if (failures.length === 0 && generatedIds.size) baseline = await settleGeneratedRefresh(target, snapshot.source, generatedIds)
     after = await captureSheet(target)
     if (stableBody(documentBody(after.source, target)) !== stableBody(baseline)) {
       conflict = true
@@ -1310,7 +1757,7 @@ async function applyReview(review: Review, signal?: AbortSignal, workspace = pro
     const removedIds = new Set(review.operations.flatMap(op => op.type === 'removeObject' && op.objectType === 'component' ? [op.objectId] : []))
     const removedPins = new Set(snapshot.components.filter(item => removedIds.has(item.id))
       .flatMap(item => item.pins.map(pin => pinKey({ designator: item.designator, pinNumber: pin.number }))))
-    connectivity = verifyConnectivity(after, review.expectedConnectivity, requiresConnectivityCheck(review.operations), removedPins)
+    connectivity = verifyConnectivity(after, review.expectedConnectivity, requiresConnectivityCheck(review.operations, review.groupMoves), removedPins)
     operationVerification = verifyAppliedOperations(resolved, applied, after)
   } catch (error) {
     failures.push({ index: applied.length, error: error instanceof Error ? error.message : '无法回读原理图。' })
@@ -1318,10 +1765,10 @@ async function applyReview(review: Review, signal?: AbortSignal, workspace = pro
   const membershipAfter = after ? netMembership(after) : undefined
   const netChanges = membershipAfter && review.baseNetMembership ? netlistDiff(review.baseNetMembership, membershipAfter) : undefined
   const electricalChange = Boolean(netChanges && (netChanges.addedNets.length || netChanges.removedNets.length || netChanges.changedNets.length))
-  if (!requiresConnectivityCheck(review.operations) && electricalChange) connectivity = { ...connectivity!, status: 'failed' }
+  if (!requiresConnectivityCheck(review.operations, review.groupMoves) && electricalChange) connectivity = { ...connectivity!, status: 'failed' }
   const checkUnavailable = connectivity?.status === 'unavailable'
   const operationVerificationFailed = operationVerification.some(item => !item.verified)
-  const complete = failures.length === 0 && applied.length === review.operations.length && !operationVerificationFailed && !!connectivity && connectivity.status !== 'failed' && !checkUnavailable
+  const complete = failures.length === 0 && applied.length === resolved.length && !operationVerificationFailed && !!connectivity && connectivity.status !== 'failed' && !checkUnavailable
   let saved = false
   if (complete && after) {
     try {
@@ -1351,6 +1798,7 @@ async function applyReview(review: Review, signal?: AbortSignal, workspace = pro
     temporaryIds,
     connectivity,
     operationVerification,
+    groupMoves: groupMoveResults(review.groupMoves ?? [], resolved, applied, failures, operationVerification, connectivity, after, saved),
     netChanges,
     resultingHash: after?.hash,
     resultNeedsManualCheck: !saved,
@@ -1370,7 +1818,7 @@ export function createSchematicWriteTool(workspace?: string, mode: DrawingMode =
     label: '原理图写入',
     description: 'Snapshot then directly apply schematic changes, verify objects and connectivity and save when verified. Use modifyObject component patch.value for the electrical value, not the display name. No prior approval. Partial writes return needsReconcile.',
     executionMode: 'sequential',
-    promptSnippet: 'Get projectUuid and sheetId from schematic_operations get_context. Use search_devices for deviceUuid and libraryUuid. Place new components first, then read their actual pins before connecting them in a subsequent write. Inspect status and result: only applied with result.saved=true means saved. Use list_reviews with reviewFilter.reviewId to retrieve write results. If a write partially fails, reread actual state before retrying; do not blindly repeat the batch.',
+     promptSnippet: 'Get projectUuid and sheetId from schematic_operations get_context. Use search_devices for deviceUuid and libraryUuid. Place new components first, then read their actual pins before connecting them in a subsequent write. For a group translation, use moveComponentGroup with stable componentIds from get_context and one shared dx/dy in coordinateUnit; submit that operation alone. Inspect result.groupMoves for moved components, adjusted and disconnected wires, unprocessed connections, writeStatus, readbackVerified, saved, and failure reasons. Shared or branched wires are rejected without writing. Only applied with saved=true means the full batch was saved. Use list_reviews with reviewFilter.reviewId to retrieve write results. If a write partially fails, reread actual state before retrying; do not blindly repeat the batch.',
     parameters: writeSchema,
     execute: async (_id, input, signal, _update, context) => {
       if (!schematicWritesEnabled) return asToolResult({ error: '原理图写入已关闭。' }, true)
@@ -1397,6 +1845,14 @@ export function createSchematicTool(): ToolDefinition<typeof toolSchema> {
     promptSnippet: 'Use query_graph with graph.version=1 for focused reads, batches and chains. It defaults to the active page. Set graph.target.sheetIds or sheetNames for specific pages and crossSheet:true to cover the containing schematic. Select by kind and where filters (e.g. designator eq C11). Walk has_pin component→pin and on_net pin→net; use direction=in to reverse an edge. other_pin indicates common ownership. For datasheet-supported internal relations, add documentedRelations with exact sheet/component/model/pin identifiers and a cited URL/locator, then walk documented_function; this is distinct from electrical connectivity and only references caller-supplied material. Steps emit named aliases for later start:{from,output,kind}; use type=paths on both ends to extend a path. Project fields with select and use snapshotId with evidenceRefs for source proof. Omit snapshotId to read current EDA data. For drawing, query nearby objects from a pin or component, use region for rectangle filtering and placement for clearance candidates, and request libraryObjects with pins for symbol geometry. Use read_image for a PNG, get_context for full edit context, and get_connectivity for exact pins. Resolve ambiguous targets with the user.'
       + (schematicWritesEnabled ? ' Use schematic_write to directly apply, verify and save edits without approval.' : ' Schematic writing is disabled. Report proposed changes without applying them.'),
     parameters: toolSchema,
+    prepareArguments: args => {
+      // Drop unrelated branches of the shared schema before Pi validates them.
+      const input = args as Parameters<ToolDefinition<typeof toolSchema>['execute']>[1]
+      if (input?.action !== 'get_context') return input
+      const { action, contextFields } = input
+      const target = normalizeReadTarget(input)
+      return { action, ...(contextFields !== undefined && { contextFields }), ...(target && { target }) }
+    },
     execute: async (_toolCallId, input: SchematicRequest, signal, _onUpdate, context) => {
       if (reviewActions.some(action => action.const === input.action)) {
         if (input.action !== 'list_reviews' && !schematicReviewEnabled) return asToolResult({ error: schematicReviewDisabledMessage }, true)
@@ -1414,19 +1870,8 @@ export function createSchematicTool(): ToolDefinition<typeof toolSchema> {
         }
       }
       try {
-        // Older model calls filled optional targets with empty strings.
-        if (input.target != null) {
-          const projectUuid = input.target.projectUuid
-          const sheetId = input.target.sheetId
-          if (typeof projectUuid !== 'string' || typeof sheetId !== 'string') {
-            throw new Error('target 必须同时提供有效的 projectUuid 和 sheetId；读取当前活动页时请省略 target。')
-          }
-          if (!projectUuid.trim() && !sheetId.trim()) {
-            input = { ...input, target: undefined }
-          } else if (!projectUuid.trim() || !sheetId.trim()) {
-            throw new Error('target 不完整：必须同时提供有效的 projectUuid 和 sheetId；读取当前活动页时请省略 target。')
-          }
-        }
+        // Direct HTTP calls bypass prepareArguments.
+        if (input.target != null) input = { ...input, target: normalizeReadTarget(input) }
         if (input.action === 'list_reviews') {
           const filter = input.reviewFilter
           const reviews = listSchematicReviews().filter(review => (!filter?.reviewId || filter.reviewId === review.reviewId)
@@ -1490,13 +1935,13 @@ async function previewEdits(input: Omit<SchematicRequest, 'action'> & { target: 
     const snapshot = await readSnapshot(target)
     signal?.throwIfAborted()
     if (snapshot.projectUuid !== target.projectUuid || snapshot.sheetId !== target.sheetId) throw new Error('读取到的原理图与目标不一致。')
-    const { operations: normalized, changes } = createChanges(snapshot, operations as Operation[], input.grid)
+    const { operations: normalized, changes, groupMoves } = createChanges(snapshot, operations as Operation[], input.grid)
     const review: Review = {
       reviewId: randomUUID(), requestId: randomUUID(), target,
       projectName: snapshot.projectName, sheetName: snapshot.sheetName, coordinateUnit: snapshot.coordinateUnit,
       baseHash: snapshot.hash, status: apply ? 'draft' : 'pendingReview', operations: normalized,
-      expectedConnectivity: getExpectedConnectivity(snapshot, normalized, input.expectedConnectivity),
-      grid: input.grid, baseNetMembership: netMembership(snapshot), changes, createdAt: new Date().toISOString(),
+      expectedConnectivity: getExpectedConnectivity(snapshot, normalized, input.expectedConnectivity, groupMoves),
+      grid: input.grid, baseNetMembership: netMembership(snapshot), changes, groupMoves, createdAt: new Date().toISOString(),
     }
     pruneReviews()
     reviews.set(review.reviewId, review)
@@ -1512,6 +1957,7 @@ async function previewEdits(input: Omit<SchematicRequest, 'action'> & { target: 
     }
     return asToolResult(review)
   } catch (error) {
+    if (error instanceof GroupMovePreflightError) return asToolResult(error.details, true)
     return asToolResult({ error: error instanceof Error ? error.message : '原理图预检或写入失败。' }, true)
   }
 }

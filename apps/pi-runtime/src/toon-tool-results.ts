@@ -33,6 +33,22 @@ function projectText(raw: string) {
   }
 }
 
+export function toonToolResultContentForLlm(value: unknown) {
+  if (!value || typeof value !== 'object') return []
+  const content = (value as { content?: unknown }).content
+  if (!Array.isArray(content)) return []
+  const message = {
+    role: 'toolResult' as const,
+    toolCallId: 'preview',
+    toolName: 'preview',
+    content,
+    isError: Boolean((value as { isError?: unknown }).isError),
+    timestamp: 0,
+  } as ContextEvent['messages'][number]
+  const projected = toonToolResultsForLlm([message])[0]
+  return projected?.role === 'toolResult' ? projected.content : content
+}
+
 export function toonToolResultsForLlm(messages: ContextEvent['messages']) {
   return messages.map((message) => {
     if (message.role !== 'toolResult') return message

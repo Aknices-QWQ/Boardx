@@ -18,6 +18,66 @@
 
 ## 当前锁
 
+### LOCK-019
+- REQ：REQ-037
+- 状态：实施中
+- 持有者：OpenCode
+- 会话 ID：`ses_d8b0f5cd6ffeFvAikSPgNH7EUv`
+- 启动命令：`执行REQ-037`
+- 授权范围：在 REQ-037 内移除独立“长程设计”按钮，由 Pi Agent 的显式工具调用按模型判断启动 Temporal 设计工作流；将失败显示为可读状态并关联回当前聊天
+- 获取时间：2026-12-15 01:52:02 +08:00
+- 释放时间：—
+- 关联：CHANGE-176
+
+### LOCK-018
+- REQ：REQ-039
+- 状态：已释放
+- 持有者：OpenCode
+- 会话 ID：`ses_d8ab90a20ffeWvb9KuqBgCEvn7`
+- 启动命令：`执行REQ-039`
+- 授权范围：按 `.project/requirements.md` 中已确认的 REQ-039 更新项目工作流规则、实施技能、状态锁说明和验证场景
+- 获取时间：2026-12-15
+- 释放时间：2026-12-15
+- 关联：CHANGE-168、CHANGE-171
+
+### LOCK-017
+- REQ：REQ-038
+- 状态：已释放
+- 持有者：OpenCode
+- 会话 ID：`ses_d8af70aedffeFVaYaHNrqazV4B`
+- 启动命令：`执行REQ-038`
+- 授权范围：按 `.project/requirements.md` 中 REQ-038 实现原理图器件组整体平移、内部导线跟随、边界安全断开和结果反馈
+- 获取时间：2026-12-14
+- 释放时间：2026-12-15 00:15:36 +08:00
+- 关联：CHANGE-165、CHANGE-169
+
+### LOCK-016
+- REQ：REQ-037
+- 状态：已释放
+- 持有者：OpenCode
+- 会话 ID：`ses_d8b0f5cd6ffeFvAikSPgNH7EUv`
+- 启动命令：`执行REQ-037`
+- 授权范围：按 `.project/requirements.md` 中已确认的 REQ-037 实施可恢复硬件设计模型编排、受限工具工作项、阶段质量门、EDA 写入串行和回读、检查点恢复及指标观测
+- 获取时间：2026-12-15
+- 释放时间：2026-12-15 01:34:35 +08:00
+- 关联：CHANGE-164、CHANGE-166、CHANGE-170、CHANGE-174
+
+### LOCK-015
+- REQ：REQ-036
+- 状态：已释放
+- 持有者：Codex `ses_d947ce0e8ffeQFrCYXSvuAbUCv`
+- 获取时间：2026-12-13 13:02:46 +08:00
+- 释放时间：2026-12-13 13:10:26 +08:00
+- 关联：CHANGE-160、CHANGE-161
+
+### LOCK-014
+- REQ：REQ-035
+- 状态：已释放
+- 持有者：Codex `ses_d92d3b583ffebOsouH1VjjRwDr`
+- 获取时间：2026-12-13 10:16 +08:00
+- 释放时间：2026-12-13 10:23 +08:00
+- 关联：CHANGE-154、CHANGE-155
+
 ### LOCK-013
 - REQ：REQ-034
 - 状态：已释放

@@ -45,7 +45,8 @@ import { ChatQuestion, QuestionAnswerSummary } from './ChatQuestion'
 import { maxQuestionAnswerLength, maxQuestionSupplementLength, questionAnswerText, questionSupplementPrompt, type UserQuestionAnswer, type UserQuestionRequest, type UserQuestionResponse, type UserQuestionResult } from '../shared/user-question'
 import type { DrawingMode, SheetReceipt } from '../shared/schematic-history.js'
 import { createEasyedaProject, getCurrentEasyedaProject, openEasyedaProject } from './easyeda-bridge'
-import { createProject, createSession, readActiveProjectId, readActiveSessionId, readProjects, saveActiveProjectId, saveActiveSessionId, saveProjects, type BoardxProject, type ChatTimelineItem, type DesignSession, type DesignStages, type Run, type ToolActivity } from './project-store'
+import { createProject, createSession, readActiveProjectId, readActiveSessionId, readProjects, saveActiveProjectId, saveActiveSessionId, saveProjects, type BoardxProject, type ChatTimelineItem, type DesignModelMetric, type DesignSession, type DesignStageCheckpoint, type DesignStages, type Run, type ToolActivity } from './project-store'
+import { WorkflowQuestionForm } from './WorkflowQuestionForm'
 type CommandRequest = { id: string; program: string; args: string[]; cwd: string; workspacePath: string; timeoutMs: number; createdAt: number }
 type CommandExecutionResult = { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }
 type ApprovalMode = 'manual' | 'auto_safe' | 'allow_all'
@@ -55,11 +56,16 @@ type TaskStreamEvent =
   | { type: 'inserted'; text: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_start'; activity: ToolActivity }
-  | { type: 'tool_update'; id: string; result: string }
+  | { type: 'tool_update'; id: string; result: string; modelResult?: string }
   | { type: 'tool_end'; activity: ToolActivity }
+  | { type: 'workflow_started'; workflowId: string; task: string }
+  | { type: 'workflow_start_failed'; error: string }
   | { type: 'model_image'; activityId: string; mimeType?: string; data?: string }
   | { type: 'user_question'; request: UserQuestionRequest }
   | ({ type: 'user_question_closed'; id: string } & ({ status: 'answered'; result: UserQuestionResult } | { status: 'cancelled' }))
+  | { type: 'stage_started'; workflowId: string; stage: string; recovering: boolean }
+  | { type: 'stage_waiting'; workflowId: string; stage: string }
+  | { type: 'stage_done'; stage: string; artifact: string; metrics: DesignModelMetric[]; retryCount: number; verification: unknown; passed: boolean; cached: boolean; toolReceipts: unknown[] }
   | { type: 'done'; text: string; workspace: string; stopped?: boolean; stages?: DesignStages }
   | { type: 'error'; error: string }
 type LiveTask = { text: string; activities: ToolActivity[]; timeline: ChatTimelineItem[] }
@@ -348,7 +354,7 @@ function App() {
 
   useEffect(() => {
     const activeWorkflows = projects.flatMap((project) => project.sessions.flatMap((session) => session.runs
-      .filter((run) => run.mode === 'temporal' && run.workflowId && run.status !== 'completed')
+      .filter((run) => run.mode === 'temporal' && run.workflowId && !['completed', 'failed', 'stage_blocked'].includes(run.status ?? ''))
       .map((run) => ({ projectId: project.id, sessionId: session.id, run }))))
     if (activeWorkflows.length === 0) return
     let active = true
@@ -360,9 +366,23 @@ function App() {
             fetch(`${TEMPORAL_API_BASE}/workflows/${encodeURIComponent(run.workflowId!)}/events?after=${run.eventCursor ?? 0}`),
           ])
           if (!response.ok) return undefined
-          const body = await response.json() as { status: string; result?: { text: string; stages: DesignStages } }
+          const body = await response.json() as {
+            status: string
+            currentStage?: string
+            plan?: string
+            stages?: DesignStages
+            checkpoints?: DesignStageCheckpoint[]
+            metrics?: DesignModelMetric[]
+            question?: UserQuestionRequest | null
+            paused?: boolean
+            result?: { text: string; plan?: string; stages: DesignStages; checkpoints?: DesignStageCheckpoint[]; metrics?: DesignModelMetric[] }
+          }
           const eventBody = eventResponse.ok ? await eventResponse.json() as { cursor: number; events: { cursor: number; event: TaskStreamEvent }[] } : undefined
-          return { projectId, sessionId, id: run.id, status: body.status, result: body.result, eventBody }
+          return {
+            projectId, sessionId, id: run.id, status: body.status, result: body.result, eventBody,
+            currentStage: body.currentStage, plan: body.plan, stages: body.stages, checkpoints: body.checkpoints,
+            metrics: body.metrics, question: body.question, paused: body.paused,
+          }
         } catch {
           return undefined
         }
@@ -378,26 +398,46 @@ function App() {
             if (!update) return run
             let result = run.result
             const activities = [...(run.activities ?? [])]
+            const timeline = [...(run.timeline ?? [])]
             for (const entry of update.eventBody?.events ?? []) {
+              if (entry.cursor <= (run.eventCursor ?? 0)) continue
               const event = entry.event
-              if (event.type === 'text_delta') result += event.delta
+              if (event.type === 'text_delta') {
+                result += event.delta
+                const last = timeline.at(-1)
+                if (last?.type === 'text') last.content += event.delta
+                else timeline.push({ type: 'text', content: event.delta })
+              }
               if (event.type === 'done') result = event.text
               if (event.type === 'tool_start' || event.type === 'tool_end') {
                 const index = activities.findIndex((activity) => activity.id === event.activity.id)
-                if (index === -1) activities.push(event.activity)
+                if (index === -1) {
+                  activities.push(event.activity)
+                  timeline.push({ type: 'activity', activityId: event.activity.id })
+                }
                 else activities[index] = event.activity
               }
               if (event.type === 'tool_update') {
                 const index = activities.findIndex((activity) => activity.id === event.id)
-                if (index !== -1) activities[index] = { ...activities[index], result: event.result }
+                 if (index !== -1) activities[index] = { ...activities[index], result: event.result, ...(event.modelResult !== undefined && { modelResult: event.modelResult }) }
+              }
+              if (event.type === 'user_question_closed' && event.status === 'answered') {
+                timeline.push({ type: 'question_answer', questionId: event.id, result: event.result })
               }
             }
             return {
               ...run,
               status: update.status,
               result: update.result?.text ?? result,
-              stages: update.result?.stages ?? run.stages,
+              stages: update.stages ?? update.result?.stages ?? run.stages,
+              currentStage: update.currentStage ?? run.currentStage,
+              plan: update.plan ?? update.result?.plan ?? run.plan,
+              checkpoints: update.checkpoints ?? update.result?.checkpoints ?? run.checkpoints,
+              metrics: update.metrics ?? update.result?.metrics ?? run.metrics,
+              question: update.question === null ? undefined : update.question ?? run.question,
+              paused: update.paused ?? run.paused,
               activities: activities.length ? activities : run.activities,
+              timeline: timeline.length ? timeline : run.timeline,
               eventCursor: update.eventBody?.cursor ?? run.eventCursor,
             }
           }),
@@ -761,7 +801,37 @@ function App() {
           }
           if (event.type === 'tool_update') {
             const index = reply.activities.findIndex((item) => item.id === event.id)
-            if (index !== -1) reply.activities[index] = { ...reply.activities[index], result: event.result }
+             if (index !== -1) reply.activities[index] = { ...reply.activities[index], result: event.result, ...(event.modelResult !== undefined && { modelResult: event.modelResult }) }
+          }
+          if (event.type === 'workflow_started') {
+            const workflowRun: Run = {
+              id: event.workflowId,
+              sourceReplyId: reply.id,
+              workflowId: event.workflowId,
+              prompt: reply.prompt,
+              result: '长程设计任务已提交，正在规划阶段。',
+              time: new Date().toLocaleTimeString(),
+              mode: 'temporal',
+              status: 'running',
+              stages: { requirements: '', components: '', schematic: '', simulation: '', pcb: '' },
+              checkpoints: [],
+              metrics: [],
+              eventCursor: 0,
+            }
+            setProjects((current) => current.map((item) => item.id !== project.id ? item : {
+              ...item,
+              sessions: item.sessions.map((chat) => chat.id !== session.id || chat.runs.some((run) => run.workflowId === event.workflowId) ? chat : {
+                ...chat,
+                title: chat.runs.length === 0 && chat.title === '新会话' ? reply.prompt.slice(0, 48) : chat.title,
+                updatedAt: Date.now(),
+                runs: [workflowRun, ...chat.runs],
+              }),
+            }))
+          }
+          if (event.type === 'workflow_start_failed') {
+            const notice = `长程设计状态待确认：${event.error}`
+            reply.text += `${reply.text ? '\n\n' : ''}${notice}`
+            reply.timeline.push({ type: 'text', content: `${notice}\n\n` })
           }
           if (event.type === 'model_image') {
             const image: Extract<ChatTimelineItem, { type: 'image' }> = { type: 'image', activityId: event.activityId }
@@ -808,7 +878,7 @@ function App() {
           ...chat,
           title: chat.runs.length === 0 && chat.title === '新会话' ? message.text.slice(0, 48) : chat.title,
           updatedAt: Date.now(),
-          runs: [run, ...chat.runs],
+          runs: [...chat.runs.filter(item => item.sourceReplyId === reply.id), run, ...chat.runs.filter(item => item.sourceReplyId !== reply.id)],
         } : chat),
       } : item))
       replyRef.current = null
@@ -953,6 +1023,43 @@ function App() {
     const session = createSession()
     setProjects((current) => current.map((project) => project.id === activeProject.id ? { ...project, sessions: [session, ...project.sessions] } : project))
     setActiveSessionId(session.id)
+  }
+
+  async function updateWorkflowPause(run: Run, pause: boolean) {
+    if (!run.workflowId) return
+    try {
+      const response = await fetch(`${TEMPORAL_API_BASE}/workflows/${encodeURIComponent(run.workflowId)}/${pause ? 'pause' : 'resume'}`, { method: 'POST' })
+      if (!response.ok) throw new Error(pause ? '无法暂停工作流。' : '无法恢复工作流。')
+      setProjects((current) => current.map((project) => project.id !== activeProject?.id ? project : {
+        ...project,
+        sessions: project.sessions.map((session) => session.id !== activeSession?.id ? session : {
+          ...session,
+          runs: session.runs.map((item) => item.id === run.id ? { ...item, status: pause ? 'pausing' : 'running', paused: !pause } : item),
+        }),
+      }))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '工作流控制请求失败。')
+    }
+  }
+
+  async function submitWorkflowAnswer(run: Run, questionId: string, result: UserQuestionResult) {
+    if (!run.workflowId) return
+    const response = await fetch(`${TEMPORAL_API_BASE}/workflows/${encodeURIComponent(run.workflowId)}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ questionId, answers: result.answers.map((item) => item.answer), supplement: result.supplement }),
+    })
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({})) as { error?: string }
+      throw new Error(body.error ?? '无法提交设计答复。')
+    }
+    setProjects((current) => current.map((project) => project.id !== activeProject?.id ? project : {
+      ...project,
+      sessions: project.sessions.map((session) => session.id !== activeSession?.id ? session : {
+        ...session,
+        runs: session.runs.map((item) => item.id === run.id ? { ...item, status: 'running', question: undefined } : item),
+      }),
+    }))
   }
 
   async function approveWorkflow(run: Run) {
@@ -1159,7 +1266,7 @@ function App() {
               {!activeSession && <div className="chat-empty-state"><FileText size={25} /><h2>先创建一个会话</h2><p>会话会保存在当前项目中。</p><button className="new-project-button" onClick={addSession}><Plus size={14} />新建会话</button></div>}
               {activeSession && runs.length === 0 && !liveReply && <div className="chat-empty-state"><div className="chat-empty-icon"><Bot size={20} /></div><h2>开始设计对话</h2><p>描述电路目标、约束或需要解决的问题。</p><div className="chat-suggestions">{starterPrompts.map((item) => <button key={item} onClick={() => submitMessage(item)} disabled={otherReplyRunning}>{item}<ArrowUpRight size={13} /></button>)}</div></div>}
               {[...runs].reverse().map((run) => <article className="chat-exchange" key={run.id}>
-                <div className="chat-user-message">{run.prompt}</div>
+                {run.sourceReplyId ? <div className="chat-reply-status">长程设计 · {workflowStatusLabel(run.status ?? 'running')}</div> : <div className="chat-user-message">{run.prompt}</div>}
                 <div className="chat-assistant-message">
                   <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong>{run.status === 'stopped' && <span className="chat-reply-status">已停止</span>}{run.status === 'failed' && <span className="chat-reply-status">回复失败</span>}<time>{run.time}</time></div>
                   {run.timeline?.length ? <ToolTimeline timeline={run.timeline} activities={run.activities ?? []} /> : <>
@@ -1167,11 +1274,39 @@ function App() {
                     {run.activities && <ToolActivityList activities={run.activities} />}
                   </>}
                   {sheetResults(run.activities)}
+                  {run.mode === 'temporal' && run.timeline?.length && ['failed', 'stage_blocked', 'completed', 'awaiting_approval'].includes(run.status ?? '') ? <div className="chat-response markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{run.result}</ReactMarkdown></div> : null}
+                  {run.mode === 'temporal' && run.status === 'awaiting_user' && run.question && <WorkflowQuestionForm
+                    key={run.question.id}
+                    request={run.question}
+                    onSubmit={(questionId, result) => submitWorkflowAnswer(run, questionId, result)}
+                  />}
                   {run.mode !== 'single' && <details className="chat-run-details">
                     <summary><span>任务详情</span><span>{runModeLabel(run.mode)}{run.status ? ` · ${workflowStatusLabel(run.status)}` : ''}</span><ChevronDown size={13} /></summary>
                     <div className="chat-run-detail-content">
                       <div className="chat-run-meta"><span>执行模式 <strong>{runModeLabel(run.mode)}</strong></span><span>时间 <strong>{run.time}</strong></span>{run.workflowId && <span>工作流 <strong>{run.workflowId}</strong></span>}</div>
+                      {run.currentStage && <div className="chat-run-meta"><span>当前阶段 <strong>{stageLabel(run.currentStage)}</strong></span></div>}
+                      {run.plan && <section className="chat-stage-plan"><strong>质量模型总体计划</strong><p>{run.plan}</p></section>}
                       {run.stages && <div className="chat-stage-results">{Object.entries(run.stages).map(([stage, value]) => <section key={stage}><strong>{stageLabel(stage)}</strong><p>{value}</p></section>)}</div>}
+                      {run.checkpoints && run.checkpoints.length > 0 && <div className="chat-stage-checkpoints">
+                        {run.checkpoints.map((checkpoint) => <section key={`${run.id}:${checkpoint.stage}`}>
+                          <strong>{stageLabel(checkpoint.stage)} · {checkpoint.passed ? '质量门通过' : '未通过'}</strong>
+                          <p>{checkpoint.artifact || '尚无阶段产物'}</p>
+                          <small>重试 {checkpoint.retryCount} 次 · 工具回执 {checkpoint.toolReceipts.length} 项 · 核验 {formatActivityValue(checkpoint.verification)}</small>
+                        </section>)}
+                      </div>}
+                      {run.metrics && run.metrics.length > 0 && <div className="chat-workflow-metrics" aria-label="模型与工具指标">
+                        {run.metrics.map((metric, index) => <section key={`${metric.providerId}:${metric.modelId}:${index}`}>
+                          <strong>{metric.role === 'fast' ? '快速模型' : '质量模型'} · {metric.candidate}</strong>
+                          <span>{metric.providerId}/{metric.modelId}</span>
+                          <small>模型 {formatDuration(metric.durationMs)} · {metric.modelCalls} 次往返 · 工具 {metric.toolCalls} 次 / {formatDuration(metric.toolDurationMs)}</small>
+                          {metric.error && <small className="chat-workflow-metric-error">错误：{metric.error}</small>}
+                        </section>)}
+                      </div>}
+                      {run.mode === 'temporal' && ['running', 'pausing', 'paused'].includes(run.status ?? '') && <button
+                        className="chat-composer-action"
+                        type="button"
+                        onClick={() => void updateWorkflowPause(run, run.status !== 'paused')}
+                      >{run.status === 'paused' ? '恢复工作流' : '暂停工作流'}</button>}
                       {run.mode === 'temporal' && run.status === 'awaiting_approval' && <button className="approve-design-button" onClick={() => void approveWorkflow(run)}><Check size={13} />批准设计结果</button>}
                     </div>
                   </details>}
@@ -1181,7 +1316,6 @@ function App() {
                 <div className="chat-user-message">{liveReply.prompt}</div>
                 <div className="chat-assistant-message">
                   <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong><span className="chat-thinking"><i />{researchVerification ? '等待搜索验证' : liveReply.stopRequested ? '正在停止' : questionDraft ? '等待你回答' : lcscLoginMessage ? '等待立创商城登录' : '正在回复'}</span></div>
-                  {researchVerification && <div className="chat-login-prompt" role="status"><strong>{researchVerification.service} 搜索验证</strong><p>{researchVerification.query}。请在弹出的内置浏览器中完成验证，最多等待 60 秒。验证通过后会继续当前搜索，超时后自动尝试下一来源。</p></div>}
                   {researchVerification && <div className="chat-login-prompt" role="status"><strong>{researchVerification.service} 搜索验证</strong><p>{researchVerification.query}。请在弹出的内置浏览器中完成验证，最多等待 60 秒。验证通过后会继续当前搜索，超时后自动尝试下一来源。</p></div>}
                   {liveReply.timeline.length > 0 && <ToolTimeline timeline={liveReply.timeline} activities={liveReply.activities} live />}
                   {sheetResults(liveReply.activities)}
@@ -1235,7 +1369,9 @@ function App() {
                     <button className="chat-composer-action" type="button" disabled={questionBusy} onClick={() => void resolveQuestion({ cancelled: true })}>取消询问</button>
                     {questionDraft.step > 0 && <button className="chat-composer-action" type="button" disabled={questionBusy} onClick={() => changeQuestion((draft) => ({ ...draft, step: draft.step - 1 }))}>返回修改</button>}
                     <button className="send-button" type="submit" disabled={!canAdvanceQuestion}>{question ? '下一题' : '确认并继续'}</button>
-                  </> : <button className="send-button" type="submit" disabled={!prompt.trim() || otherReplyRunning}><Send size={14} />{liveReply ? '排队' : '发送'}</button>}
+                  </> : <>
+                    <button className="send-button" type="submit" disabled={!prompt.trim() || otherReplyRunning}><Send size={14} />{liveReply ? '排队' : '发送'}</button>
+                  </>}
                 </div>
               </div>
             </form>}
@@ -1253,7 +1389,7 @@ function previousConversationText(runs: Run[]) {
   const sections: string[] = []
   let length = 0
   for (const run of runs) {
-    const lines = [`用户：${run.prompt}`]
+    const lines = [run.sourceReplyId ? `长程设计：${run.status}` : `用户：${run.prompt}`]
     if (run.timeline?.length) {
       for (const item of run.timeline) {
         if (item.type === 'user') lines.push(`用户：${item.content}`)
@@ -1368,7 +1504,11 @@ function ChatImagePreview({ imageId, source }: { imageId?: string; source?: stri
 }
 
 function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: boolean }) {
-  const lcscResult = parseLcscCatalogResult(activity.result)
+  const [selectedView, setSelectedView] = useState<'model' | 'raw'>()
+  const hasModelResult = activity.modelResult !== undefined
+  const view = selectedView ?? (hasModelResult ? 'model' : 'raw')
+  const result = view === 'model' && hasModelResult ? activity.modelResult : activity.result
+  const lcscResult = view === 'raw' ? parseLcscCatalogResult(activity.result) : null
   const call = <details className="chat-tool-call">
     <summary>
       <span className={`chat-tool-status ${activity.status}`} />
@@ -1379,8 +1519,12 @@ function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: bo
     </summary>
     <div className="chat-tool-detail">
       <div><span>输入参数</span><pre>{formatActivityValue(activity.args)}</pre></div>
+      {hasModelResult && <div className="chat-tool-view-switch" role="group" aria-label="工具结果视图">
+        <button type="button" className={view === 'model' ? 'active' : ''} onClick={() => setSelectedView('model')}>模型输入</button>
+        <button type="button" className={view === 'raw' ? 'active' : ''} onClick={() => setSelectedView('raw')}>原始输出</button>
+      </div>}
       {lcscResult && <LcscCatalogResult result={lcscResult} />}
-      {activity.result && !lcscResult && <div><span>{activity.status === 'running' ? '当前输出' : '执行结果'}</span><pre>{activity.result}</pre></div>}
+      {result && !lcscResult && <div><span>{view === 'model' ? '模型输入' : activity.status === 'running' ? '当前输出' : '原始输出'}</span><pre>{result}</pre></div>}
       {activity.durationMs !== undefined && <span className="chat-tool-duration">耗时 {(activity.durationMs / 1000).toFixed(2)} 秒</span>}
     </div>
   </details>
@@ -1561,21 +1705,30 @@ function runModeLabel(mode: Run['mode']) {
 }
 
 function workflowStatusLabel(status: string) {
-  if (status === 'awaiting_approval') return '等待批准'
-  if (status === 'approval_sent') return '批准已发送'
-  if (status === 'completed') return '已完成'
-  return '运行中'
+  const labels: Record<string, string> = {
+    planning: '总体规划', running: '运行中', pausing: '阶段结束后暂停', paused: '已暂停', awaiting_user: '等待答复',
+    awaiting_approval: '等待批准', approval_sent: '批准已发送', completed: '已完成', stage_blocked: '阶段质量门未通过', failed: '失败',
+  }
+  return labels[status] ?? status
 }
 
 function stageLabel(stage: string) {
   const labels: Record<string, string> = {
+    planning: '总体计划',
     requirements: '需求分析',
     components: '器件选型',
     schematic: '原理图',
     simulation: '仿真验证',
     pcb: 'PCB 布局',
+    review: '最终审查',
   }
   return labels[stage] ?? stage
+}
+
+function formatDuration(value: number) {
+  if (!Number.isFinite(value) || value < 0) return '—'
+  if (value < 1000) return `${Math.round(value)} ms`
+  return `${(value / 1000).toFixed(1)} s`
 }
 
 function receiptStatus(r: SheetReceipt) {

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import type { ChatTimelineItem, DesignSession, ToolActivity } from './project-store'
 
 export function sessionGroups(sessions: DesignSession[], query: string, now: Date) {
@@ -17,30 +21,59 @@ export function sessionGroups(sessions: DesignSession[], query: string, now: Dat
   return groups.filter(group => group.sessions.length)
 }
 
-type DisplayItem = Exclude<ChatTimelineItem, { type: 'activity' }> | { type: 'tools'; calls: ToolActivity[] }
+type ImageItem = Extract<ChatTimelineItem, { type: 'image' }> & { source?: ToolActivity }
+type DisplayItem = Exclude<ChatTimelineItem, { type: 'activity' | 'image' }>
+  | { type: 'tools'; calls: ToolActivity[] }
+  | { type: 'images'; images: ImageItem[] }
 
-// Group only adjacent, successful calls. Never rewrite the persisted event stream.
+// Membership depends on event order, never on a call's transient execution state.
 export function displayTimeline(timeline: ChatTimelineItem[], activities: ToolActivity[]) {
   const byId = new Map(activities.map(activity => [activity.id, activity]))
+  const seen = new Set<string>()
   const result: DisplayItem[] = []
   let batch: ToolActivity[] | undefined
   for (const item of timeline) {
+    if (item.type === 'text' && !item.content.trim()) continue
     if (item.type !== 'activity') {
       batch = undefined
-      result.push(item)
+      if (item.type === 'image') {
+        const image = { ...item, source: byId.get(item.activityId) }
+        const previous = result.at(-1)
+        if (previous?.type === 'images') previous.images.push(image)
+        else result.push({ type: 'images', images: [image] })
+      } else result.push(item)
       continue
     }
     const call = byId.get(item.activityId)
-    if (!call || call.status !== 'completed' || call.pcbNotice || call.sheetError || call.sheetReview || call.sheetReceipt) {
-      batch = undefined
-      if (call) result.push({ type: 'tools', calls: [call] })
-      continue
-    }
+    if (!call) { batch = undefined; continue }
+    if (seen.has(call.id)) continue
+    seen.add(call.id)
     if (!batch) {
       batch = []
       result.push({ type: 'tools', calls: batch })
     }
     batch.push(call)
   }
+  // Some older snapshots contain a receipt without its timeline reference.
+  const missing = [...byId.values()].filter(call => !seen.has(call.id))
+  if (missing.length) result.push({ type: 'tools', calls: missing })
   return result
+}
+
+const actionLabels: Record<string, string> = {
+  get_context: '读取原理图上下文', search_devices: '搜索器件', query_graph: '查询电路连接',
+  get_saved_revision: '读取保存版本', view: '查看', read: '读取', search: '搜索', info: '查看信息',
+}
+
+export function toolLabel(call: ToolActivity) {
+  const args = call.args as { action?: unknown; page?: unknown } | null
+  const action = typeof args?.action === 'string' ? args.action : ''
+  const label = Object.hasOwn(actionLabels, action) ? actionLabels[action] : action
+  if (call.name === 'Schematic operations' && label) return label
+  if (call.name === 'PDF 查阅' && label) return `${label} PDF${typeof args?.page === 'number' ? ` 第 ${args.page} 页` : ''}`
+  if (call.name === 'load_skills') return '加载技能'
+  if (call.name === 'read') return '读取文件'
+  if (call.name === '立创商城：match_components') return '立创商城 · 匹配器件'
+  if (call.name === '立创商城：get_datasheet_info') return '立创商城 · 查询手册'
+  return call.kind === 'command' ? `命令 · ${call.name}` : call.name
 }

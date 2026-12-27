@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { CallToolResultSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'

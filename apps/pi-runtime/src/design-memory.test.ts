@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -7,7 +11,9 @@ import { specSources } from '../../../shared/design-memory.js'
 import { associate, compare, type Capture } from './design-eda.js'
 import { executeMemory, memorySession } from './design-memory.js'
 import { findPart } from './design-model.js'
+import { isPdf } from './design-resources.js'
 import { digest, DesignStore, VersionConflict } from './design-store.js'
+import { createPdfTool } from './pdf-tool.js'
 
 async function fixture(t: TestContext) {
   const path = await mkdtemp(join(process.env.OPENCODE_TEST_TMP ?? tmpdir(), 'boardx-design-'))
@@ -122,6 +128,16 @@ test('PCB comparison uses verified pad ids for distance and refuses a proposed m
   assert.equal(compare(d, board, d.components).constraints[0].status, '需核对焊盘位置')
 })
 
+test('accept PDF bytes preceded by leading whitespace or a BOM, and reject non-PDF content', () => {
+  assert.equal(isPdf(Buffer.from('%PDF-1.4\n')), true)
+  assert.equal(isPdf(Buffer.from(' %PDF-1.5\r\n%...', 'latin1')), true)
+  assert.equal(isPdf(Buffer.from(' \r\n\t%PDF-1.7')), true)
+  assert.equal(isPdf(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('%PDF-1.4\n')])), true)
+  assert.equal(isPdf(Buffer.from('<!DOCTYPE html>')), false)
+  assert.equal(isPdf(Buffer.from('<html> %PDF-1.4</html>')), false)
+  assert.equal(isPdf(Buffer.from('')), false)
+})
+
 test('find PDF table evidence, send a cropped page to a vision model, and recheck it on package change', async t => {
   const { store, write } = await fixture(t)
   await write({ action: 'batch', items: [{ action: 'upsert_components', items: [{ ref: 'U1', mpn: 'ABC-33', package: 'SOT-23' }] },
@@ -152,7 +168,7 @@ test('find PDF table evidence, send a cropped page to a vision model, and rechec
   assert.equal(hits[0].page, 1)
   assert.equal(hits[0].location, 'Table 1')
   assert.deepEqual(indexed[0].pagesWithoutText, [2])
-  assert.ok(await store.readPdfIndex(resource.cache.hash, 1))
+  assert.ok(await store.readPdfIndex(resource.cache.hash, 2))
   const view = { action: 'view_resource' as const, resourceId: resource.id, page: 1, region: hits[0].region }
   assert.equal((await tool(view)).isError, true)
   session.setImageSupport(() => true)
@@ -171,4 +187,38 @@ test('find PDF table evidence, send a cropped page to a vision model, and rechec
   const stale = JSON.stringify((await searchAgain(conditions)).data)
   assert.doesNotMatch(stale, /"reuse":/)
   assert.match(stale, /待复核/)
+})
+
+test('PDFium tool returns exact matches, rejects out-of-workspace files, and sends a fallback image', async t => {
+  const { store } = await fixture(t)
+  const body = 'BT /F1 12 Tf 25 100 Td (ECG1 ECG1_LA VOUT+ VOUT- ECG1) Tj ET'
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 160] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>', `<< /Length ${body.length} >>\nstream\n${body}\nendstream`,
+  ]
+  let raw = '%PDF-1.4\n'
+  const offsets = objects.map((obj, i) => { const at = raw.length; raw += `${i + 1} 0 obj\n${obj}\nendobj\n`; return at })
+  const start = raw.length
+  raw += `xref\n0 6\n0000000000 65535 f \n${offsets.map(offset => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n`
+  const file = 'fixture.pdf'
+  const path = join(store.workspace, file)
+  await writeFile(path, raw)
+  const tool = createPdfTool(store.workspace)
+  const call = (input: Omit<Parameters<typeof tool.execute>[1], 'file'>, images = true) => tool.execute('test', { file, ...input }, undefined, undefined,
+    { model: { input: images ? ['text', 'image'] : ['text'] } } as Parameters<typeof tool.execute>[4])
+  const request = { action: 'search', queries: ['ECG1', 'VOUT+', 'VOUT-', 'VOUT'], limit: 1 } as const
+  const exact = await call({ ...request, queries: [...request.queries] })
+  const hits = (exact.details as { results: { count: number; nextOffset?: number; matches: { text: string; region?: number[] }[] }[] }).results
+  assert.deepEqual(hits.map(hit => [hit.count, hit.nextOffset, hit.matches[0]?.text]), [[2, 1, 'ECG1'], [1, undefined, 'VOUT+'], [1, undefined, 'VOUT-'], [0, undefined, undefined]])
+  assert.equal(hits[0].matches[0].region?.length, 4)
+  assert.equal((await tool.execute('test', { action: 'info', file: '../fixture.pdf' }, undefined, undefined, undefined as never)).isError, true)
+  const fallback = { action: 'search', queries: ['MUXES'], page: 1, region: [0, 0, .8, .7] } as const
+  const rendered = await call({ ...fallback, queries: [...fallback.queries], region: [...fallback.region] })
+  const image = rendered.content.find(part => part.type === 'image')
+  assert.ok(image && Buffer.from(image.data, 'base64').subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')))
+  assert.equal((await call({ action: 'view', page: 1 }, false)).isError, true)
+  await writeFile(path, raw.replace('ECG1 ECG1_LA', 'ABCD ABCD_LA').replace('VOUT- ECG1', 'VOUT- ABCD'))
+  const updated = await call({ action: 'search', queries: ['ECG1', 'ABCD'] })
+  assert.deepEqual((updated.details as { results: { count: number }[] }).results.map(hit => hit.count), [0, 2])
 })

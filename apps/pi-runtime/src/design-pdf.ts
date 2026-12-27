@@ -1,15 +1,18 @@
-import { extractOutline, getDocumentProxy, renderPageAsImage } from 'unpdf'
-import type { DesignStore } from './design-store.js'
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
 
-const format = 1
+import type { DesignStore } from './design-store.js'
+import { pdfDocument, type PdfBox } from './pdfium.js'
+
+const format = 2
 const maxPages = 500
 const maxRows = 220
 const maxIndexedText = 3_000_000
-type Box = [left: number, top: number, right: number, bottom: number]
+type Box = PdfBox
 type Row = { text: string; box: Box; columns: number; location?: string }
 type Page = { page: number; label?: string; sections: string[]; rows: Row[]; clipped: boolean }
 type Index = { hash: string; pages: Page[]; total: number }
-type Pdf = Awaited<ReturnType<typeof getDocumentProxy>>
 
 function bounds(boxes: Box[]): Box {
   return [Math.min(...boxes.map(b => b[0])), Math.min(...boxes.map(b => b[1])),
@@ -28,72 +31,55 @@ function heading(row: Row) {
   return row.columns === 1 && row.text.length <= 110 && (location(row.text) || /^\d+(?:\.\d+)*[.)]?\s+\p{L}/u.test(row.text) || /^[A-Z][A-Z &/()-]{6,}$/.test(row.text))
 }
 
-async function layout(pdf: Pdf, num: number): Promise<Pick<Page, 'rows' | 'clipped'>> {
-  const page = await pdf.getPage(num)
-  const view = page.getViewport({ scale: 1 })
-  try {
-    const { items } = await page.getTextContent()
-    const pieces = items.slice(0, 6000).flatMap(item => {
-      if (!('str' in item) || !item.str.trim()) return []
-      const [a, b, c, d, x, y] = item.transform
-      const length = Math.hypot(a, b) || 1
-      const height = Math.hypot(c, d) || item.height || 1
-      const end = [x + item.width * a / length, y + item.width * b / length]
-      const up = [c || -b * height / length, d || a * height / length]
-      const points = [[x, y], end, [x + up[0], y + up[1]], [end[0] + up[0], end[1] + up[1]]]
-        .map(([px, py]) => view.convertToViewportPoint(px, py))
-      const [left, top, right, bottom] = bounds(points.map(([px, py]) => [px / view.width, py / view.height, px / view.width, py / view.height]))
-      return [{ text: item.str.trim().slice(0, 600), box: [left, top, right, bottom] as Box }]
-    }).sort((a, b) => a.box[3] - b.box[3])
-    const lines: (typeof pieces)[] = []
-    for (const piece of pieces) {
-      const last = lines.at(-1)
-      if (last && Math.abs(last[0].box[3] - piece.box[3]) <= Math.max(0.0025, (piece.box[3] - piece.box[1]) * 0.32)) last.push(piece)
-      else lines.push([piece])
-    }
-    const rows = lines.slice(0, maxRows).map(line => {
-      line.sort((a, b) => a.box[0] - b.box[0])
-      const cells: string[] = []
-      line.forEach(({ text, box }, i) => {
-        if (!i || box[0] - line[i - 1].box[2] > 0.014) cells.push(text)
-        else cells[cells.length - 1] += ` ${text}`
-      })
-      const text = cells.join(' | ').slice(0, 1000)
-      return { text, columns: cells.length, box: bounds(line.map(part => part.box)), location: location(text) }
+function layout(pieces: { text: string; box: Box }[]) {
+  pieces.sort((a, b) => a.box[3] - b.box[3])
+  const lines: (typeof pieces)[] = []
+  for (const piece of pieces) {
+    const last = lines.at(-1)
+    if (last && Math.abs(last[0].box[3] - piece.box[3]) <= Math.max(0.0025, (piece.box[3] - piece.box[1]) * 0.32)) last.push(piece)
+    else lines.push([piece])
+  }
+  const rows = lines.slice(0, maxRows).map(line => {
+    line.sort((a, b) => a.box[0] - b.box[0])
+    const cells: string[] = []
+    line.forEach(({ text, box }, i) => {
+      if (!i || box[0] - line[i - 1].box[2] > 0.014) cells.push(text)
+      else cells[cells.length - 1] += ` ${text}`
     })
-    return { rows, clipped: items.length > 6000 || lines.length > maxRows }
-  } finally { page.cleanup() }
+    const text = cells.join(' | ').slice(0, 1000)
+    return { text, columns: cells.length, box: bounds(line.map(part => part.box)), location: location(text) }
+  })
+  return { rows, clipped: lines.length > maxRows }
 }
 
-async function withPdf<T>(store: DesignStore, hash: string, run: (pdf: Pdf) => Promise<T>) {
-  const pdf = await getDocumentProxy(new Uint8Array(await store.resource(hash)))
-  try { return await run(pdf) } finally { await pdf.loadingTask.destroy() }
+function cachedResource(store: DesignStore, hash: string, signal?: AbortSignal) {
+  return pdfDocument(JSON.stringify([store.workspace, store.project, hash]), () => store.resource(hash), signal)
+}
+
+export function readPdf(store: DesignStore, hash: string, page: number) {
+  return cachedResource(store, hash).read(page)
 }
 
 async function build(store: DesignStore, hash: string): Promise<Index> {
-  return withPdf(store, hash, async pdf => {
-    const [outline, labels] = await Promise.all([extractOutline(pdf).catch(() => []), pdf.getPageLabels().catch(() => null)])
-    const sections = new Map<number, string[]>()
-    const queue = outline.slice(0, 1500)
-    for (let i = 0; i < queue.length && i < 1500; i++) {
-      const entry = queue[i]
-      if (entry.targetPageNumber) {
-        const titles = sections.get(entry.targetPageNumber) ?? []
-        if (titles.length < 12) sections.set(entry.targetPageNumber, [...titles, entry.title.slice(0, 160)])
-      }
-      if (queue.length < 1500) queue.push(...entry.items.slice(0, 1500 - queue.length))
-    }
-    const pages: Page[] = []
-    let indexedText = 0
-    for (let num = 1; num <= Math.min(pdf.numPages, maxPages) && indexedText < maxIndexedText; num++) {
-      const { rows, clipped } = await layout(pdf, num)
-      indexedText += rows.reduce((total, row) => total + row.text.length, 0)
-      pages.push({ page: num, label: labels?.[num - 1], sections: [...new Set([...(sections.get(num) ?? []), ...rows.filter(heading).map(row => row.text)])].slice(0, 20), rows, clipped })
-    }
-    const index = { hash, total: pdf.numPages, pages }
-    await store.cachePdfIndex(hash, format, index)
-    return index
-  })
+  const pdf = cachedResource(store, hash)
+  const { outline, pages: total } = await pdf.info()
+  const sections = new Map<number, string[]>()
+  for (const { page, title } of outline) {
+    if (!page || !title) continue
+    const titles = sections.get(page) ?? []
+    if (titles.length < 12) sections.set(page, [...titles, title.slice(0, 160)])
+  }
+  const pages: Page[] = []
+  let indexedText = 0
+  for (let num = 1; num <= Math.min(total, maxPages) && indexedText < maxIndexedText; num++) {
+    const { pieces, truncated, label } = await pdf.layout(num)
+    const { rows, clipped } = layout(pieces)
+    indexedText += rows.reduce((sum, row) => sum + row.text.length, 0)
+    pages.push({ page: num, label, sections: [...new Set([...(sections.get(num) ?? []), ...rows.filter(heading).map(row => row.text)])].slice(0, 20), rows, clipped: truncated || clipped })
+  }
+  const index = { hash, total, pages }
+  await store.cachePdfIndex(hash, format, index)
+  return index
 }
 
 const building = new Map<string, Promise<Index>>()
@@ -173,19 +159,5 @@ export function pdfRegion(value: unknown): Box | undefined {
 }
 
 export async function imagePdf(store: DesignStore, hash: string, page: number, region: Box | undefined, signal?: AbortSignal) {
-  signal?.throwIfAborted()
-  const canvasImport = () => import('@napi-rs/canvas')
-  const canvas = await canvasImport().catch(() => { throw new Error('此设备的 PDF 渲染组件不可用，可使用文字或打开原始 PDF。') })
-  const bytes = await store.resource(hash)
-  // Pass raw bytes so unpdf initializes the canvas environment before opening the document.
-  const rendered = await renderPageAsImage(new Uint8Array(bytes), page, { width: 1600, maxCanvasPixels: 9_000_000, canvasImport })
-  signal?.throwIfAborted()
-  if (!region) return Buffer.from(rendered)
-  const full = await canvas.loadImage(Buffer.from(rendered))
-  const [left, top, right, bottom] = region
-  const x = Math.floor(left * full.width), y = Math.floor(top * full.height)
-  const width = Math.ceil(right * full.width) - x, height = Math.ceil(bottom * full.height) - y
-  const crop = canvas.createCanvas(width, height)
-  crop.getContext('2d').drawImage(full, x, y, width, height, 0, 0, width, height)
-  return crop.encode('png')
+  return cachedResource(store, hash, signal).view(page, region, false)
 }

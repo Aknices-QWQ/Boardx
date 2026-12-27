@@ -1,4 +1,8 @@
-﻿Add-Type -AssemblyName System.Windows.Forms
+﻿# Copyright (C) 2026 Boardx contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+# Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
+Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $workspace = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))

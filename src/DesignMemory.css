@@ -1,3 +1,7 @@
+/* Copyright (C) 2026 Boardx contributors */
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root. */
+
 .dm { max-width: 860px; margin: auto; font-size: calc(13px * var(--ui-font-scale)); line-height: 1.55; overflow-wrap: anywhere; }
 .dm fieldset { border: none; min-width: 0; margin: 0; padding: 0; }
 .dm header, .dm nav, .dm footer, .dm-actions, .dm-search, .dm header div, .dm-row, .dm summary { display: flex; align-items: center; gap: 6px; }
@@ -32,3 +36,45 @@
 .dm details[open] > summary svg { transform: rotate(90deg); }
 .dm-detail { border-left: 1px solid #515151; padding: 0 0 1px 12px; margin: 0 0 8px 6px; }
 .dm-rule { margin: 10px 0; background: var(--panel); border-left: 2px solid #5898ce; padding: 7px 10px; }
+
+.dm { width: 100%; max-width: 980px; color: var(--field-text); font-size: calc(13px * var(--ui-font-scale)); }
+.dm header, .dm nav, .dm footer, .dm-actions, .dm-search, .dm header div, .dm-row, .dm summary { min-width: 0; }
+.dm header > div:first-child { display: grid; gap: 3px; }
+.dm header small, .dm small, .dm h3, .dm-form label, .dm-empty { color: var(--field-muted); }
+.dm nav { gap: 3px; overflow-x: auto; scrollbar-width: thin; border-bottom-color: var(--field-line); }
+.dm nav button { flex: 0 0 auto; min-height: 36px; padding: 7px 10px; color: var(--field-secondary); white-space: nowrap; }
+.dm nav button[aria-pressed=true] { color: var(--field-accent); border-bottom-color: var(--field-accent); }
+.dm button { min-height: 30px; border-color: var(--field-control-line); border-radius: 5px; color: var(--field-body); background: var(--field-raised); }
+.dm button:hover:not(:disabled) { border-color: var(--field-selected-line); color: var(--field-text); background: var(--field-hover); }
+.dm button.primary { border-color: var(--field-accent); color: var(--field-on-accent); background: var(--field-accent); }
+.dm button.primary:hover:not(:disabled) { border-color: var(--field-accent-hover); color: var(--field-on-accent); background: var(--field-accent-hover); }
+.dm-card { border-color: var(--field-line); border-radius: 6px; background: var(--field-panel); }
+.dm input:not([type=checkbox]), .dm textarea, .dm select { border-color: var(--field-control-line); border-radius: 4px; color: var(--field-text); background: var(--field-bg); }
+.dm input:not([type=checkbox]):focus, .dm textarea:focus, .dm select:focus { border-color: var(--field-focus); outline: 2px solid var(--field-focus-ring); }
+.dm-search { border-color: var(--field-control-line); border-radius: 5px; background: var(--field-panel); }
+.dm-search:focus-within { border-color: var(--field-focus); }
+.dm-row { gap: 8px; border-bottom-color: var(--field-line); }
+.dm summary { flex-wrap: wrap; gap: 7px; }
+.dm summary b { max-width: 45%; color: var(--field-text); }
+.dm summary span { color: var(--field-secondary); }
+.dm summary small { flex: 0 0 auto; }
+.dm-detail { border-left-color: var(--field-selected-line); }
+.dm-rule { border: 1px solid var(--field-line); border-radius: 5px; color: var(--field-body); background: var(--field-raised); }
+.dm-rule p { color: var(--field-secondary); }
+.dm [data-state=confirmed], .dm [role=status] { color: var(--field-success); }
+.dm [data-state=review], .dm [role=alert] { color: var(--field-warning); }
+.dm-form > label { display: block; }
+.dm-form footer { flex-wrap: wrap; }
+@media (max-width: 760px) {
+  .dm { font-size: calc(12px * var(--ui-font-scale)); }
+  .dm header { align-items: flex-start; gap: 8px; }
+  .dm header > div:last-child { flex: 0 0 auto; }
+  .dm-actions { align-items: stretch; }
+  .dm-actions button { flex: 1 1 auto; }
+  .dm-grid { grid-template-columns: minmax(0, 1fr); }
+  .dm summary b { max-width: 100%; }
+  .dm-row { align-items: flex-start; }
+  .dm-row > input[type=checkbox] { margin-top: 14px; }
+  .dm-row details { min-width: 0; }
+  .dm-card { padding: 10px; }
+}

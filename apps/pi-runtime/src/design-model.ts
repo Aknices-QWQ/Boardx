@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { randomUUID } from 'node:crypto'
 import { deviceIdentity, effectiveSpec, partLabel, sameDevice, selection, specSources, type Constraint, type Defaults, type Design, type Evidence, type Part, type Spec } from '../../../shared/design-memory.js'
 

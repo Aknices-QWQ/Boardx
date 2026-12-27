@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { randomUUID } from 'node:crypto'
 import { link, lstat, mkdir, open, readFile, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -6,9 +10,21 @@ import { DesignStore, digest } from './design-store.js'
 import { markerColors } from './schematic-markers.js'
 import { invokeEasyedaCli } from './easyeda-cli.js'
 import { createSchematicImageResult, schematicImageScript, type ExportedSheet } from './easyeda-schematic-image.js'
+import type { AddedSchematicPrimitive } from './schematic-source-diff.js'
 
 export type SheetVersion = { source: string; hash: string; properties: Record<string, Record<string, unknown>> }
-type Entry = { receipt: SheetReceipt; before: string; image?: string; after?: string; stableAfter?: string }
+export type BackgroundSheetRecord = {
+  beforeRevision: string
+  afterRevision?: string
+  additions?: AddedSchematicPrimitive[]
+  expectedConnectivity?: unknown
+  canVerify?: boolean
+  settled?: boolean
+  otherPages?: Record<string, string>
+  dependencies?: Array<{ sheetId: string; sourceRevision: string }>
+  reverted?: boolean
+}
+type Entry = { receipt: SheetReceipt; before: string; image?: string; after?: string; stableAfter?: string; background?: BackgroundSheetRecord }
 const validId = /^\d{13}-[0-9a-f-]{36}$/
 
 // EDA regenerates DOCHEAD.client, updateTime and version even on consecutive reads.
@@ -109,7 +125,7 @@ export class SheetHistory {
     return path
   }
 
-  private async publish(entry: Entry, stage: 'start' | 'end') {
+  private async publish(entry: Entry, stage: 'start' | 'end' | 'verified' | 'reverted') {
     const dir = await this.directory(true)
     const tmp = join(dir, `${randomUUID()}.tmp`)
     const file = await open(tmp, 'wx')
@@ -126,21 +142,30 @@ export class SheetHistory {
     const ids = [...files].filter(name => name.endsWith('.start')).map(name => name.slice(0, -6)).filter(id => validId.test(id)).sort().reverse()
     const entries: Entry[] = []
     for (const id of ids) {
-      const path = join(dir, files.has(`${id}.end`) ? `${id}.end` : `${id}.start`)
+      const stage = ['reverted', 'verified', 'end', 'start'].find(candidate => files.has(`${id}.${candidate}`))
+      const path = join(dir, `${id}.${stage}`)
       if (!(await lstat(path)).isFile()) throw new Error('无效的图页记录。')
       const entry: Entry = JSON.parse(await readFile(path, 'utf8'))
       if (entry.receipt.id !== id || entry.receipt.target.projectUuid !== this.store.project) throw new Error('图页记录与工程不匹配。')
       entries.push(entry)
     }
+    const reverted = new Set(entries.filter(entry => entry.background && entry.receipt.saved && entry.receipt.verified && entry.receipt.restoreOf)
+      .map(entry => entry.receipt.restoreOf))
+    for (const entry of entries) {
+      if (!entry.background || !reverted.has(entry.receipt.id)) continue
+      entry.background.reverted = true
+      entry.receipt.reverted = true
+      entry.receipt.pendingVerification = false
+    }
     return entries
   }
 
-  async begin(target: SheetTarget, sheetName: string, mode: DrawingMode, version: SheetVersion, restoreOf?: string) {
+  async begin(target: SheetTarget, sheetName: string, mode: DrawingMode, version: SheetVersion, restoreOf?: string, activeOnly = false) {
     if (this.store.project !== target.projectUuid) throw new Error('快照工程不匹配。')
     documentBody(version.source, target)
     const before = await this.store.cache(Buffer.from(JSON.stringify(version)))
     await this.version(before, target)
-    const image = await this.captureImage(target).catch(() => undefined)
+    const image = await this.captureImage(target, activeOnly).catch(() => undefined)
     const receipt: SheetReceipt = { id: `${Date.now()}-${randomUUID()}`, target, sheetName, mode, createdAt: new Date().toISOString(), restoreOf, recoveryHash: version.hash,
       marks: [], written: 'unknown', verified: false, saved: false }
     const entry = { receipt, before, image }
@@ -158,14 +183,34 @@ export class SheetHistory {
     await this.publish(entry, 'end')
   }
 
+  async beginBackground(target: SheetTarget, sheetName: string, mode: DrawingMode, bytes: Buffer, background: BackgroundSheetRecord) {
+    if (this.store.project !== target.projectUuid) throw new Error('快照工程不匹配。')
+    const before = await this.store.cache(bytes)
+    if (before !== background.beforeRevision) throw new Error('后台恢复点版本不匹配。')
+    const receipt: SheetReceipt = { id: `${Date.now()}-${randomUUID()}`, target, sheetName, mode, createdAt: new Date().toISOString(),
+      recoveryHash: before, marks: [], written: 'unknown', verified: false, saved: false, background: true, pendingVerification: true }
+    const entry = { receipt, before, background }
+    await this.publish(entry, 'start')
+    return entry
+  }
+
+  async finishBackground(entry: Entry, stage: 'end' | 'verified' | 'reverted') {
+    if (!entry.background) throw new Error('该记录不是后台原理图写入。')
+    await this.publish(entry, stage)
+  }
+
+  sourceFile(hash: string) {
+    return this.store.resource(hash)
+  }
+
   async version(hash: string, target: SheetTarget): Promise<SheetVersion> {
     const version = JSON.parse((await this.store.resource(hash)).toString())
     documentBody(version.source, target)
     return version
   }
 
-  private async captureImage(target: SheetTarget) {
-    const sheet = await invokeEasyedaCli<ExportedSheet>(schematicImageScript(target), target, { verifiesProject: true, timeoutMs: 90_000 })
+  private async captureImage(target: SheetTarget, activeOnly: boolean) {
+    const sheet = await invokeEasyedaCli<ExportedSheet>(schematicImageScript(target, activeOnly), target, { verifiesProject: true, timeoutMs: 90_000 })
     const image = createSchematicImageResult(sheet, target).content.find(part => part.type === 'image')
     if (image) return this.store.cache(Buffer.from(image.data, 'base64'))
   }
@@ -179,10 +224,11 @@ export class SheetHistory {
 
   async checkChain(entries: Entry[], selected: Entry, current: SheetVersion, undo: boolean) {
     const target = selected.receipt.target
-    const chain = entries.filter(e => e.receipt.target.sheetId === target.sheetId)
+    const chain = entries.filter(e => e.receipt.target.sheetId === target.sheetId && !e.background?.reverted)
     if (undo && chain[0] !== selected) throw new Error('此后还有改动。请在历史中选择要恢复的版本。')
     let expected = current
     for (const entry of chain) {
+      if (entry.background) throw new Error('该历史链包含后台写入，请先在对应后台回执上执行单批撤回。')
       const body = documentBody(expected.source, target)
       if ((entry.after !== digest(body) && entry.stableAfter !== digest(stableBody(body))) ||
         (entry.receipt.afterRecoveryHash && entry.receipt.afterRecoveryHash !== expected.hash)) {

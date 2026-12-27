@@ -1,9 +1,19 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
+import { createHash, randomUUID } from 'node:crypto'
 import { Type, type Static } from '@sinclair/typebox'
 import { Value } from '@sinclair/typebox/value'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { invokeEasyedaCli } from './easyeda-cli.js'
+import { assertEasyedaSessionClosed, EasyedaOriginalSessionUnavailable, invokeEasyedaCli } from './easyeda-cli.js'
+import type { createUserQuestionTool } from './ask-user.js'
+import { edaDocumentTabStateScript } from './easyeda-document-state.js'
+import { inspectSavedPcb } from './pcb-inspect.js'
+import type { PcbWriteJournal } from './pcb-write-journal.js'
 
 const id = Type.String({ pattern: '\\S' })
+const operationIdSchema = Type.String({ pattern: '^[A-Za-z0-9._:-]{1,128}$' })
 const side = Type.Union([Type.Literal(1), Type.Literal(2)])
 const point = Type.Object({ x: Type.Number(), y: Type.Number() })
 const operationSchema = Type.Union([
@@ -20,6 +30,7 @@ const requestSchema = Type.Object({
   newName: Type.Optional(id),
   objectTypes: Type.Optional(Type.Array(Type.Union([Type.Literal('components'), Type.Literal('pads'), Type.Literal('lines'), Type.Literal('polylines'), Type.Literal('vias')]), { minItems: 1, maxItems: 5 })),
   operation: Type.Optional(operationSchema),
+  operationId: Type.Optional(operationIdSchema),
 })
 type PcbRequest = Static<typeof requestSchema>
 
@@ -78,10 +89,11 @@ const documentCode = `
   const componentData = p => ({id:p.getState_PrimitiveId(), designator:p.getState_Designator(), name:p.getState_Name(), footprint:p.getState_Footprint(), ...position(p)});
   const lineData = p => ({id:p.getState_PrimitiveId(), net:p.getState_Net(), layer:p.getState_Layer(), width:p.getState_LineWidth(),
     start:{x:p.getState_StartX(),y:p.getState_StartY()}, end:{x:p.getState_EndX(),y:p.getState_EndY()}});
-  async function withDocument(pcb, run) {
+  async function withDocument(pcb, run, requireActive = false) {
     const editor = eda.dmt_EditorControl;
     const original = await currentDoc();
     const switched = original?.uuid !== pcb.uuid;
+    if (switched && requireActive) throw Error('PCB 写入要求目标 PCB 已在活动画布；Boardx 不切页。');
     let tab = original?.tabId;
     async function checkActive() {
       const doc = await currentDoc();
@@ -195,6 +207,7 @@ const primitiveCode = `
   const xy = p => '('+p.x+', '+p.y+')';
   const pose = p => xy(p)+' L'+p.layer+' '+p.rotation+'°';
   await withDocument(pcb,async checkActive => {
+    await guardDraft();
     if (typeof eda.pcb_Document?.save!=='function') throw Error('EDA 不支持 PCB 保存，已停止。');
     if (op.type==='route') {
       const api = eda.pcb_PrimitiveLine;
@@ -219,6 +232,7 @@ const primitiveCode = `
         const a=op.points[i-1], b=op.points[i];
         try {
           await checkActive();
+          if (!report.attempted) await guardDraft();
           report.attempted = true;
           const line = await api.create(op.net,op.layer,a.x,a.y,b.x,b.y,op.width,false);
           const id = line?.getState_PrimitiveId();
@@ -255,6 +269,7 @@ const primitiveCode = `
       const to = {x:op.x??from?.x, y:op.y??from?.y, layer:op.layer??from?.layer, rotation:op.rotation??from?.rotation??0};
       if (![to.x,to.y,to.rotation].every(Number.isFinite) || ![1,2].includes(to.layer)) throw Error('器件位置或图层不可核验。');
       await checkActive();
+      await guardDraft();
       report.attempted = true;
       const item = move ? await api.modify(op.primitiveId,to) : await api.create({libraryUuid:op.libraryUuid,uuid:op.deviceUuid},to.layer,to.x,to.y,to.rotation,false);
       const id = item?.getState_PrimitiveId();
@@ -273,11 +288,20 @@ const primitiveCode = `
     report.verified = true;
     report.saved = await eda.pcb_Document.save() === true;
     if (!report.saved) throw Error('EDA 未确认保存 PCB。');
-  });`
+  }, protectDraft);`
 
-function pcbScript(input: PcbRequest, read: boolean, pinIds: string[] = []) {
+function pcbScript(input: PcbRequest, read: boolean, pinIds: string[] = [], protectDraft = false) {
+  const draftGuard = protectDraft && input.action === 'write' ? `
+    ${edaDocumentTabStateScript}
+    async function guardDraft() {
+      const state = await edaDocumentTabState({projectUuid:target.projectUuid,documentId:target.pcbUuid});
+      if (!state.active) throw Error('PCB 写入要求目标 PCB 已在活动画布；Boardx 不切页。');
+      if (state.state !== 'clean' && state.state !== 'unmarked') throw Error('PCB 存在未保存草稿或草稿状态未知，已停止写入。');
+    }
+  ` : 'async function guardDraft() {}'
   return `
     const input = JSON.parse(${JSON.stringify(JSON.stringify(input))});
+    const protectDraft = ${protectDraft};
     const pinIds = new Set(${JSON.stringify(pinIds)});
     const target = {projectUuid:input.target?.projectUuid, pcbUuid:input.action==='create_pcb' ? undefined : input.target?.pcbUuid ?? input.pcbUuid};
     const manager = eda.dmt_Pcb;
@@ -293,6 +317,7 @@ function pcbScript(input: PcbRequest, read: boolean, pinIds: string[] = []) {
       return pcb;
     }
     ${documentCode}
+    ${draftGuard}
     ${read ? contextCode : `
       const report = {action:input.action,target,attempted:false,verified:false,saved:null,partialWrite:false,changes:[],applied:[]};
       target.projectName = projectName;
@@ -301,6 +326,7 @@ function pcbScript(input: PcbRequest, read: boolean, pinIds: string[] = []) {
         target.boardName = pcb.parentBoardName || null;
       }
       try {
+        ${protectDraft && input.action === 'write' ? 'await guardDraft();' : ''}
         ${input.action === 'write' ? primitiveCode : managementCode}
       } catch (error) {
         report.error = error.message || String(error);
@@ -322,10 +348,43 @@ export async function readDesignBoard(projectUuid: string, pcbUuid?: string, pin
 
 type WriteReport = {
   target: { projectUuid?: string; projectName?: string; boardName?: string | null; pcbName?: string; pcbUuid?: string }
-  changes: string[]; error?: string; attempted?: boolean; verified: boolean; saved: boolean | null; partialWrite?: boolean
+  changes: string[]; error?: string; attempted?: boolean; verified: boolean; saved: boolean | null; partialWrite?: boolean; applied?: unknown[]
 }
 
-function writeResult(input: PcbRequest, report: WriteReport) {
+function verifiedReport(value: unknown, projectUuid: string, pcbUuid?: string): value is WriteReport {
+  if (!value || typeof value !== 'object') return false
+  const report = value as Partial<WriteReport>
+  return report.target?.projectUuid === projectUuid && (!pcbUuid || report.target.pcbUuid === pcbUuid) &&
+    Array.isArray(report.changes) && typeof report.attempted === 'boolean' && typeof report.verified === 'boolean'
+}
+
+function writeStatus(input: PcbRequest, report: WriteReport) {
+  if (report.attempted === false) return 'rejected' as const
+  if (report.attempted === true && !report.error && !report.partialWrite && report.verified &&
+      (input.action !== 'write' || report.saved === true)) return 'completed' as const
+  return 'reconcile_required' as const
+}
+
+const nativePcbReceipts = `Symbol.for('Boardx.PcbWriteReceipts')`
+
+function journaledScript(code: string, projectUuid: string, operationId: string, revision: string) {
+  return `
+const key = ${JSON.stringify(`${projectUuid}/${operationId}`)};
+const receipts = globalThis[${nativePcbReceipts}] ??= new Map();
+if (receipts.has(key)) throw Error('PCB native operation already started');
+if (receipts.size >= 100) {
+  for (const [id, entry] of receipts) {
+    if (entry.report !== undefined) { receipts.delete(id); break; }
+  }
+}
+if (receipts.size >= 100) throw Error('PCB native receipt memory is full');
+const receipt = {revision:${JSON.stringify(revision)}};
+receipts.set(key, receipt);
+receipt.report = await (async () => {${code}})();
+return receipt.report;`
+}
+
+function writeResult(input: PcbRequest, report: WriteReport, journal?: { operationId: string; status: string }) {
   const { target, changes, verified, saved, partialWrite, error } = report
   const directory = input.action !== 'write'
   const failed = !!error || !!partialWrite || !verified || (!directory && saved !== true)
@@ -339,29 +398,42 @@ function writeResult(input: PcbRequest, report: WriteReport) {
     `工程 ${target.projectName || target.projectUuid || '未知'} · Board ${target.boardName ?? input.boardName ?? '未关联或未知'} · PCB ${target.pcbName ?? ''} ${target.pcbUuid ?? 'ID 未确认'}`,
     ...changes, !changes.length && (report.attempted === false ? '未执行写入' : '实际写入未确认，请先回读'),
     `回读${verified ? '通过' : '未通过'} · ${savedStatus}`, error,
+    journal?.status === 'reconcile_required' ? `操作 ${journal.operationId} 尚待核对；同一工程的 PCB 写入已暂停。` : undefined,
   ].filter(Boolean).join('\n')
-  return toolResult({ ...report, summary, savedStatus, pcbNotice: notice }, failed)
+  return toolResult({ ...report, ...journal, summary, savedStatus, pcbNotice: notice }, failed)
 }
 
 function toolResult(result: Record<string, unknown>, isError = false) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], details: result, isError }
 }
 
-export function createPcbTool(invoke = invokeEasyedaCli): ToolDefinition<typeof requestSchema> {
+export function createPcbTool(invoke = invokeEasyedaCli, journal?: PcbWriteJournal, boundProjectUuid?: string): ToolDefinition<typeof requestSchema> {
   return {
     name: 'pcb_operations', label: 'PCB 操作', executionMode: 'sequential',
     description: 'Read JLCEDA PCB context/objects, create, rename or delete a PCB, place/move components or route copper. Use target.projectUuid alone for create_pcb; other writes require target.pcbUuid. Coordinates and widths in mil; layers 1/2 top/bottom, 15–44 inner copper.',
     promptSnippet: '先用 get_context/read_objects 核对目标和对象 ID，目标不唯一时先问。PCB 写入直接执行、不经 Review。每次醒目报告实际改动、回读和保存状态；目录回读不代表已保存。失败或部分写入先回读，不盲目重试。',
     parameters: requestSchema,
-    execute: async (_id, input) => {
+    execute: async (_id, input, signal) => {
       const read = input.action === 'get_context' || input.action === 'read_objects'
       const pcbUuid = input.target?.pcbUuid ?? input.pcbUuid
       const target = { projectUuid: input.target?.projectUuid, pcbUuid: input.action === 'create_pcb' ? undefined : pcbUuid }
+      const operationId = input.operationId ?? randomUUID()
       let attempted = false
+      let reserved = false
+      let received: WriteReport | undefined
+      const finish = (report: WriteReport) => {
+        if (!journal || !reserved || !target.projectUuid) return writeResult(input, report)
+        const status = writeStatus(input, report)
+        const result = writeResult(input, report, { operationId, status })
+        journal.settle(target.projectUuid, operationId, status, { details: result.details, isError: result.isError })
+        return result
+      }
       try {
+        signal?.throwIfAborted()
         if (!Value.Check(requestSchema, input)) throw Error('PCB 参数无效，请检查目标、操作类型、坐标、铜层和线宽。')
         if (input.target?.pcbUuid && input.pcbUuid && input.target.pcbUuid !== input.pcbUuid) throw Error('PCB UUID 冲突。')
         if (!read && !target.projectUuid) throw Error('PCB 写入需要明确的目标工程 projectUuid。')
+        if (!read && boundProjectUuid && target.projectUuid !== boundProjectUuid) throw Error('PCB 写入目标与 Boardx 当前绑定工程不一致。')
         if (!read && input.action !== 'create_pcb' && !target.pcbUuid) throw Error('请提供目标 PCB UUID。')
         if (input.action === 'rename_pcb' && !input.newName?.trim()) throw Error('重命名需要 newName。')
         if (input.action === 'write') {
@@ -370,15 +442,229 @@ export function createPcbTool(invoke = invokeEasyedaCli): ToolDefinition<typeof 
           if (op.type === 'moveComponent' && [op.x, op.y, op.layer, op.rotation].every(v => v === undefined)) throw Error('移动至少指定一个坐标、角度或层。')
           if (op.type === 'route' && op.points.some((p, i, points) => i && p.x === points[i-1].x && p.y === points[i-1].y)) throw Error('走线不能包含零长度线段。')
         }
-        const code = pcbScript(input, read)
-        attempted = true
-        const result = await invoke<Record<string, unknown>>(code, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true })
+        let code = pcbScript(input, read, [], Boolean(journal))
+        if (!read && journal) {
+          const entry = journal.reserve(target.projectUuid!, target.pcbUuid, operationId, input)
+          if (entry.replay) return toolResult(entry.replay.details, entry.replay.isError)
+          reserved = true
+          code = journaledScript(code, target.projectUuid!, operationId, entry.revision)
+        }
+        attempted = !reserved
+        const result = await invoke<Record<string, unknown>>(code, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, {
+          verifiesProject: true, ...(reserved ? {
+            uniqueProjectSession: true,
+            beforeInvoke: (sessionId: string) => {
+              signal?.throwIfAborted()
+              journal!.invoking(target.projectUuid!, operationId, sessionId)
+              attempted = true
+            },
+          } : {}),
+        })
         if (read) return toolResult(result)
-        if (!result?.target || !Array.isArray(result.changes)) throw Error('EDA 未返回可核对的写入结果。')
-        return writeResult(input, result as WriteReport)
+        if (!verifiedReport(result, target.projectUuid!, target.pcbUuid)) throw Error('EDA 未返回可核对的写入结果。')
+        received = result
       } catch (e) {
         const error = e instanceof Error ? e.message : 'PCB 操作失败。'
-        return read ? toolResult({ error }, true) : writeResult(input, { target, attempted, changes: [], verified: false, saved: null, error })
+        if (read) return toolResult({ error }, true)
+        received = { target, attempted, changes: [], verified: false, saved: null, error }
+      }
+      try {
+        return finish(received)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return writeResult(input, { ...received, error: `PCB 回执未能持久保存：${message}` }, { operationId, status: 'reconcile_required' })
+      }
+    },
+  }
+}
+
+const historySchema = Type.Object({
+  action: Type.Union([Type.Literal('list'), Type.Literal('get'), Type.Literal('reconcile'), Type.Literal('inspect_recovery'), Type.Literal('resolve_recovery')]),
+  pcbUuid: Type.Optional(id),
+  operationId: Type.Optional(operationIdSchema),
+  evidenceId: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })),
+}, { additionalProperties: false })
+
+type RecoveryOptions = {
+  ask?: ReturnType<typeof createUserQuestionTool>['ask']
+  assertSessionClosed?: typeof assertEasyedaSessionClosed
+  inspectSaved?: typeof inspectSavedPcb
+  withFolder?: Parameters<typeof inspectSavedPcb>[3]
+  invoke?: typeof invokeEasyedaCli
+}
+
+async function inspectLostSessionWrite(row: NonNullable<ReturnType<PcbWriteJournal['get']>>, options: RecoveryOptions, signal?: AbortSignal) {
+  if ((row.status !== 'reconcile_required' && row.status !== 'invoking') || !row.sessionId || !row.pcbUuid) {
+    throw new Error('此记录不是可人工核对的未决 PCB 写入。')
+  }
+  const request: unknown = JSON.parse(row.request)
+  if (!Value.Check(requestSchema, request) || request.action !== 'write' || request.operation?.type !== 'moveComponent') {
+    throw new Error('人工解除暂仅支持可独立核对的器件移动。')
+  }
+  const operation = request.operation
+  const assertClosed = options.assertSessionClosed ?? assertEasyedaSessionClosed
+  await assertClosed(row.sessionId)
+  let current: { ref: string; x: number; y: number; rotation: number; layer: number } | undefined
+  let canvasRevision: string | undefined
+  let currentSessionId: string | undefined
+  const capture: typeof invokeEasyedaCli = (code, selection, invocation) => (options.invoke ?? invokeEasyedaCli)(code, selection, {
+    ...invocation, beforeInvoke: sessionId => { currentSessionId = sessionId },
+  })
+  const target = { projectUuid: row.projectUuid, pcbUuid: row.pcbUuid }
+  const saved = await (options.inspectSaved ?? inspectSavedPcb)(target, signal, capture, options.withFolder, data => {
+    if (Object.values(data.objects).some(entry => entry.status !== 'observed') ||
+        [data.netlist, data.rules, data.stackup].some(entry => entry.status !== 'observed')) {
+      throw new Error('PCB 当前状态的原生观测不完整，保持写入暂停。')
+    }
+    const parts = data.objects.components
+    const matches = parts.status === 'observed' && Array.isArray(parts.value)
+      ? parts.value.filter(item => item.PrimitiveId === operation.primitiveId) : []
+    const part = matches[0]
+    if (matches.length !== 1 || !part || typeof part.Designator !== 'string' ||
+        ![part.X, part.Y, part.Rotation, part.Layer].every(Number.isFinite)) {
+      throw new Error('无法独立核对原操作器件的当前姿态，保持写入暂停。')
+    }
+    current = { ref: part.Designator, x: part.X, y: part.Y, rotation: part.Rotation, layer: part.Layer }
+    canvasRevision = createHash('sha256').update(JSON.stringify(data)).digest('hex')
+  })
+  if (!current || !canvasRevision || !currentSessionId || currentSessionId === row.sessionId || saved.parity !== 'matched' ||
+      (saved.draftState !== 'clean' && saved.draftState !== 'unmarked')) {
+    throw new Error('保存文件与画布未匹配或存在未确认草稿，保持写入暂停。')
+  }
+  await assertClosed(row.sessionId)
+  signal?.throwIfAborted()
+  const evidence = { target, operationId: row.operationId, originalSessionId: row.sessionId, originalOperationRevision: row.revision,
+    currentSessionId, requested: operation, current, canvasRevision, saved }
+  return { ...evidence, evidenceId: createHash('sha256').update(JSON.stringify(evidence)).digest('hex') }
+}
+
+async function verifyRecoveredPcbWrite(target: { projectUuid: string; pcbUuid: string }, input: PcbRequest, report: WriteReport, signal?: AbortSignal) {
+  const operation = input.operation
+  if (input.action !== 'write' || !operation || report.applied?.length !== 1) throw new Error('暂不能独立确认该类 PCB 写入。')
+  const entry = report.applied[0] as { type?: unknown; id?: unknown; to?: { x: number; y: number; rotation: number; layer: number }; segments?: { id?: unknown }[] }
+  if (entry?.type !== operation.type) throw new Error('原生回执与 PCB 操作类型不一致。')
+  const close = (left: unknown, right: unknown) => typeof left === 'number' && typeof right === 'number' && Math.abs(left - right) < 1 / 25_400 / 2
+  const result = await inspectSavedPcb(target, signal, undefined, undefined, data => {
+    if (operation.type === 'route') {
+      const { lines } = data.objects
+      if (lines.status !== 'observed' || !Array.isArray(lines.value) || !Array.isArray(entry.segments) ||
+          entry.segments.length !== operation.points.length - 1 || new Set(entry.segments.map(item => item.id)).size !== entry.segments.length) {
+        throw new Error('无法匹配原生回执中的实际走线段。')
+      }
+      for (const [index, segment] of entry.segments.entries()) {
+        const row = lines.value.find(item => item.PrimitiveId === segment.id)
+        const a = operation.points[index]!, b = operation.points[index + 1]!
+        const endpoints = (start: typeof a, end: typeof a) => close(row.StartX, start.x) && close(row.StartY, start.y) &&
+          close(row.EndX, end.x) && close(row.EndY, end.y)
+        if (!row || typeof segment.id !== 'string' || row.Layer !== operation.layer || (row.Net ?? '') !== operation.net || !close(row.LineWidth, operation.width) ||
+            (!endpoints(a, b) && !endpoints(b, a))) throw new Error('实际走线与原请求不一致。')
+      }
+    } else {
+      const { components } = data.objects
+      const row = components.status === 'observed' && Array.isArray(components.value)
+        ? components.value.find(item => item.PrimitiveId === entry.id) : undefined
+      const to = entry.to
+      const expectedId = operation.type === 'moveComponent' ? operation.primitiveId : entry.id
+      if (!row || typeof expectedId !== 'string' || row.PrimitiveId !== expectedId || !to || !close(row.X, operation.x ?? to.x) || !close(row.Y, operation.y ?? to.y) ||
+          row.Layer !== (operation.layer ?? to.layer) || !close((row.Rotation - (operation.rotation ?? to.rotation)) % 360, 0)) {
+        throw new Error('实际器件位置、图层或角度与原请求不一致。')
+      }
+    }
+  })
+  if (result.parity !== 'matched') throw new Error('保存文件与活动画布尚不能独立核验。')
+  // Draft state is reported separately. These matching facts verify the prior effect, not permission for a later write.
+  return { sourceRevision: result.sourceRevision, draftState: result.draftState }
+}
+
+export function createPcbHistoryTool(journal: PcbWriteJournal, projectUuid: string, invoke = invokeEasyedaCli,
+  verifyRecovery: (...args: Parameters<typeof verifyRecoveredPcbWrite>) => Promise<{ sourceRevision: string; draftState?: unknown }> = verifyRecoveredPcbWrite,
+  recovery: RecoveryOptions = {}): ToolDefinition<typeof historySchema> {
+  return {
+    name: 'pcb_history', label: 'PCB 写入记录', executionMode: 'sequential',
+    description: '读取 PCB 写入记录。reconcile 只查原会话回执；原会话已关闭时 inspect_recovery 只读采集恢复证据，resolve_recovery 必须提供 evidenceId 并由用户确认当前状态。不会重发原命令。',
+    parameters: historySchema,
+    async execute(_id, input, signal) {
+      try {
+        signal?.throwIfAborted()
+        if (!Value.Check(historySchema, input)) throw new Error('PCB 历史请求无效。')
+        const summarize = (row: NonNullable<ReturnType<PcbWriteJournal['get']>>) => ({
+          operationId: row.operationId, target: { projectUuid: row.projectUuid, pcbUuid: row.pcbUuid }, status: row.status,
+          result: row.result ? (JSON.parse(row.result) as { details: unknown }).details : undefined,
+        })
+        if (input.action === 'list') return toolResult({ operations: journal.list(projectUuid, input.pcbUuid).map(summarize) })
+        if (!input.operationId) throw new Error('请提供 PCB 操作 ID。')
+        const row = journal.get(projectUuid, input.operationId)
+        if (!row || (input.pcbUuid && input.pcbUuid !== row.pcbUuid)) throw new Error('未找到目标工程的 PCB 操作。')
+        if (input.action === 'inspect_recovery' || input.action === 'resolve_recovery') {
+          if (input.action === 'resolve_recovery' && (!input.evidenceId || !recovery.ask)) {
+            throw new Error('解除写入暂停需要只读证据 ID 和可用的用户确认界面。')
+          }
+          const evidence = await inspectLostSessionWrite(row, recovery, signal)
+          if (input.action === 'inspect_recovery') return toolResult({ ...summarize(row), recoveryEvidence: evidence })
+          if (input.evidenceId !== evidence.evidenceId) throw new Error('恢复证据版本已变化，保持写入暂停。')
+          const accept = '接受当前状态并解除暂停'
+          const { current, saved } = evidence
+          const answer = await recovery.ask!([{ type: 'single', options: [accept, '保持写入暂停'],
+            title: `${saved.pcbName.slice(0, 40)}：${current.ref.slice(0, 40)} 当前 (${current.x}, ${current.y}) mil，层 ${current.layer}，${current.rotation}°；保存版匹配（${saved.sourceRevision.slice(0, 12)}）。接受当前状态会解除暂停；原操作不会重发，也不会标为成功。`,
+          }], signal)
+          signal?.throwIfAborted()
+          const selected = answer?.answers[0]?.answer
+          if (!selected || typeof selected === 'string' || selected.selected.length !== 1 || selected.selected[0] !== accept || selected.other) {
+            return toolResult({ ...summarize(row), error: '用户未确认当前状态，写入继续暂停。' }, true)
+          }
+          const verified = await inspectLostSessionWrite(row, recovery, signal)
+          if (verified.evidenceId !== evidence.evidenceId) throw new Error('确认期间 PCB 状态已变化，保持写入暂停。')
+          const details = { operationId: row.operationId, target: evidence.target, status: 'resolved_by_user', originalOutcome: 'unknown',
+            confirmedAt: new Date().toISOString(),
+            previousResult: row.result ? JSON.parse(row.result).details : null, recoveryEvidence: verified, edaWriteAttempted: false }
+          if (!journal.recover(row, 'resolved_by_user', { details, isError: true })) throw new Error('PCB 操作状态已变化，请重新读取历史。')
+          return toolResult(details)
+        }
+        if (input.action !== 'reconcile' || row.status === 'completed' || row.status === 'rejected' || row.status === 'resolved_by_user') return toolResult(summarize(row))
+        const request = JSON.parse(row.request) as PcbRequest
+        let report: WriteReport
+        if (row.status === 'reserved' && !row.sessionId) {
+          report = { target: { projectUuid, pcbUuid: row.pcbUuid ?? undefined }, changes: [], attempted: false, verified: false,
+            saved: null, error: '操作有受理记录，但尚未发送给嘉立创 EDA。' }
+        } else {
+          if (!row.sessionId) throw new Error('PCB 操作没有可核对的原生会话。')
+          let value: unknown
+          try {
+            value = await invoke<unknown>(`
+if ((await eda.dmt_Project.getCurrentProjectInfo())?.uuid !== ${JSON.stringify(projectUuid)}) throw Error('Original project not open');
+const entry = globalThis[${nativePcbReceipts}]?.get(${JSON.stringify(`${projectUuid}/${row.operationId}`)});
+return entry?.revision === ${JSON.stringify(row.revision)} ? entry?.report ?? null : null;`,
+            { projectUuid, documentId: row.pcbUuid ?? undefined }, { verifiesProject: true, uniqueProjectSession: true, sessionId: row.sessionId })
+          } catch (error) {
+            signal?.throwIfAborted()
+            return toolResult({ ...summarize(row),
+              recoveryState: error instanceof EasyedaOriginalSessionUnavailable ? 'original_session_unavailable' : 'receipt_read_failed',
+              error: `${error instanceof Error ? error.message : String(error)} PCB 写入继续暂停。`,
+            }, true)
+          }
+          signal?.throwIfAborted()
+          if (!verifiedReport(value, projectUuid, row.pcbUuid ?? undefined)) {
+            return toolResult({ ...summarize(row), error: '原会话尚无可证实的终止回执，PCB 写入继续暂停。' }, true)
+          }
+          report = value
+        }
+        const status = writeStatus(request, report)
+        let result = writeResult(request, report, { operationId: row.operationId, status })
+        if (status === 'reconcile_required') {
+          return toolResult({ ...summarize(row), nativeReceipt: result.details, error: '原生调用已结束，实际写入或保存尚未核验，PCB 写入继续暂停。' }, true)
+        }
+        if (status === 'completed') {
+          if (!row.pcbUuid) throw new Error('无法将操作的后续核验限定到已知 PCB；写入继续暂停。')
+          const evidence = await verifyRecovery({ projectUuid, pcbUuid: row.pcbUuid }, request, report, signal)
+          result = toolResult({ ...result.details, recoveryEvidence: evidence })
+        }
+        if (!journal.recover(row, status, { details: result.details, isError: result.isError })) {
+          throw new Error('PCB 操作状态已变化，请重新读取历史。')
+        }
+        return result
+      } catch (error) {
+        signal?.throwIfAborted()
+        return toolResult({ error: error instanceof Error ? error.message : String(error) }, true)
       }
     },
   }

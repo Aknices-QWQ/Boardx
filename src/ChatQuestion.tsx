@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { useId, useLayoutEffect, useRef } from 'react'
 import { CheckCheck, ChevronDown, CircleAlert, ListChecks, MessageCircleQuestion, X } from 'lucide-react'
 import { maxQuestionAnswerLength, maxQuestionSupplementLength, questionAnswerText, questionSupplementPrompt, type UserQuestion, type UserQuestionAnswer, type UserQuestionRequest, type UserQuestionResult } from '../shared/user-question'

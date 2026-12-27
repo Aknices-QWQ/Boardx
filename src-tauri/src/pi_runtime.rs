@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -22,6 +26,8 @@ fn supervise_pi_runtime(app: AppHandle) {
     let package = root.join("../apps/pi-runtime");
     let cli = package.join("node_modules/tsx/dist/cli.mjs");
     let ngspice = ngspice_resource_path(&app, &root);
+    let python_runtime = python_resource_dir(&app, &root);
+    let pdfium = pdfium_resource_path(&app, &root);
     let node = find_node_executable();
     let mut child: Option<Child> = None;
     let mut startup_deadline: Option<Instant> = None;
@@ -85,21 +91,24 @@ fn supervise_pi_runtime(app: AppHandle) {
 
         if child.is_none() && Instant::now() >= next_spawn {
             match (&node, cli.is_file()) {
-                (Some(node), true) => match spawn_pi_runtime(node, &cli, &package, &ngspice) {
-                    Ok(process) => {
-                        child = Some(process);
-                        startup_deadline = Some(Instant::now() + STARTUP_TIMEOUT);
+                (Some(node), true) => {
+                    match spawn_pi_runtime(node, &cli, &package, &ngspice, &python_runtime, &pdfium)
+                    {
+                        Ok(process) => {
+                            child = Some(process);
+                            startup_deadline = Some(Instant::now() + STARTUP_TIMEOUT);
+                        }
+                        Err(error) => {
+                            restart_attempt = restart_attempt.saturating_add(1);
+                            next_spawn = Instant::now() + restart_backoff(restart_attempt);
+                            emit_status(
+                                &app,
+                                false,
+                                format!("无法启动 Pi Runtime，将稍后重试：{error}"),
+                            );
+                        }
                     }
-                    Err(error) => {
-                        restart_attempt = restart_attempt.saturating_add(1);
-                        next_spawn = Instant::now() + restart_backoff(restart_attempt);
-                        emit_status(
-                            &app,
-                            false,
-                            format!("无法启动 Pi Runtime，将稍后重试：{error}"),
-                        );
-                    }
-                },
+                }
                 (None, _) => {
                     restart_attempt = restart_attempt.saturating_add(1);
                     next_spawn = Instant::now() + restart_backoff(restart_attempt);
@@ -167,11 +176,29 @@ fn ngspice_resource_path(app: &AppHandle, manifest_root: &PathBuf) -> PathBuf {
         .unwrap_or_else(|| manifest_root.join("resources/ngspice/Spice64/bin/ngspice_con.exe"))
 }
 
+fn python_resource_dir(app: &AppHandle, manifest_root: &PathBuf) -> PathBuf {
+    app.path()
+        .resolve("python", tauri::path::BaseDirectory::Resource)
+        .ok()
+        .filter(|path| path.join("python.exe").is_file())
+        .unwrap_or_else(|| manifest_root.join("resources/python"))
+}
+
+fn pdfium_resource_path(app: &AppHandle, manifest_root: &PathBuf) -> PathBuf {
+    app.path()
+        .resolve("pdfium/pdfium.dll", tauri::path::BaseDirectory::Resource)
+        .ok()
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| manifest_root.join("resources/pdfium/pdfium.dll"))
+}
+
 fn spawn_pi_runtime(
     node: &PathBuf,
     cli: &PathBuf,
     package: &PathBuf,
     ngspice: &PathBuf,
+    python_runtime: &PathBuf,
+    pdfium: &PathBuf,
 ) -> Result<Child, String> {
     let mut command = Command::new(node);
     command
@@ -179,6 +206,8 @@ fn spawn_pi_runtime(
         .arg("src/server.ts")
         .current_dir(package)
         .env("BOARDX_NGSPICE_PATH", ngspice)
+        .env("BOARDX_PYTHON_RUNTIME_DIR", python_runtime)
+        .env("BOARDX_PDFIUM_PATH", pdfium)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

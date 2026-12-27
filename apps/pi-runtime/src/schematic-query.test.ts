@@ -1,14 +1,83 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { decode } from '@toon-format/toon'
+import { Value } from '@sinclair/typebox/value'
+import { getCurrentEasyedaProjectViaCli, invokeEasyedaCli, withEasyedaSdkProject, withEasyedaTaskContext } from './easyeda-cli.js'
+import { edaDocumentTabStateScript } from './easyeda-document-state.js'
 import { schematicImageScript } from './easyeda-schematic-image.js'
-import { createSchematicTool, planSchematicGroupMove, wireCoversPath, wirePaths } from './easyeda-schematic.js'
+import { applyBatchEnd, createSchematicTool, createSchematicWriteTool, makeApplyBatchScript, makeApplyScript, MAX_APPLY_BATCH_OPERATIONS, planSchematicGroupMove, recoveryHash, validateBatchResponse, verifyAppliedOperations, wireCoversPath, wirePaths } from './easyeda-schematic.js'
 import { placementIsSettled, placementSettlingScript, placementState } from './schematic-history.js'
-import { parseProtel2 } from './schematic-netlist.js'
+import { compareJlcSchematicMembership, parseProtel2, verifyExactSchematicNetworks } from './schematic-netlist.js'
+import { addedSchematicPrimitives, compareSavedSheetToCanvas, savedPageBodyRevision } from './schematic-source-diff.js'
+import { createSheetReviews } from './schematic-review-group.js'
 import { buildQueryGraph } from './schematic-query-graph.js'
 import { createGraphQuery, graphToolResult } from './schematic-query.js'
 import type { GraphRequest, Selector } from './schematic-query-schema.js'
 import { querySourceScript, type QuerySource, type SourcePlan } from './schematic-query-source.js'
+
+test('EDA offline chat blocks CLI access before resolving a session', async () => {
+  await withEasyedaTaskContext({ offline: true }, async () => {
+    await assert.rejects(getCurrentEasyedaProjectViaCli, /EDA 离线模式/)
+    await assert.rejects(() => invokeEasyedaCli('throw Error("unexpected invocation")'), /EDA 离线模式/)
+    await assert.rejects(() => withEasyedaSdkProject({ projectUuid: 'p', sheetId: 's' }, async () => assert.fail('unexpected SDK invocation')), /EDA 离线模式/)
+  })
+})
+
+test('document state detects dirty inactive tabs without treating an unknown tab as saved', async () => {
+  let tree: unknown = { children: [{ tabs: [
+    { tabId: 'active@p', isUnSaved: false }, { tabId: 'other@p', isUnSaved: true }, { tabId: 'unknown@p' },
+  ] }] }
+  const eda = {
+    dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: 'p' }) },
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'active', tabId: 'active@p' }) },
+    dmt_EditorControl: { getSplitScreenTree: async () => tree },
+    sys_Environment: { getEditorCurrentVersion: () => 'another-version' },
+  }
+  const readState = new Function('eda', `${edaDocumentTabStateScript}; return edaDocumentTabState;`)(eda)
+  const hasDraftsOrUnknown = new Function('eda', `${edaDocumentTabStateScript}; return edaHasDraftsOrUnknownTabs;`)(eda)
+  const status = (documentId: string) => readState({ projectUuid: 'p', documentId })
+  assert.deepEqual(await status('active'), { state: 'clean', active: true })
+  assert.deepEqual(await status('other'), { state: 'dirty', active: false })
+  assert.deepEqual(await status('unknown'), { state: 'unknown', active: false })
+  assert.deepEqual(await status('closed'), { state: 'closed', active: false })
+  assert.equal(await hasDraftsOrUnknown(), true)
+  eda.sys_Environment.getEditorCurrentVersion = () => '4.1.140'
+  assert.deepEqual(await status('unknown'), { state: 'unmarked', active: false })
+  assert.deepEqual(await status('other'), { state: 'dirty', active: false })
+  assert.equal(await hasDraftsOrUnknown(), true)
+  tree = { tabs: [{ tabId: 'active@p' }] }
+  assert.equal(await hasDraftsOrUnknown(), false)
+  tree = undefined
+  assert.deepEqual(await status('closed'), { state: 'unknown', active: false })
+  assert.equal(await hasDraftsOrUnknown(), true)
+})
+
+test('explicit Review groups select real changes across writes and reject invalid selections atomically', async () => {
+  const session = createSheetReviews('p')
+  const call = (action: 'create' | 'publish', selections?: { receiptId: string; indices: number[] }[]) =>
+    session.tool.execute('test', { action, title: '输入保护', selections }, undefined, undefined, undefined as never)
+  const bounds = { minX: 0, minY: 0, maxX: 1, maxY: 1 }
+  for (const id of ['a', 'b', 'other']) session.record({
+    id, sheetName: 'P1', target: { projectUuid: 'p', sheetId: id === 'other' ? '2' : '1' },
+    createdAt: '', mode: 'normal', written: 'all', saved: true, verified: true, recoveryHash: '',
+    marks: [{ kind: 'added', label: 'skip', bounds }, { kind: 'changed', label: id, bounds }],
+  })
+  const a = { receiptId: 'a', indices: [1] }
+  const b = { receiptId: 'b', indices: [1] }
+  assert.ok((await call('publish', [a])).isError)
+  assert.deepEqual((await call('create')).details, { title: '输入保护', status: 'created' })
+  for (const bad of [a, { ...b, indices: [5] }, { ...b, receiptId: 'other' }, { ...b, receiptId: 'unknown' }]) {
+    assert.ok((await call('publish', [a, bad])).isError)
+  }
+  assert.deepEqual((await call('publish', [a, b])).details, { sheetReview: { title: '输入保护', sheetName: 'P1',
+    items: ['a', 'b'].map(id => ({ receiptId: id, index: 1, kind: 'changed', label: id })) } })
+  await call('create')
+  assert.ok((await call('publish', [b])).isError)
+})
 
 const netlist = `PROTEL NETLIST 2.0
 (
@@ -38,6 +107,55 @@ function source(text = netlist): QuerySource {
 const cap = (number: string): Selector => ({ kind: 'pin', unique: true, where: [
   { field: 'designator', op: 'eq', value: 'C1' }, { field: 'number', op: 'eq', value: number },
 ] })
+
+test('saved geometry snapshots can prove pin positions but cannot answer later network queries', async () => {
+  let captures = 0
+  const query = createGraphQuery(async plan => {
+    captures++
+    assert.equal(plan.savedGeometry, true)
+    return { ...source(''), source: 'saved_file', sourceRevision: 'disk-1', capturesNetlist: false,
+      sheets: source('').sheets.slice(0, 1) }
+  })
+  const steps: GraphRequest['steps'] = [{ id: 'pin', start: cap('1'), select: [{ from: 'start', as: 'pin', fields: ['x', 'y'] }] }]
+  const saved = await query.execute({ version: 1, source: 'saved_file', target: { projectUuid: 'project', sheetIds: ['main'] }, steps })
+  assert.ok('snapshot' in saved)
+  assert.equal(saved.snapshot.source, 'saved_file')
+  const snapshotId = saved.snapshot.id
+  assert.ok(snapshotId)
+  assert.equal((await query.execute({ version: 1, snapshotId, steps })).status, 'ok')
+  const nets = await query.execute({ version: 1, snapshotId, steps: [
+    { id: 'nets', start: cap('1'), walk: [{ edge: 'on_net', to: { kind: 'net' }, as: 'net' }] },
+  ] })
+  assert.equal(nets.status, 'stale')
+  assert.equal(captures, 1)
+})
+
+test('sheet-scoped invalidation retains independent geometry but removes project-wide netlist evidence', async () => {
+  const query = createGraphQuery(async plan => ({ ...source(), sheets: source().sheets.filter(sheet => plan.sheetIds?.includes(sheet.uuid)) }))
+  const capture = async (sheet: string, kind: 'component' | 'net') => {
+    const result = await query.execute({ version: 1, target: { projectUuid: 'project', sheetIds: [sheet] }, steps: [{ id: 'result', start: { kind } }] })
+    assert.ok('snapshot' in result)
+    return result.snapshot.id!
+  }
+  const [main, other, electrical] = await Promise.all([capture('main', 'component'), capture('other', 'component'), capture('main', 'net')])
+  query.invalidate({ projectUuid: 'project', sheetId: 'other' })
+  const read = (snapshotId: string) => query.execute({ version: 1, snapshotId, evidenceRefs: ['sheet:main'] })
+  assert.ok('snapshot' in await read(main))
+  assert.equal((await read(other)).status, 'stale')
+  assert.equal((await read(electrical)).status, 'stale')
+})
+
+test('saved-to-canvas comparison normalizes unmarked canvas axes and reports actual model and text edits', () => {
+  const doc = (y: number, text: string, model: string) => [
+    [{ type: 'DOCHEAD' }, { docType: 'SCH_PAGE', uuid: 'p' }],
+    [{ type: 'COMPONENT', id: 'a' }, { x: 10, y, partId: model }],
+    [{ type: 'TEXT', id: 'b' }, { x: 20, y, value: text }],
+  ].map(([header, body]) => `${JSON.stringify(header)}||${JSON.stringify(body)}`).join('|\n')
+  const saved = Buffer.from(doc(30, 'saved', '1'))
+  assert.deepEqual(compareSavedSheetToCanvas(saved, doc(-30, 'saved', '1'), 'p'), [])
+  const changes = compareSavedSheetToCanvas(saved, doc(-30, 'draft', '2'), 'p')
+  assert.deepEqual(changes.map(change => change.after?.type), ['COMPONENT', 'TEXT'])
+})
 
 test('get_context drops unused model arguments but preserves requested fields and explicit targets', () => {
   const { prepareArguments } = createSchematicTool()
@@ -70,8 +188,20 @@ test('get_context recognizes repeated filler across graph and hotspot without dr
   assert.deepEqual(prepareArguments(sameIds), sameIds)
 })
 
+test('schematic layout write schema accepts explicit mirror and label placement operations', () => {
+  const write = createSchematicWriteTool()
+  assert.equal(write.name, 'schematic_write')
+  assert.equal(Value.Check(write.parameters, { target: { projectUuid: 'p', sheetId: 's' }, operations: [
+    { type: 'placeComponent', deviceUuid: 'd', libraryUuid: 'l', x: 1, y: 2, tempId: 'u1', mirror: true },
+    { type: 'modifyObject', objectType: 'component', objectId: 'u1', patch: { nameX: 8, nameY: 9, designatorX: 10, designatorY: 11 } },
+  ] }), true)
+})
+
 test('incomplete schematic targets return actionable errors before accessing EDA', async () => {
   const tool = createSchematicTool()
+  const revision = await tool.execute('missing-target', { action: 'get_saved_revision' }, undefined, undefined, undefined as never)
+  assert.equal(revision.isError, true)
+  assert.match(JSON.stringify(revision.details), /指定保存版版本对应的工程 ID 和图页 ID/)
   for (const target of [{ projectUuid: 'project', sheetId: '' }, { projectUuid: ' ', sheetId: 'sheet' },
     { projectUuid: 'project', sheetId: 'x' }, { projectUuid: 'x', sheetId: 'sheet' },
     { projectUuid: 'project', sheetId: 'unused' }, { projectUuid: 'unused', sheetId: 'sheet' }]) {
@@ -89,6 +219,40 @@ test('Protel2 keeps identical network names separate and reports invalid exports
   assert.equal(result.nets[1].members[0].line, 9)
   assert.equal(parseProtel2('').status, 'unavailable')
   assert.equal(parseProtel2(netlist.slice(0, -1)).status, 'parse_error')
+})
+
+test('exact network checks reject extra members and match unnamed expectations by pin set', () => {
+  const index = parseProtel2(netlist)
+  const c1 = { designator: 'C1', pinNumber: '1' }, r1 = { designator: 'R1', pinNumber: '1' }
+  assert.equal(verifyExactSchematicNetworks(index, [{ name: 'RAIL', pins: [c1] }], false).status, 'failed')
+  assert.equal(verifyExactSchematicNetworks(index, [{ pins: [r1, c1] }], false).status, 'passed')
+  assert.equal(verifyExactSchematicNetworks(index, [{ pins: [r1, c1] }], true).status, 'failed')
+  assert.equal(verifyExactSchematicNetworks(index, [{ pins: [r1, c1] }, { pins: [{ ...c1, pinNumber: '2' }] }], true).status, 'passed')
+  assert.equal(verifyExactSchematicNetworks(parseProtel2(''), [], true).status, 'unavailable')
+})
+
+test('the second EDA exporter must agree on pin groups regardless of anonymous aliases', () => {
+  const index = parseProtel2(netlist)
+  const raw = { projectId: 'p', components: {
+    c: { props: { Designator: 'C1' }, pinInfoMap: { 1: { net: '$first' }, 2: { net: '$second' } } },
+    r: { props: { Designator: 'R1' }, pinInfoMap: { 1: { net: '$first' } } },
+  } }
+  assert.deepEqual(compareJlcSchematicMembership(index, raw, 'p'), { matched: true, protelNetworks: 2, jlcNetworks: 2 })
+  assert.throws(() => compareJlcSchematicMembership(index, raw, 'other'), /目标工程/)
+  raw.components.r.pinInfoMap[1].net = '$second'
+  assert.equal(compareJlcSchematicMembership(index, raw, 'p').matched, false)
+})
+
+test('background source deltas contain only new parents and their own child records', () => {
+  const record = (type: string, id: string, data: object) => `${JSON.stringify({ type, id })}||${JSON.stringify(data)}`
+  const doc = (records: string[]) => Buffer.from([record('DOCHEAD', '', { docType: 'SCH_PAGE', uuid: 'p' }), ...records].join('|\n'))
+  const existing = record('COMPONENT', 'first', { x: 10, y: 20 })
+  const before = doc([existing])
+  const after = doc([existing, record('WIRE', 'new', {}), record('LINE', 'segment', { lineGroup: 'new' })])
+  assert.deepEqual(addedSchematicPrimitives(before, after, 'p'), [{ type: 'WIRE', id: 'new' }])
+  assert.notEqual(savedPageBodyRevision(before, 'p'), savedPageBodyRevision(after, 'p'))
+  assert.throws(() => addedSchematicPrimitives(before, doc([record('COMPONENT', 'first', { x: 11, y: 20 })]), 'p'), /原有图元/)
+  assert.throws(() => addedSchematicPrimitives(before, doc([existing, record('ATTR', 'attribute', { parentId: 'first' })]), 'p'), /无法安全撤回/)
 })
 
 test('a mixed batch retains each pin status and uses one source capture', async () => {
@@ -239,6 +403,7 @@ test('fresh graph queries open only requested pages, and restore the original ta
       getAllSchematicPagesInfo: () => { directoryReads++; return pages },
     },
     dmt_EditorControl: {
+      getSplitScreenTree: () => ({ tabs: [] }),
       openDocument: (id: string) => { opened.push(id); return id },
       activateDocument: (id: string) => { active = id; return true },
     },
@@ -249,6 +414,10 @@ test('fresh graph queries open only requested pages, and restore the original ta
   assert.deepEqual((await run({})).sheets.map((page: { uuid: string }) => page.uuid), ['main'])
   assert.deepEqual(scanned.splice(0), ['main'])
   assert.deepEqual(opened, [])
+
+  await assert.rejects(run({ sheetIds: ['other'], preserveActiveSheet: true }), /没有切换/)
+  assert.deepEqual(opened, [])
+  assert.equal(active, 'main')
 
   await run({ sheetIds: ['other'] })
   assert.deepEqual(scanned.splice(0), ['other'])
@@ -315,6 +484,7 @@ test('merged EDA wires cover the requested bends and split branches but never ju
   assert.ok(!wireCoversPath(paths, [840, 590, 990, 590]))
   assert.ok(!wireCoversPath(paths, [840, 590, 990, 650]))
   assert.ok(!wireCoversPath([[0, 0, 20, 0], [30, 0, 40, 0]], [0, 0, 40, 0]))
+  assert.ok(wireCoversPath([[0, 0, 20, 0], [20, 0, 30, 0]], [0, 0, 30, 0]))
 })
 
 function groupMoveSnapshot(wires: Array<{ id: string; net: string; line: number[]; paths: number[][] }>, components: Array<{
@@ -510,6 +680,7 @@ test('schematic PNG capture uses the current-page exporter and restores the tab 
     },
     dmt_SelectControl: { getCurrentDocumentInfo: () => ({ uuid: active, tabId: active }) },
     dmt_EditorControl: {
+      getSplitScreenTree: () => ({ tabs: [] }),
       openDocument: (id: string) => id,
       activateDocument: (id: string) => { active = id; return true },
     },
@@ -541,4 +712,446 @@ test('schematic PNG capture uses the current-page exporter and restores the tab 
   exportMode = 'legacy'
   await assert.rejects(run(eda), /legacy export/)
   assert.equal(active, 'main')
+})
+
+const applyTarget = { projectUuid: 'project', sheetId: 'main' }
+
+function applyEda(extra: Record<string, unknown>) {
+  return {
+    dmt_Project: { getCurrentProjectInfo: () => ({ uuid: 'project' }) },
+    dmt_Schematic: { getSchematicPageInfo: () => ({ uuid: 'main' }) },
+    dmt_SelectControl: { getCurrentDocumentInfo: () => ({ uuid: 'main' }) },
+    ...extra,
+  }
+}
+
+function runApply(operation: Parameters<typeof makeApplyScript>[0], line?: number[], resolvedNet?: string, baseline?: string) {
+  const script = makeApplyScript(operation, applyTarget, line, resolvedNet, baseline)
+  return { script, run: (eda: unknown) => new Function('eda', `return (async () => {${script}})()`)(eda) }
+}
+
+test('generated apply script omits derived net names and passes explicit names for wires', async () => {
+  const calls: unknown[][] = []
+  const eda = applyEda({
+    sch_PrimitiveWire: {
+      create: (...args: unknown[]) => {
+        calls.push(args)
+        return {
+          getState_PrimitiveId: () => 'wire-1', getState_Net: () => args[1] ?? '',
+          getState_Line: () => args[0], getState_LineWidth: () => args[3],
+        }
+      },
+    },
+  })
+  const operation = {
+    type: 'connect' as const, from: { designator: 'C1', pinNumber: '1' }, to: { designator: 'R1', pinNumber: '1' },
+  }
+  const line = [0, 0, 100, 0]
+  const derived = await runApply(operation, line, '$1N1').run(eda)
+  assert.deepEqual(calls[0], [line, undefined, null, null, null])
+  assert.deepEqual(derived, { id: 'wire-1', net: '', line, lineWidth: null })
+
+  const explicit = await runApply({ ...operation, netName: 'RAIL', lineWidth: 4 }, line, '$1N1').run(eda)
+  assert.deepEqual(calls[1], [line, 'RAIL', null, 4, null])
+  assert.deepEqual(explicit, { id: 'wire-1', net: 'RAIL', line, lineWidth: 4 })
+})
+
+const batchTarget = { projectUuid: 'project', sheetId: 'main' }
+
+test('batch planner preserves isolation and limits while validating continuous CLI receipts', () => {
+  const connect = { operation: { type: 'connect' as const, from: {}, to: {} } }
+  const label = { operation: { type: 'modifyObject' as const, objectType: 'component' as const, objectId: 'u1', patch: { nameX: 10 } } }
+  const place = { operation: { type: 'placeComponent' as const, tempId: 'p', deviceUuid: 'd', libraryUuid: 'l', x: 1, y: 1 } }
+  const steps = [label, label, place, ...Array(7).fill(connect)]
+  const ends = []
+  for (let i = 0; i < steps.length;) ends.push(i = applyBatchEnd(steps, i))
+  assert.deepEqual(ends, [1, 2, 3, 8, 10])
+  assert.throws(() => applyBatchEnd([], 0), /起始索引无效/)
+  assert.throws(() => applyBatchEnd([connect], 1), /起始索引无效/)
+  const first = { index: 0, result: { id: 'a' } }
+  const second = { index: 1, result: { id: 'b' } }
+  for (const completed of [[first, first], [second, first], [first], []]) {
+    assert.throws(() => validateBatchResponse({ completed, source: 's' }, 2))
+  }
+  validateBatchResponse({ completed: [first], source: 's', failedAt: 1, phase: 'apply', error: 'failed' }, 2)
+})
+
+test('failed post-write readback reports the applied operation without attempting the next step', async () => {
+  let reads = 0, writes = 0
+  const eda = batchEda(() => {
+    if (++reads === 2) throw Error('timeout')
+    return batchDoc('base')
+  }, { sch_PrimitiveComponent: { modify: () => { writes++; return true } } })
+  const steps = ['a', 'b'].map(objectId => ({ operation: { type: 'modifyObject' as const, objectType: 'component' as const, objectId, patch: { name: 'X' } } }))
+  const result = await runApplyBatch(steps, 'base', eda).run()
+  assert.equal(writes, 1)
+  assert.equal(result.phase, 'readback')
+  assert.equal(result.failedAt, 0)
+  assert.equal(result.completed.length, 1)
+  assert.equal(result.source, undefined)
+  validateBatchResponse(result, 2)
+})
+const batchBody = (state: string) => `{"type":"TEXT","id":"a"}||${JSON.stringify({ state })}`
+const batchDoc = (body: string) => `{"type":"DOCHEAD"}||{"docType":"SCH_PAGE","uuid":"main"}|\n${batchBody(body)}`
+
+function batchEda(source: () => string, extra: Record<string, unknown>) {
+  return {
+    dmt_Project: { getCurrentProjectInfo: () => ({ uuid: batchTarget.projectUuid }) },
+    dmt_Schematic: { getSchematicPageInfo: () => ({ uuid: batchTarget.sheetId }) },
+    dmt_SelectControl: { getCurrentDocumentInfo: () => ({ uuid: batchTarget.sheetId }) },
+    sys_FileManager: { getDocumentSource: source },
+    ...extra,
+  }
+}
+
+function runApplyBatch(steps: Parameters<typeof makeApplyBatchScript>[0], initialBody: string, eda: unknown) {
+  const script = makeApplyBatchScript(steps, batchTarget, batchBody(initialBody))
+  return { script, run: () => new Function('eda', `return (async()=>{${script}})()`)(eda) }
+}
+
+test('generated CLI batch executes operations in order and refreshes its baseline after every operation', async () => {
+  const calls: string[] = []
+  const wireArgs: unknown[][] = []
+  let body = 'base'
+  const eda = batchEda(() => batchDoc(body), {
+    sch_PrimitiveWire: {
+      create: (...args: unknown[]) => {
+        calls.push('connect')
+        wireArgs.push(args)
+        body = `wire-created-${wireArgs.length}`
+        return { getState_PrimitiveId: () => `w${wireArgs.length}`, getState_Net: () => args[1] ?? '', getState_Line: () => args[0], getState_LineWidth: () => args[3] }
+      },
+      delete: () => { calls.push('delete'); body = 'wire-deleted'; return true },
+    },
+    sch_PrimitiveComponent: {
+      modify: () => { calls.push('modify'); body = 'component-modified'; return true },
+    },
+  })
+  const steps = [
+    { operation: { type: 'connect' as const, from: {}, to: {}, netName: 'RAIL' }, line: [0, 0, 10, 0], resolvedNet: '$1N9' },
+    { operation: { type: 'connect' as const, from: {}, to: {} }, line: [0, 10, 10, 10], resolvedNet: '$1N9' },
+    { operation: { type: 'modifyObject' as const, objectType: 'component' as const, objectId: 'c1', patch: { designator: 'C1' } } },
+    { operation: { type: 'removeObject' as const, objectType: 'wire' as const, objectId: 'w0' } },
+  ]
+  const { run } = runApplyBatch(steps, 'base', eda)
+  const result = await run() as { completed: Array<{ index: number; result: Record<string, unknown> }>; failedAt?: number; error?: string; source: string }
+  assert.deepEqual(calls, ['connect', 'connect', 'modify', 'delete'])
+  assert.equal(wireArgs[0][1], 'RAIL')
+  assert.equal(wireArgs[1][1], undefined)
+  assert.deepEqual(result.completed.map(item => item.index), [0, 1, 2, 3])
+  assert.equal(result.completed[0].result.net, 'RAIL')
+  assert.equal(result.error, undefined)
+  assert.equal(result.source, batchDoc('wire-deleted'))
+})
+
+test('generated CLI batch stops before the next operation and reports external edits without accepting them as a baseline', async () => {
+  let body = 'base'
+  let reads = 0
+  let writes = 0
+  const eda = batchEda(() => {
+    reads += 1
+    if (reads === 3) body = 'external-edit'
+    return batchDoc(body)
+  }, {
+    sch_PrimitiveWire: { create: (...args: unknown[]) => { writes += 1; body = 'ours'; return { getState_PrimitiveId: () => 'w1', getState_Net: () => args[1] ?? '', getState_Line: () => args[0], getState_LineWidth: () => args[3] } } },
+    sch_PrimitiveComponent: { modify: () => { writes += 1; return true } },
+  })
+  const steps = [
+    { operation: { type: 'connect' as const, from: {}, to: {} }, line: [0, 0, 10, 0] },
+    { operation: { type: 'modifyObject' as const, objectType: 'component' as const, objectId: 'c1', patch: { designator: 'C1' } } },
+  ]
+  const result = await runApplyBatch(steps, 'base', eda).run() as { completed: unknown[]; failedAt?: number; error?: string }
+  assert.equal(writes, 1)
+  assert.equal(result.completed.length, 1, JSON.stringify(result))
+  assert.equal(result.failedAt, 1)
+  assert.match(result.error ?? '', /快照后图页发生变化/)
+  assert.equal((result as { source?: string }).source, batchDoc('external-edit'))
+  validateBatchResponse(result as never, steps.length)
+})
+
+test('generated CLI batch reports an operation failure and does not execute subsequent operations', async () => {
+  let body = 'base'
+  const calls: string[] = []
+  const eda = batchEda(() => batchDoc(body), {
+    sch_PrimitiveWire: { create: (...args: unknown[]) => { calls.push('connect'); body = 'wire'; return { getState_PrimitiveId: () => 'w1', getState_Net: () => args[1] ?? '', getState_Line: () => args[0], getState_LineWidth: () => args[3] } } },
+    sch_PrimitiveComponent: { modify: () => { calls.push('modify'); throw Error('mock API failure') } },
+  })
+  const steps = [
+    { operation: { type: 'connect' as const, from: {}, to: {} }, line: [0, 0, 10, 0] },
+    { operation: { type: 'modifyObject' as const, objectType: 'component' as const, objectId: 'c1', patch: { designator: 'C1' } } },
+    { operation: { type: 'removeObject' as const, objectType: 'wire' as const, objectId: 'w0' } },
+  ]
+  const result = await runApplyBatch(steps, 'base', eda).run() as { completed: unknown[]; failedAt?: number; error?: string; source?: string }
+  assert.deepEqual(calls, ['connect', 'modify'], JSON.stringify(result))
+  assert.equal(result.completed.length, 1)
+  assert.equal(result.failedAt, 1)
+  assert.match(result.error ?? '', /mock API failure/)
+  assert.equal(result.source, batchDoc('wire'))
+})
+
+test('CLI batch generator enforces a bounded non-empty batch and isolates component placement', () => {
+  const step = { operation: { type: 'connect' as const, from: {}, to: {} }, line: [0, 0, 10, 0] }
+  assert.equal(MAX_APPLY_BATCH_OPERATIONS, 5)
+  assert.throws(() => makeApplyBatchScript([], batchTarget, 'body'), /不能为空/)
+  assert.throws(() => makeApplyBatchScript(Array.from({ length: 6 }, () => step), batchTarget, 'body'), /最多 5 项/)
+  assert.throws(() => makeApplyBatchScript([{ operation: { type: 'placeComponent', deviceUuid: 'd', libraryUuid: 'l', x: 0, y: 0, tempId: 'u1' } }], batchTarget, 'body'), /单独执行/)
+  assert.match(makeApplyBatchScript([{ ...step, resolvedNet: '$1N9' }], batchTarget, 'body'), /sch_PrimitiveWire\.create\(input\.line,op\.netName\|\|undefined/)
+})
+
+test('generated apply script forwards mirror placement to the component API and returns its identity', async () => {
+  const created: unknown[][] = []
+  const device = { name: 'LDO-3.3' }
+  const eda = applyEda({
+    lib_Device: { get: () => device },
+    sch_PrimitiveComponent: {
+      create: (...args: unknown[]) => {
+        created.push(args)
+        return { getState_PrimitiveId: () => 'u1', getState_Designator: () => 'U1' }
+      },
+    },
+  })
+  const result = await runApply({
+    type: 'placeComponent', deviceUuid: 'device', libraryUuid: 'lib', x: 30, y: 40, rotation: 90,
+    mirror: true, tempId: 'u1', addIntoBom: false, addIntoPcb: false,
+  }).run(eda)
+  assert.equal(created.length, 1)
+  assert.deepEqual(created[0], [device, 30, 40, undefined, 90, true, false, false])
+  assert.deepEqual(result, { id: 'u1', designator: 'U1', tempId: 'u1', deviceName: 'LDO-3.3' })
+})
+
+test('generated apply script moves visible label attributes and persists later component changes', async () => {
+  const attrs = [
+    { id: 'name', parent: 'u1', key: 'Name', visible: true, value: 'LDO', x: 1, y: 2, rotation: 0 },
+    { id: 'name-hidden', parent: 'u1', key: 'Name', visible: false, value: 'hidden', x: 5, y: 6, rotation: 0 },
+    { id: 'ref', parent: 'u1', key: 'Designator', visible: true, value: 'U1', x: 3, y: 4, rotation: 0 },
+    { id: 'other', parent: 'u2', key: 'Name', visible: true, value: 'other', x: 7, y: 8, rotation: 0 },
+  ]
+  const modified: unknown[][] = []
+  const eda = applyEda({
+    sch_PrimitiveAttribute: {
+      getAll: () => attrs.map(attr => ({
+        getState_PrimitiveId: () => attr.id, getState_ParentPrimitiveId: () => attr.parent,
+        getState_Key: () => attr.key, getState_ValueVisible: () => attr.visible,
+        getState_Value: () => attr.value, getState_X: () => attr.x, getState_Y: () => attr.y,
+        getState_Rotation: () => attr.rotation,
+      })),
+      modify: (id: string, patch: { x?: number; y?: number }) => {
+        modified.push([id, patch])
+        const attr = attrs.find(item => item.id === id)
+        if (!attr) throw Error('missing attribute')
+        attr.x = patch.x ?? attr.x
+        attr.y = patch.y ?? attr.y
+        return true
+      },
+    },
+    sch_PrimitiveComponent: {
+      modify: (...args: unknown[]) => { modified.push(args); return true },
+    },
+  })
+  const result = await runApply({
+    type: 'modifyObject', objectType: 'component', objectId: 'u1',
+    patch: { nameX: 8, nameY: 9, designatorX: 10, designatorY: 11 },
+  }).run(eda)
+  assert.deepEqual(result, { id: 'u1', modified: true })
+  assert.deepEqual(modified, [['name', { x: 8, y: 9 }], ['ref', { x: 10, y: 11 }]])
+  assert.deepEqual([attrs[0].x, attrs[0].y], [8, 9])
+  assert.deepEqual([attrs[1].x, attrs[1].y], [5, 6])
+  assert.deepEqual([attrs[2].x, attrs[2].y], [10, 11])
+
+  modified.splice(0)
+  await runApply({
+    type: 'modifyObject', objectType: 'component', objectId: 'u1',
+    patch: { nameX: 12, y: 20 },
+  }).run(eda)
+  assert.deepEqual(modified, [['name', { x: 12, y: 9 }], ['u1', { y: 20 }]])
+
+  attrs[0].visible = false
+  await assert.rejects(runApply({
+    type: 'modifyObject', objectType: 'component', objectId: 'u1',
+    patch: { nameX: 1 },
+  }).run(eda), /可见属性缺失或不唯一/)
+})
+
+type VerifySnapshot = Parameters<typeof verifyAppliedOperations>[2]
+type VerifyResolved = Parameters<typeof verifyAppliedOperations>[0]
+
+function applyPart(id: string, designator: string, pins: Array<{ number: string; x: number; y: number }>,
+  patch: Partial<VerifySnapshot['components'][number]> = {}): VerifySnapshot['components'][number] {
+  return {
+    id, componentType: 'part', uniqueId: id, designator, name: designator, x: 0, y: 0, rotation: 0, mirror: false,
+    bounds: { minX: -5, minY: -5, maxX: 5, maxY: 5 }, labels: [],
+    pins: pins.map(pin => ({ ...pin, name: pin.number, rotation: 0 })), ...patch,
+  }
+}
+
+function applyWire(id: string, line: number[], patch: Partial<VerifySnapshot['wires'][number]> = {}): VerifySnapshot['wires'][number] {
+  const xs = line.filter((_, index) => index % 2 === 0)
+  const ys = line.filter((_, index) => index % 2 === 1)
+  return {
+    id, net: '', width: 10, color: null, lineType: null, line: [...line], paths: [[...line]],
+    bounds: { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) }, ...patch,
+  }
+}
+
+function verifySnapshot(components: VerifySnapshot['components'], wires: VerifySnapshot['wires'], netlist: string): VerifySnapshot {
+  return {
+    projectUuid: 'project', projectName: 'fixture', sheetId: 'main', sheetName: 'Main', coordinateUnit: '10mil',
+    gridSpacing: null, components, wires, obstacles: [], netlist, hash: 'fixture',
+  }
+}
+
+const anonymousNetlist = `PROTEL NETLIST 2.0
+(
+$1N1
+C1-1 cap-1 1
+R1-1 res-1 1
+)`
+
+test('readback accepts a two-pin anonymous wire and rejects missing, conflicting, or duplicate networks', () => {
+  const parts = [
+    applyPart('c1', 'C1', [{ number: '1', x: 0, y: 0 }]),
+    applyPart('r1', 'R1', [{ number: '1', x: 100, y: 0 }]),
+  ]
+  const resolved: VerifyResolved = [{
+    operation: { type: 'connect', from: { designator: 'C1', pinNumber: '1' }, to: { designator: 'R1', pinNumber: '1' } },
+    line: [0, 0, 100, 0], resolvedNet: '$1N1',
+  }]
+  const wire = applyWire('w1', [0, 0, 100, 0], { net: '' })
+  const pass = verifyAppliedOperations(resolved, [{ index: 0, id: 'w1' }], verifySnapshot(parts, [wire], anonymousNetlist))
+  assert.equal(pass[0].verified, true)
+  assert.equal(pass[0].net, '$1N1')
+  assert.equal(pass[0].status, 'passed')
+
+  const missing = verifyAppliedOperations(resolved, [{ index: 0, id: 'missing' }], verifySnapshot(parts, [wire], anonymousNetlist))
+  assert.equal(missing[0].verified, false)
+  assert.equal(missing[0].status, 'failed')
+
+  const disconnected = verifyAppliedOperations(resolved, [{ index: 0, id: 'w1' }], verifySnapshot(parts, [wire],
+    'PROTEL NETLIST 2.0\n(\n$1N1\nC1-1 cap-1 1\n)'))
+  assert.equal(disconnected[0].verified, false)
+
+  const conflictNet = verifyAppliedOperations(resolved, [{ index: 0, id: 'w1' }],
+    verifySnapshot(parts, [applyWire('w1', [0, 0, 100, 0], { net: 'OTHER' })], anonymousNetlist))
+  assert.equal(conflictNet[0].verified, false)
+
+  const conflictResolved = verifyAppliedOperations([{ ...resolved[0], resolvedNet: 'VCC' }], [{ index: 0, id: 'w1' }],
+    verifySnapshot(parts, [wire], anonymousNetlist))
+  assert.equal(conflictResolved[0].verified, false)
+
+  const duplicate = verifyAppliedOperations(resolved, [{ index: 0, id: 'w1' }], verifySnapshot(parts, [wire],
+    `${anonymousNetlist}\n(\n$1N1\nC1-1 cap-1 2\nR1-1 res-1 2\n)`))
+  assert.equal(duplicate[0].verified, false)
+})
+
+test('readback accepts a power symbol anchored on an unlabelled wire with one net', () => {
+  const parts = [
+    applyPart('c1', 'C1', [{ number: '1', x: 0, y: 0 }]),
+    applyPart('r1', 'R1', [{ number: '1', x: 100, y: 0 }]),
+    { ...applyPart('gnd', 'GND', [], { componentType: 'netflag', name: 'GND' }), x: 50, y: 0 },
+  ]
+  const netlist = 'PROTEL NETLIST 2.0\n(\nGND\nC1-1 cap-1 1\nR1-1 res-1 1\n)'
+  const resolved: VerifyResolved = [{
+    operation: { type: 'placeNetSymbol', kind: 'Ground', netName: 'GND', x: 50, y: 0, rotation: 0 },
+  }]
+  const pass = verifyAppliedOperations(resolved, [{ index: 0, id: 'gnd' }],
+    verifySnapshot(parts, [applyWire('w1', [0, 0, 100, 0])], netlist))
+  assert.equal(pass[0].verified, true)
+  assert.equal(pass[0].anchorNet, 'GND')
+
+  const missingSymbol = verifyAppliedOperations(resolved, [{ index: 0, id: 'gnd' }],
+    verifySnapshot(parts.slice(0, 2), [applyWire('w1', [0, 0, 100, 0])], netlist))
+  assert.equal(missingSymbol[0].verified, false)
+  assert.equal(missingSymbol[0].found, false)
+  assert.equal(missingSymbol[0].anchorFound, true)
+
+  const wrongAnchor = verifyAppliedOperations(resolved, [{ index: 0, id: 'gnd' }],
+    verifySnapshot(parts, [], netlist))
+  assert.equal(wrongAnchor[0].verified, false)
+  assert.equal(wrongAnchor[0].anchorFound, false)
+
+  const wrongNet = verifyAppliedOperations(resolved, [{ index: 0, id: 'gnd' }],
+    verifySnapshot(parts, [applyWire('w1', [0, 0, 100, 0])],
+      'PROTEL NETLIST 2.0\n(\nGND\nC1-1 cap-1 1\n)\n(\nOTHER\nR1-1 res-1 1\n)'))
+  assert.equal(wrongNet[0].verified, false)
+})
+
+test('readback rejects mirror mismatches for placement and component modification', () => {
+  const placed: VerifyResolved = [{
+    operation: { type: 'placeComponent', deviceUuid: 'd', libraryUuid: 'l', x: 10, y: 20, rotation: 180, mirror: true, tempId: 'u1' },
+  }]
+  const mirrored = applyPart('u1', 'U1', [], {
+    x: 10, y: 20, rotation: 180, mirror: true, device: { uuid: 'd', libraryUuid: 'l', name: 'LDO' },
+  })
+  const pass = verifyAppliedOperations(placed, [{ index: 0, id: 'u1', deviceName: 'LDO' }], verifySnapshot([mirrored], [], ''))
+  assert.equal(pass[0].verified, true)
+  assert.equal(pass[0].mirror, true)
+
+  const unmirrored = verifyAppliedOperations(placed, [{ index: 0, id: 'u1', deviceName: 'LDO' }],
+    verifySnapshot([{ ...mirrored, mirror: false }], [], ''))
+  assert.equal(unmirrored[0].verified, false)
+
+  const modified: VerifyResolved = [{
+    operation: { type: 'modifyObject', objectType: 'component', objectId: 'u1', patch: { mirror: false } },
+  }]
+  assert.equal(verifyAppliedOperations(modified, [{ index: 0, id: 'u1' }],
+    verifySnapshot([{ ...mirrored, mirror: false }], [], ''))[0].verified, true)
+  assert.equal(verifyAppliedOperations(modified, [{ index: 0, id: 'u1' }],
+    verifySnapshot([mirrored], [], ''))[0].verified, false)
+})
+
+test('readback verifies label coordinates against the original label identity', () => {
+  const labels = [
+    { id: 'ref', key: 'Designator', value: 'U1', x: 1, y: 2, rotation: 0 },
+    { id: 'name', key: 'Name', value: 'LDO', x: 3, y: 4, rotation: 0 },
+  ]
+  const before = verifySnapshot([applyPart('u1', 'U1', [], { labels })], [], '')
+  const moved = labels.map(label => label.id === 'ref' ? { ...label, x: 10, y: 20 } : label)
+  const resolved: VerifyResolved = [{
+    operation: { type: 'modifyObject', objectType: 'component', objectId: 'u1', patch: { designatorX: 10, designatorY: 20 } },
+  }]
+  const pass = verifyAppliedOperations(resolved, [{ index: 0, id: 'u1' }],
+    verifySnapshot([applyPart('u1', 'U1', [], { labels: moved })], [], ''), before)
+  assert.equal(pass[0].verified, true)
+
+  const unchanged = verifyAppliedOperations(resolved, [{ index: 0, id: 'u1' }],
+    verifySnapshot([applyPart('u1', 'U1', [], { labels })], [], ''), before)
+  assert.equal(unchanged[0].verified, false)
+
+  const replaced = moved.map(label => label.id === 'ref' ? { ...label, id: 'new-ref' } : label)
+  const replacedResult = verifyAppliedOperations(resolved, [{ index: 0, id: 'u1' }],
+    verifySnapshot([applyPart('u1', 'U1', [], { labels: replaced })], [], ''), before)
+  assert.equal(replacedResult[0].verified, false)
+})
+
+test('recovery hash covers labels and mirror while ignoring non-semantic ordering and sheet frames', () => {
+  const labels = [
+    { id: 'ref', key: 'Designator', value: 'U1', x: 1, y: 2, rotation: 0 },
+    { id: 'name', key: 'Name', value: 'LDO', x: 3, y: 4, rotation: 0 },
+  ]
+  const base = verifySnapshot([
+    applyPart('u1', 'U1', [{ number: '1', x: 0, y: 0 }], { labels, mirror: true }),
+    { ...applyPart('sheet', '', []), componentType: 'sheet' },
+  ], [applyWire('w1', [0, 0, 100, 0], { net: '$1N1' })], anonymousNetlist)
+  const hash = recoveryHash(base)
+  assert.match(hash, /^[0-9a-f]{64}$/)
+
+  const reordered = verifySnapshot([
+    { ...applyPart('sheet', '', []), componentType: 'sheet', x: 99 },
+    base.components[0],
+  ], base.wires, `${anonymousNetlist}\n` )
+  assert.equal(recoveryHash(reordered), hash)
+  const reversedNetlist = anonymousNetlist.replace('C1-1 cap-1 1\nR1-1 res-1 1', 'R1-1 res-1 1\nC1-1 cap-1 1')
+  assert.equal(recoveryHash(verifySnapshot(base.components, base.wires, reversedNetlist)), hash)
+
+  const movedLabel = labels.map(label => label.id === 'ref' ? { ...label, x: 9 } : label)
+  assert.notEqual(recoveryHash(verifySnapshot([
+    applyPart('u1', 'U1', [{ number: '1', x: 0, y: 0 }], { labels: movedLabel, mirror: true }),
+  ], base.wires, anonymousNetlist)), hash)
+  assert.notEqual(recoveryHash(verifySnapshot([
+    applyPart('u1', 'U1', [{ number: '1', x: 0, y: 0 }], { labels, mirror: false }),
+  ], base.wires, anonymousNetlist)), hash)
+  assert.notEqual(recoveryHash(verifySnapshot([
+    applyPart('u1', 'U1', [{ number: '1', x: 0, y: 0 }], { labels, mirror: true }),
+  ], [applyWire('w1', [0, 0, 100, 0], { net: '$1N1', color: 'red' })], anonymousNetlist)), hash)
+  assert.throws(() => recoveryHash(verifySnapshot([], [], 'invalid')), /无法核对原理图网表/)
 })

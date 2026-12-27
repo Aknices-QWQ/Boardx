@@ -1,5 +1,10 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { inflateRawSync } from 'node:zlib'
 import { readMarkersScript } from './schematic-markers.js'
+import { edaDocumentTabStateScript } from './easyeda-document-state.js'
 import { crop, PhotonImage, resize, SamplingFilter } from '@silvia-odwyer/photon-node'
 
 type Bounds = { minX: number; minY: number; maxX: number; maxY: number }
@@ -20,8 +25,9 @@ export type SchematicHotspot =
   | { rectangle: { x: number; y: number; width: number; height: number } }
 
 // This function runs in the editor command space, where Node and browser globals may be absent.
-export function schematicImageScript(target: Target) {
-  return `const target = JSON.parse(${JSON.stringify(JSON.stringify(target))});
+export function schematicImageScript(target: Target, activeOnly = false) {
+  return `${edaDocumentTabStateScript}
+const target = JSON.parse(${JSON.stringify(JSON.stringify(target))});
 const project = await eda.dmt_Project.getCurrentProjectInfo();
 if (project?.uuid !== target.projectUuid) throw new Error('嘉立创 EDA 当前工程与目标不一致。');
 const page = await eda.dmt_Schematic.getSchematicPageInfo(target.sheetId);
@@ -30,7 +36,9 @@ const current = () => eda.dmt_SelectControl.getCurrentDocumentInfo();
 const activePageId = async () => (await current())?.uuid;
 const original = await current();
 const switched = original?.uuid !== page.uuid;
+if (switched && ${activeOnly}) throw new Error('活动图页已切换，未打开其他图页。');
 if (switched && !original?.tabId) throw new Error('无法恢复当前文档，不能切换图页读取。');
+if (switched) await assertEdaMaySwitchTabs();
 try {
   if (switched) {
     const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
@@ -54,7 +62,7 @@ try {
     }
   }
 } finally {
-  if (switched && (!await eda.dmt_EditorControl.activateDocument(original.tabId) || await activePageId() !== original.uuid)) {
+  if (switched && await activePageId() === page.uuid && (!await eda.dmt_EditorControl.activateDocument(original.tabId) || await activePageId() !== original.uuid)) {
     throw new Error('无法恢复读取前的活动文档。');
   }
 }

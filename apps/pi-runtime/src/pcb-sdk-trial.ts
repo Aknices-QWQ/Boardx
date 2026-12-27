@@ -1,0 +1,527 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
+import { createHash } from 'node:crypto'
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { Type } from '@sinclair/typebox'
+import { Value } from '@sinclair/typebox/value'
+import { invokeEasyedaCli, withOfflinePcbTrial } from './easyeda-cli.js'
+import { inspectPcbConnection } from './pcb-connectivity.js'
+import { inspectEasyedaPcb, readPcbObservation, summarizeDrc, type PcbInspectTarget } from './pcb-inspect.js'
+import { compareSavedPcb } from './pcb-saved-source.js'
+import { verifyRecordedPlan } from './pcb-sdk.js'
+
+const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
+const id = Type.String({ pattern: '\\S', maxLength: 256 })
+const nm = Type.Integer({ minimum: -1_000_000_000, maximum: 1_000_000_000 })
+const xy = Type.Tuple([nm, nm])
+const diameter = Type.Integer({ minimum: 1, maximum: 100_000_000 })
+const patchSchema = Type.Object({
+  operations: Type.Array(Type.Union([
+    Type.Object({ type: Type.Literal('move'), partId: id, anchorNm: xy, rotationUdeg: Type.Integer({ minimum: 0, maximum: 270_000_000, multipleOf: 90_000_000 }) }),
+    Type.Object({ type: Type.Literal('drawTrace'), id, net: id, layer: Type.Union([Type.Literal('Top'), Type.Literal('Bottom')]),
+      widthNm: Type.Integer({ minimum: 1, maximum: 100_000_000 }), pointsNm: Type.Array(xy, { minItems: 2, maxItems: 48 }) }),
+    Type.Object({ type: Type.Literal('placeThroughVia'), id, net: id, atNm: xy, drillNm: diameter, diameterNm: diameter }),
+  ]), { minItems: 1, maxItems: 16 }),
+  requiredConnections: Type.Array(Type.Tuple([id, id]), { maxItems: 8 }),
+})
+const candidateSchema = Type.Object({ candidateId: id, changeSet: patchSchema,
+  issues: Type.Optional(Type.Array(Type.Object({ status: Type.Literal('unknown') }))) })
+
+async function copyFixture(source: string, output: string, signal?: AbortSignal) {
+  const location = relative(source, output)
+  if (!location || (!isAbsolute(location) && location !== '..' && !location.startsWith(`..${sep}`))) {
+    throw new Error('隔离副本不能建在源目录内。')
+  }
+  const inputs = new Map<string, string>()
+  let bytesRead = 0
+  let entries = 0
+  async function copy(directory: string) {
+    for (const name of await readdir(directory)) {
+      signal?.throwIfAborted()
+      if (name === '.git' || name === '.boardx') continue
+      if (++entries > 1000) throw new Error('工程文件和目录数量超过试验复制限额。')
+      const path = join(directory, name)
+      const info = await lstat(path)
+      if (info.isSymbolicLink() || await realpath(path) !== path) throw new Error('试验工程不复制链接。')
+      const dest = join(output, relative(source, path))
+      if (info.isDirectory()) {
+        await mkdir(dest)
+        await copy(path)
+      } else {
+        if (!info.isFile() || (bytesRead += info.size) > 128 * 1024 * 1024) {
+          throw new Error('工程包含不支持的文件或超过试验复制限额。')
+        }
+        const buffer = await readFile(path)
+        if (buffer.length !== info.size) throw new Error('源文件在复制期间变化。')
+        inputs.set(path, digest(buffer))
+        await writeFile(dest, buffer, { flag: 'wx' })
+      }
+    }
+  }
+  await copy(source)
+  return async () => {
+    for (const [path, checksum] of inputs) {
+      if (await realpath(path) !== path || digest(await readFile(path)) !== checksum) throw new Error('源工程在试验期间变化。')
+    }
+  }
+}
+
+type Observation = Awaited<ReturnType<typeof inspectEasyedaPcb>>
+type Operations = typeof patchSchema.static.operations
+type ThroughVia = Extract<Operations[number], { type: 'placeThroughVia' }>
+
+export async function readViaConstraints(target: PcbInspectTarget, vias: ThroughVia[], invoke = invokeEasyedaCli) {
+  return invoke<{ holeSpacingNm: number; sizes: { id: string; rule: string; drillNm: [number, number]; diameterNm: [number, number] }[] }>(`
+const target=${JSON.stringify(target)};
+const vias=${JSON.stringify(vias)};
+async function guard() {
+  const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+  if (d?.uuid!==target.pcbUuid || d.parentProjectUuid!==target.projectUuid) throw Error('试验 PCB 已失去活动目标。');
+}
+await guard();
+const layers=(await eda.pcb_Layer.getStackup())?.layers?.filter(layer=>layer.kind==='copper').map(layer=>layer.layerId);
+const api=eda.pcb_Drc;
+const config=(await api.getCurrentRuleConfiguration())?.config;
+const networks=await api.getNetRules(), regions=await api.getRegionRules();
+await guard();
+if (JSON.stringify(layers)!=='[1,2]' || !Array.isArray(networks) || !Array.isArray(regions) || regions.length) {
+  throw Error('通孔试验需要已核验的两层板、网络规则和无区域规则覆盖。');
+}
+function select(category, name) {
+  const rows=Object.entries(category??{}).filter(([key,row])=>name===null || name==='default' ? row?.isSetDefault===true : key===name);
+  if (rows.length!==1) throw Error('无法唯一解析原生通孔规则。');
+  return rows[0];
+}
+function toNm(value, unit, round) {
+  const scale=unit==='mm'?1000000:unit==='mil'?25400:0;
+  if (!scale || !Number.isFinite(value) || value<0 || value*scale>1e9) throw Error('原生通孔规则尺寸无法核验。');
+  const scaled=value*scale, nearest=Math.round(scaled);
+  return round(Math.abs(scaled-nearest)<1e-6?nearest:scaled);
+}
+const [,spacing]=select(config?.Spacing?.['Other Spacing'],null);
+const holeSpacingNm=toNm(spacing.form?.hole2Hole,spacing.unit,Math.ceil);
+const sizes=vias.map(via=>{
+  const rows=networks.flatMap(row=>Array.isArray(row?.sub)?row.sub.map(member=>({member,parent:row})):[{member:row}])
+    .filter(row=>row.member?.name===via.net);
+  if (rows.length!==1) throw Error('无法唯一核对通孔网络规则：'+via.net);
+  const {member,parent}=rows[0], setting=member['Via Size'];
+  if ((setting!==null && (typeof setting!=='string' || !setting)) || (parent && parent['Via Size']!==setting)) {
+    throw Error('通孔网络与分组尺寸规则不一致：'+via.net);
+  }
+  const [rule,value]=select(config?.Physics?.['Via Size'],setting);
+  const form=value.form??{};
+  const drillNm=[toNm(form.viaInnerdiameterMin,value.unit,Math.ceil),toNm(form.viaInnerdiameterMax,value.unit,Math.floor)];
+  const diameterNm=[toNm(form.viaOuterdiameterMin,value.unit,Math.ceil),toNm(form.viaOuterdiameterMax,value.unit,Math.floor)];
+  if (drillNm[0]<=0 || diameterNm[0]<=0 || via.drillNm<drillNm[0] || via.drillNm>drillNm[1] ||
+      via.diameterNm<diameterNm[0] || via.diameterNm>diameterNm[1] || via.diameterNm<=via.drillNm) {
+    throw Error('通孔孔径或外径超出原生尺寸规则 '+rule+'：'+via.id);
+  }
+  return {id:via.id,rule,drillNm,diameterNm};
+});
+return {holeSpacingNm,sizes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
+}
+
+function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: number) {
+  const { pads, vias: existing } = before.objects
+  if (pads.status !== 'observed' || existing.status !== 'observed' || !Array.isArray(pads.value) || !Array.isArray(existing.value)) {
+    throw new Error('通孔试验缺少焊盘与过孔钻孔清单。')
+  }
+  const mil = (value: unknown) => {
+    if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value * 25_400) > 1e9) throw new Error('原生钻孔尺寸无法核验。')
+    return value * 25_400
+  }
+  const drill = (id: string, x: unknown, y: unknown, size: number, extra = 0) => {
+    if (size <= 0) throw new Error('原生钻孔尺寸无法核验。')
+    // Round the bounding radius outward and include center-rounding error.
+    return { id, at: [Math.round(mil(x)), Math.round(mil(y))], radius: Math.ceil(size / 2 + extra) + 1 }
+  }
+  const known = existing.value.map(row => drill(row.PrimitiveId, row.X, row.Y, mil(row.HoleDiameter)))
+  for (const pad of pads.value) {
+    if (pad.Hole === null) continue
+    const hole = pad.Hole
+    if (!Array.isArray(hole) || !(hole[0] === 'ROUND' && hole.length === 2 || hole[0] === 'SLOT' && hole.length === 3)) {
+      throw new Error('通孔试验不能核对未知的焊盘钻孔。')
+    }
+    const radiusBound = Math.max(...hole.slice(1).map(mil))
+    const offsetBound = Math.abs(mil(pad.HoleOffsetX)) + Math.abs(mil(pad.HoleOffsetY))
+    known.push(drill(pad.PrimitiveId, pad.X, pad.Y, radiusBound, offsetBound))
+  }
+  for (const via of vias) {
+    for (const other of known) {
+      const dx = BigInt(via.atNm[0] - other.at[0]), dy = BigInt(via.atNm[1] - other.at[1])
+      const min = BigInt(via.drillNm + 2 * (other.radius + spacing))
+      if (4n * (dx * dx + dy * dy) <= min * min) throw new Error(`通孔钻孔间距不足：${via.id} / ${other.id}。`)
+    }
+    known.push({ id: via.id, at: via.atNm, radius: Math.ceil(via.drillNm / 2) })
+  }
+}
+function unchangedObjects(data: Observation) {
+  const netlist = data.netlist.status === 'observed' && data.netlist.value && typeof data.netlist.value === 'object'
+    ? data.netlist.value as Record<string, unknown> : undefined
+  if (netlist?.projectId !== data.target.projectUuid) throw new Error('原生 PCB 网表的工程身份不明确。')
+  return JSON.stringify([data.editorVersion, data.objects, data.stackup, { ...netlist, projectId: null }, data.rules])
+}
+
+export async function readTrackConstraints(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, invoke = invokeEasyedaCli) {
+  const tracks = operations.filter(operation => operation.type === 'drawTrace')
+  if (!tracks.length) return []
+  return invoke<{ net: string; layer: string; rule: string; widthNm: number; minNm: number; maxNm: number }[]>(`
+const target=${JSON.stringify(target)};
+const tracks=${JSON.stringify(tracks.map(({ net, layer, widthNm }) => ({ net, layer, widthNm })))};
+async function guard() {
+  const doc=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+  if (doc?.uuid!==target.pcbUuid || doc.parentProjectUuid!==target.projectUuid) throw Error('试验 PCB 已失去活动目标。');
+}
+await guard();
+const api=eda.pcb_Drc;
+const rules=(await api.getCurrentRuleConfiguration())?.config?.Physics?.Track;
+const networkRules=await api.getNetRules();
+const regions=await api.getRegionRules();
+await guard();
+if (!rules || typeof rules!=='object' || !Array.isArray(networkRules) || !Array.isArray(regions) || regions.length) {
+  throw Error('无法确认试验走线的网络线宽规则，或存在区域覆盖规则。');
+}
+return tracks.map(({net,layer,widthNm})=>{
+  const bindings=networkRules.flatMap(row=>Array.isArray(row?.sub)?row.sub.map(member=>({member,parent:row})):[{member:row}])
+    .filter(row=>row.member?.name===net);
+  if (bindings.length!==1) throw Error('无法唯一核对走线网络规则：'+net);
+  const {member,parent}=bindings[0];
+  const setting=member.Track;
+  if (setting!==null && typeof setting!=='string' || parent && parent.Track!==setting) throw Error('网络与分组规则未能一致识别：'+net);
+  const selected=setting===null || setting==='default' ? Object.entries(rules).filter(([,value])=>value?.isSetDefault===true)
+    : Object.entries(rules).filter(([name])=>name===setting);
+  if (selected.length!==1) throw Error('无法唯一解析走线规则：'+net);
+  const [rule,config]=selected[0];
+  const tables=config?.form?.data;
+  // EasyEDA uses layer 1 as the reference table when a layer has no override.
+  const key=layer==='Top'?'1':'2';
+  const entry=Object.hasOwn(tables??{},key)?tables[key]:tables?.['1'];
+  const scale=config?.unit==='mm'?1000000:config?.unit==='mil'?25400:0;
+  if (!scale || !Number.isFinite(entry?.minValue) || !Number.isFinite(entry?.maxValue) || entry.minValue<=0 || entry.maxValue<entry.minValue) {
+    throw Error('无法核对所选铜层的线宽上下限：'+net+'/'+layer);
+  }
+  const minNm=Math.round(entry.minValue*scale),maxNm=Math.round(entry.maxValue*scale);
+  if (widthNm<minNm || widthNm>maxNm) throw Error('走线宽度超出原生规则 '+rule+'：'+net+'/'+layer+'，'+widthNm+' nm，范围 '+minNm+'–'+maxNm+' nm。');
+  return {net,layer,rule,widthNm,minNm,maxNm};
+});`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
+}
+
+async function trialWrite(target: PcbInspectTarget, operations: typeof patchSchema.static.operations) {
+  return invokeEasyedaCli<{ changedParts: string[]; addedLines: string[]; addedVias: { id: string; candidateId: string }[]; readbackError?: string }>(`
+const target = ${JSON.stringify(target)};
+const operations = ${JSON.stringify(operations)};
+const component = eda.pcb_PrimitiveComponent;
+const lines = eda.pcb_PrimitiveLine;
+const vias = eda.pcb_PrimitiveVia;
+const moved = [];
+const added = [];
+const addedVias = [];
+async function guard() {
+  const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+  if (doc?.uuid !== target.pcbUuid || doc?.parentProjectUuid !== target.projectUuid) throw Error('试验副本画布已切换。');
+}
+const exact = (a,b,scale) => Number.isFinite(a) && Math.abs(a*scale-b)<0.5;
+const angleDelta = (a,b) => ((a-b+720)%360);
+const toNm = mil => Math.round(mil*25400);
+const padsFor = async id => await component.getAllPinsByPrimitiveId(id);
+await guard();
+// Place landings before their attached traces so the renderer does not rework staged endpoints.
+const ordered=[...operations.filter(op=>op.type==='placeThroughVia'),...operations.filter(op=>op.type!=='placeThroughVia')];
+for (const op of ordered) {
+  if (op.type==='move') {
+    const before=await component.get(op.partId);
+    if (before?.getState_PrimitiveId()!==op.partId || before.getState_PrimitiveLock()!==false || before.getState_Layer()!==1) {
+      throw Error('需要可识别的未锁定顶层器件。');
+    }
+    const [x,y]=op.anchorNm.map(n=>n/25400);
+    const rotation=op.rotationUdeg/1000000;
+    const origin=[before.getState_X(),before.getState_Y()].map(toNm);
+    const turn=angleDelta(rotation,before.getState_Rotation())/90;
+    if (!Number.isInteger(turn)) throw Error('PCB 试验仅支持直角旋转。');
+    const expected=new Map();
+    for (const pad of await padsFor(op.partId)) {
+      if (pad.getState_Hole()!=null || pad.getState_Layer()!==1) throw Error('试验移动仅支持顶层 SMD 器件。');
+      const dx=toNm(pad.getState_X())-origin[0],dy=toNm(pad.getState_Y())-origin[1];
+      const [rx,ry]=[[dx,dy],[-dy,dx],[-dx,-dy],[dy,-dx]][turn];
+      expected.set(pad.getState_PrimitiveId(),[op.anchorNm[0]+rx,op.anchorNm[1]+ry,pad.getState_Net(),pad.getState_PadNumber()]);
+    }
+    if (expected.size===0) throw Error('试验器件没有可核对的焊盘。');
+    await guard();
+    const changed=await component.modify(op.partId,{x,y,rotation,layer:1});
+    await guard();
+    const fresh=await component.get(op.partId);
+    if (changed?.getState_PrimitiveId()!==op.partId || fresh?.getState_PrimitiveId()!==op.partId ||
+        !exact(fresh.getState_X(),op.anchorNm[0],25400) || !exact(fresh.getState_Y(),op.anchorNm[1],25400) ||
+        angleDelta(fresh.getState_Rotation(),rotation)!==0 || fresh.getState_Layer()!==1) throw Error('EDA 量化后器件姿态不符。');
+    const pads=await padsFor(op.partId);
+    if (pads.length!==expected.size || pads.some(pad=>{
+      const p=expected.get(pad.getState_PrimitiveId());
+      return !p || !exact(pad.getState_X(),p[0],25400) || !exact(pad.getState_Y(),p[1],25400) || pad.getState_Net()!==p[2] || pad.getState_PadNumber()!==p[3];
+    })) throw Error('EDA 移动后的焊盘位置或归属不符。');
+    moved.push(op.partId);
+  } else if (op.type==='placeThroughVia') {
+    await guard();
+    const via=await vias.create(op.net,...op.atNm.map(n=>n/25400),op.drillNm/25400,op.diameterNm/25400,0,null,null,false);
+    const id=via?.getState_PrimitiveId();
+    if (typeof id!=='string' || !id || addedVias.some(row=>row.id===id)) throw Error('原生通孔 ID 不明确。');
+    addedVias.push({id,candidateId:op.id});
+  } else {
+    for (let n=1;n<op.pointsNm.length;n++) {
+      const a=op.pointsNm[n-1],b=op.pointsNm[n];
+      const layer=op.layer==='Top'?1:2;
+      await guard();
+      const line=await lines.create(op.net,layer,...a.map(n=>n/25400),...b.map(n=>n/25400),op.widthNm/25400,false);
+      const id=line?.getState_PrimitiveId();
+      if (!id || added.some(x=>x.id===id)) throw Error('原生试验走线 ID 不明确。');
+      added.push({id,candidateId:op.id,net:op.net,layer,width:op.widthNm,a,b});
+    }
+  }
+}
+for (const entry of added) {
+  await guard();
+  const line=await lines.get(entry.id);
+  const actual=line && {id:line.getState_PrimitiveId(),layer:line.getState_Layer(),net:line.getState_Net(),width:line.getState_LineWidth(),
+    start:[line.getState_StartX(),line.getState_StartY()],end:[line.getState_EndX(),line.getState_EndY()]};
+  const matches=(a,b)=>actual.start.every((n,i)=>exact(n,a[i],25400)) && actual.end.every((n,i)=>exact(n,b[i],25400));
+  if (actual?.id!==entry.id || actual.net!==entry.net || actual.layer!==entry.layer ||
+      !exact(actual.width,entry.width,25400) || !(matches(entry.a,entry.b)||matches(entry.b,entry.a))) {
+    return {changedParts:moved,addedLines:added.map(row=>row.id),addedVias,readbackError:'独立走线回读与试验变更不符：'+JSON.stringify({expected:entry,actual})};
+  }
+}
+await guard();
+return {changedParts:moved,addedLines:added.map(row=>row.id),addedVias};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 55_000 })
+}
+
+function trialGroup(target: PcbInspectTarget, action: 'begin' | 'commit' | 'rollback', groupId?: string) {
+  return invokeEasyedaCli<string | true>(`
+const target = ${JSON.stringify(target)};
+const action = ${JSON.stringify(action)};
+const groupId = ${JSON.stringify(groupId ?? null)};
+const active=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if (active?.uuid!==target.pcbUuid || active.parentProjectUuid!==target.projectUuid) throw Error('试验 PCB 不在活动画布。');
+const pcb = eda.pcb_Document;
+if (action==='begin') {
+  const group = await pcb.beginCommandGroup('Boardx PCB SDK trial');
+  if (typeof group?.groupId==='string' && group.groupId) return group.groupId;
+  throw Error('原生试验命令组无法开启。');
+}
+if (typeof groupId!=='string' || !groupId) throw Error('缺少原生试验命令组。');
+if (action==='rollback') {
+  if (await pcb.rollbackCommandGroup(groupId)!==true) throw Error('试验命令组撤回未确认。');
+  return true;
+}
+if (await pcb.commitCommandGroup(groupId)!==true) throw Error('试验命令组提交未确认。');
+const stillActive=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if (stillActive?.uuid!==target.pcbUuid || stillActive.parentProjectUuid!==target.projectUuid) throw Error('提交后活动画布变化，未保存。');
+if (await pcb.save()!==true) throw Error('未收到试验副本保存回执。');
+return true;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 35_000 })
+}
+
+export async function runPcbSdkTrial(workspace: string, sourcePath: string, target: PcbInspectTarget, planId: string, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  const plan = await verifyRecordedPlan(await realpath(workspace), target, planId, signal)
+  if (plan.projectionOutdated) throw new Error('PCB 投影已更新。请基于同一快照重新规划，再运行原生试验。')
+  const candidate = plan.candidates[0] ?? plan.rejected[0]
+  if (!Value.Check(candidateSchema, candidate)) throw new Error('存在硬违规或超出试验变更范围，不运行原生试验。')
+  const patch = candidate.changeSet
+  const vias = patch.operations.filter(op => op.type === 'placeThroughVia')
+  if (vias.length && (vias.some(via => via.diameterNm <= via.drillNm) || !patch.requiredConnections.length ||
+      !patch.operations.some(op => op.type === 'drawTrace') || patch.operations.some(op => op.type === 'move'))) {
+    throw new Error('通孔原生试验要求孔径小于外径、指定走线与连通端点，且不能同时移动器件。')
+  }
+  if (patch.operations.reduce((total, op) => total + (op.type === 'drawTrace' ? op.pointsNm.length - 1 : 0), 0) > 48) {
+    throw new Error('同一试验最多创建 48 段走线。')
+  }
+  const observed = await readPcbObservation(workspace, target, plan.snapshotId, signal)
+  const source = await realpath(sourcePath)
+  const baseline = await compareSavedPcb(source, target, async () => observed, signal)
+  if (baseline.parity !== 'matched') throw new Error('源工程磁盘版本和候选快照不同。')
+  const parent = join(tmpdir(), 'opencode')
+  await mkdir(parent, { recursive: true })
+  const cloneDir = await realpath(await mkdtemp(join(parent, 'boardx-pcb-trial-')))
+  const destination = join(cloneDir, 'project')
+  await mkdir(destination)
+  const assertSourceUnchanged = await copyFixture(dirname(source), destination, signal)
+  await assertSourceUnchanged()
+  const dest = join(destination, basename(source))
+  const trialTarget = { projectUuid: digest(destination), pcbUuid: target.pcbUuid }
+  let trialWriteAttempted = false
+  try {
+    const copied = await compareSavedPcb(dest, trialTarget, async () => ({ ...observed, target: trialTarget }), signal)
+    if (copied.manifestRevision !== baseline.manifestRevision || copied.boardRevision !== baseline.boardRevision) {
+      throw new Error('复制前后源工程的保存版本不同，不运行试验。')
+    }
+    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, () => { trialWriteAttempted = true }, signal)
+    await assertSourceUnchanged()
+    const evidence = { planId, candidateId: candidate.candidateId, sourceTarget: target, trialTarget, trialManifest: dest,
+      status: 'verified_on_copy', sourceUnchanged: true, trialWriteAttempted, ...checked, readyForWrite: false }
+    await writeFile(join(cloneDir, 'trial-receipt.json'), JSON.stringify(evidence, null, 2), { flag: 'wx' })
+    return evidence
+  } catch (error) {
+    const sourceUnchanged = await assertSourceUnchanged().then(() => true, () => false)
+    const failure = { planId, trialTarget, trialManifest: dest, status: 'trial_incomplete', sourceUnchanged, trialWriteAttempted,
+      rollbackVerified: error instanceof Error && 'rollbackVerified' in error && error.rollbackVerified === true,
+      error: error instanceof Error ? error.message : String(error) }
+    await writeFile(join(cloneDir, 'trial-failure.json'), JSON.stringify(failure, null, 2), { flag: 'wx' }).catch(() => undefined)
+    throw Object.assign(new Error(`${failure.error} 试验记录：${cloneDir}`), { trialFailure: failure })
+  }
+}
+
+async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed: Observation, patch: typeof patchSchema.static,
+  vias: ThroughVia[], onWrite: () => void, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  const checked = await withOfflinePcbTrial(dest, trialTarget, async () => {
+    const before = await inspectEasyedaPcb(trialTarget, signal, undefined, true)
+    if (unchangedObjects(before) !== unchangedObjects(observed)) throw new Error('试验副本的原生几何、规则或网表与候选基线不同。')
+    const baselineDrc = summarizeDrc(before)
+    if (!baselineDrc || baselineDrc.status === 'unknown') throw new Error('试验副本未取得完整原生 DRC 基线。')
+    const trackConstraints = await readTrackConstraints(trialTarget, patch.operations)
+    const viaConstraints = vias.length ? await readViaConstraints(trialTarget, vias) : undefined
+    if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm)
+    signal?.throwIfAborted()
+    onWrite()
+    const groupId = await trialGroup(trialTarget, 'begin')
+    if (typeof groupId !== 'string' || !groupId) throw new Error('试验未收到有效的原生命令组 ID。')
+    // The native mutation may outlive an invoke timeout. Never abandon or resend it.
+    const applied = await trialWrite(trialTarget, patch.operations)
+    let staged
+    try {
+      if (applied.readbackError) throw new Error(applied.readbackError)
+      staged = await checkStagedTrial(trialTarget, before, applied, patch, signal)
+      signal?.throwIfAborted()
+    } catch (error) {
+      // The mutation returned; no subsequent native write has been sent.
+      try {
+        await trialGroup(trialTarget, 'rollback', groupId)
+        const restored = await inspectEasyedaPcb(trialTarget)
+        if (unchangedObjects(restored) !== unchangedObjects(before)) throw new Error('撤回后的画布与基线不一致。')
+        const disk = await compareSavedPcb(dest, trialTarget, async () => restored)
+        if (disk.parity !== 'matched') throw new Error('撤回后保存文件与画布不一致。')
+      } catch (rollbackError) {
+        throw new Error(`${error instanceof Error ? error.message : String(error)}；试验撤回未核验：${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`)
+      }
+      throw Object.assign(new Error(error instanceof Error ? error.message : String(error), { cause: error }), { rollbackVerified: true })
+    }
+    await trialGroup(trialTarget, 'commit', groupId)
+    let committedDrc: ReturnType<typeof summarizeDrc>
+    const saved = await compareSavedPcb(dest, trialTarget, async () => {
+      const canvas = await inspectEasyedaPcb(trialTarget, signal, undefined, true)
+      if (unchangedObjects(canvas) !== unchangedObjects(staged.observation)) throw new Error('试验副本提交后状态与核验结果不同。')
+      committedDrc = summarizeDrc(canvas, before)
+      if (!committedDrc || !('difference' in committedDrc) || committedDrc.difference !== 'no_new_violations') {
+        throw new Error(`试验副本提交后 DRC 检查未通过：${JSON.stringify(committedDrc)}`)
+      }
+      return canvas
+    }, signal)
+    if (saved.parity !== 'matched') throw new Error('试验副本保存版与实际画布不同。')
+    return { applied, saved, groupId, ...staged, drc: committedDrc, trackConstraints, viaConstraints }
+  })
+  signal?.throwIfAborted()
+  const reopened = await withOfflinePcbTrial(dest, trialTarget, async () => {
+    const canvas = await inspectEasyedaPcb(trialTarget, signal)
+    if (unchangedObjects(canvas) !== unchangedObjects(checked.observation)) throw new Error('试验副本重开后原生状态不同。')
+    const saved = await compareSavedPcb(dest, trialTarget, async () => canvas, signal)
+    if (saved.parity !== 'matched' || saved.sourceRevision !== checked.saved.sourceRevision) throw new Error('试验副本重开后保存版本不同。')
+    for (const { endpoints, proof } of checked.connections) {
+      const repeated = await inspectPcbConnection(trialTarget, endpoints, signal)
+      if (repeated.status !== 'connected' || JSON.stringify(repeated.path) !== JSON.stringify(proof.path)) {
+        throw new Error('试验副本重开后未能重现铜路径。')
+      }
+    }
+    return saved.sourceRevision
+  })
+  return { reopened, applied: checked.applied, saved: checked.saved, drc: checked.drc, connections: checked.connections.map(row => row.proof),
+    nativeCommandGroup: { groupId: checked.groupId, status: 'committed' }, trackConstraints: checked.trackConstraints,
+    viaConstraints: checked.viaConstraints }
+}
+
+async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observation, applied: Awaited<ReturnType<typeof trialWrite>>,
+  patch: typeof patchSchema.static, signal?: AbortSignal) {
+  const after = await inspectEasyedaPcb(trialTarget, signal, undefined, true)
+  for (const kind of ['polylines', 'arcs', 'regions', 'fills', 'pours', 'poured'] as const) {
+    if (before.objects[kind].status !== 'observed' || JSON.stringify(before.objects[kind]) !== JSON.stringify(after.objects[kind])) {
+      throw new Error(`试验不能证明受保护类别 ${kind} 保持不变。`)
+    }
+  }
+  const modifiedPads: string[] = []
+  const originalParts = before.objects.components
+  if (originalParts.status === 'observed' && Array.isArray(originalParts.value)) {
+    for (const part of originalParts.value) if (applied.changedParts.includes(part.PrimitiveId)) {
+      if (!Array.isArray(part.pads)) throw new Error('试验基线缺少已移动器件的焊盘归属。')
+      modifiedPads.push(...part.pads.map((pad: { PrimitiveId: string }) => pad.PrimitiveId))
+    }
+  }
+  const inventory = { components: applied.changedParts, lines: applied.addedLines, pads: modifiedPads, vias: applied.addedVias.map(via => via.id) }
+  for (const kind of ['components', 'lines', 'pads', 'vias'] as const) {
+    const changed = inventory[kind]
+    const original = before.objects[kind], result = after.objects[kind]
+    if (original.status !== 'observed' || result.status !== 'observed' || !Array.isArray(original.value) || !Array.isArray(result.value)) {
+      throw new Error(`试验不能独立回读 ${kind}。`)
+    }
+    const rows = result.value
+    const kept = (items: { PrimitiveId: string }[]) => items.filter(row => !changed.includes(row.PrimitiveId))
+    if (changed.some(id => rows.filter(row => row.PrimitiveId === id).length !== 1) ||
+        JSON.stringify(kept(original.value)) !== JSON.stringify(kept(rows))) {
+      throw new Error(`试验副本有预期外的 ${kind} 变化。`)
+    }
+  }
+  const afterVias = after.objects.vias
+  const expectedVias = patch.operations.filter(op => op.type === 'placeThroughVia')
+  if (applied.addedVias.length !== expectedVias.length || expectedVias.some(expected => {
+    const assigned = applied.addedVias.find(row => row.candidateId === expected.id)
+    const row = afterVias.status === 'observed' && Array.isArray(afterVias.value) && afterVias.value.find(row => row.PrimitiveId === assigned?.id)
+    const exact = (actual: unknown, nm: number) => typeof actual === 'number' && Math.abs(actual * 25_400 - nm) < 0.5
+    return !row || row.ViaType !== 0 || (row.DesignRuleBlindViaName !== '' && row.DesignRuleBlindViaName !== null) ||
+      row.Net !== expected.net || row.PrimitiveLock !== false || !exact(row.X, expected.atNm[0]) || !exact(row.Y, expected.atNm[1]) ||
+      !exact(row.HoleDiameter, expected.drillNm) || !exact(row.Diameter, expected.diameterNm)
+  })) throw new Error('原生通孔的类型、尺寸、位置或网络与试验变更不符。')
+  if (JSON.stringify(before.netlist) !== JSON.stringify(after.netlist)) throw new Error('试验副本的 PCB 逻辑网表发生变化。')
+  const drc = summarizeDrc(after, before)
+  if (!drc || !('difference' in drc) || drc.difference !== 'no_new_violations') throw new Error(`试验副本 DRC 检查未通过：${JSON.stringify(drc)}`)
+  const components = after.objects.components
+  const endpoints = new Map<string, { partId: string; padNumber: string }>()
+  if (components.status === 'observed' && Array.isArray(components.value)) {
+    for (const part of components.value) for (const pad of part.pads ?? []) {
+      endpoints.set(pad.PrimitiveId, { partId: part.PrimitiveId, padNumber: pad.PadNumber })
+    }
+  }
+  const connections = []
+  const usedVias = new Set<string>()
+  for (const [left, right] of patch.requiredConnections) {
+    const a = endpoints.get(left), b = endpoints.get(right)
+    if (!a || !b) throw new Error('试验连通端点不能在实际焊盘中唯一定位。')
+    const proof = await inspectPcbConnection(trialTarget, [a, b], signal)
+    if (proof.status !== 'connected') throw new Error('试验副本未取得实际铜线连通证据。')
+    proof.path?.forEach((node, index, path) => {
+      const left = path[index - 1], right = path[index + 1]
+      if (node.kind === 'throughVia' && left?.kind === 'line' && right?.kind === 'line' && left.layer !== right.layer) {
+        usedVias.add(node.id)
+      }
+    })
+    connections.push({ endpoints: [a, b] as [typeof a, typeof b], proof })
+  }
+  const unproven = applied.addedVias.filter(via => !usedVias.has(via.id))
+  if (unproven.length) {
+    const proof = { unproven, paths: connections.map(connection => connection.proof.path) }
+    throw new Error(`试验未证明每个新增通孔都在要求的铜路径上完成跨层连接：${JSON.stringify(proof)}。`)
+  }
+  return { drc, connections, observation: after }
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  const [workspace, manifest, projectUuid, pcbUuid, planId, ...extra] = process.argv.slice(2)
+  try {
+    if (!workspace || !manifest || !projectUuid || !pcbUuid || !planId || extra.length) {
+      throw new Error('用法：npm run pcb_sdk_trial -- <workspace> <manifest.eprj3> <projectUuid> <pcbUuid> <planId>')
+    }
+    console.log(JSON.stringify(await runPcbSdkTrial(workspace, manifest, { projectUuid, pcbUuid }, planId)))
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    process.exitCode = 1
+  }
+}

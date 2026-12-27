@@ -12,3 +12,5 @@ target/
 .DS_Store
 .boardx/
 Thumbs.db
+__pycache__/
+*.pyc

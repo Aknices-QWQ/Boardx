@@ -1,3 +1,7 @@
+/* Copyright (C) 2026 Boardx contributors */
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root. */
+
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Source+Sans+3:wght@400;500;600;700&display=swap');
 
 :root { --ui-font-scale: 1; font-family: 'Source Sans 3', 'Microsoft YaHei UI', sans-serif; color: #1e272a; background: #f4f6f5; font-synthesis: none; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; --ink: #1e272a; --muted: #7d8888; --line: #e5eae8; --green: #247d61; --green-strong: #17684f; --green-pale: #e9f4ef; --panel: #fff; }

@@ -2,11 +2,14 @@
   "name": "@boardx/pi-runtime",
   "private": true,
   "version": "0.1.0",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
-    "test": "tsx --test src/agent-policy.test.ts src/ai-models.test.ts src/ask-user.test.ts src/design-document-write-lock.test.ts src/design-memory.test.ts src/design-orchestration-store.test.ts src/easyeda-pcb.test.ts src/hardware-design-graph.test.ts src/ngspice.test.ts src/research.test.ts src/schematic-query.test.ts src/temporal-workflow-tool.test.ts src/toon-tool-results.test.ts",
+    "pcb_sdk_run": "tsx src/pcb-sdk.ts",
+    "pcb_sdk_trial": "tsx src/pcb-sdk-trial.ts",
+    "test": "tsx --test src/agent-policy.test.ts src/ai-models.test.ts src/ask-user.test.ts src/chat-history-store.test.ts src/design-document-write-lock.test.ts src/design-memory.test.ts src/design-orchestration-store.test.ts src/easyeda-pcb.test.ts src/pcb-inspect.test.ts src/pcb-saved-source.test.ts src/pcb-sdk.test.ts src/foreground-design.test.ts src/foreground-review.test.ts src/hardware-design-graph.test.ts src/ngspice.test.ts src/prompt-skills.test.ts src/research.test.ts src/schematic-query.test.ts src/temporal-workflow-tool.test.ts src/toon-tool-results.test.ts src/python-runtime.test.ts src/schematic-layout.test.ts src/schematic-sdk.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -22,9 +25,9 @@
     "dotenv": "^18.0.10",
     "express": "^5.2.1",
     "js-tiktoken": "1.0.21",
+    "koffi": "3.5.1",
     "openai": "^7.59.0",
     "undici": "^8.14.0",
-    "unpdf": "3.1.0",
     "ws": "^8.23.1"
   },
   "devDependencies": {

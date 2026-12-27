@@ -27,6 +27,71 @@
 - 释放时间：—
 - 关联：CHANGE-252
 
+### LOCK-025
+- REQ：REQ-049
+- 状态：已释放
+- 持有者：OpenCode
+- 会话 ID：`ses_d80a81bb5ffeaDLI56fp72JpGz`
+- 启动命令：`执行REQ-049`
+- 授权范围：按已确认 REQ-049 随 Windows 应用内置 Python 运行时与 numpy/scipy/matplotlib，新增 Agent 受控 Python 工具、Boardx 官方内置库及只读运行时保护，并补充验证
+- 获取时间：2026-12-16
+- 释放时间：2026-12-16
+- 关联：CHANGE-199、CHANGE-200
+
+### LOCK-024
+- REQ：REQ-045
+- 状态：已释放
+- 持有者：OpenCode
+- 会话 ID：`ses_d85b191ccffeAXJ3FcvqoDWQUV`
+- 启动命令：`执行REQ-045 本对话全部切入`
+- 授权范围：按已确认 REQ-045 将前端 EDA 桥接与项目工程管理改为官方 CLI，新增 Runtime CLI 工程管理接口，保留既有项目绑定行为并补充验证
+- 获取时间：2026-12-16
+- 释放时间：2026-12-16
+- 关联：CHANGE-191、CHANGE-192
+
+### LOCK-023
+- REQ：REQ-044
+- 状态：已释放
+- 持有者：OpenCode
+- 会话 ID：`ses_d85b191ccffeAXJ3FcvqoDWQUV`
+- 启动命令：`执行REQ-044`
+- 授权范围：按已确认 REQ-044 修改 `src-tauri/src/window_pair.rs` 及相关测试，在窗口句柄失效时重新检查 Boardx 与嘉立创EDA窗口，仍存在则更新句柄并恢复联动，确认不存在才停止提示且不自动重启 EDA
+- 获取时间：2026-12-15
+- 释放时间：2026-12-15
+- 关联：CHANGE-189
+
+### LOCK-022
+- REQ：REQ-043
+- 状态：已释放
+- 持有者：OpenCode
+- 启动命令：`执行REQ-043`
+- 授权范围：按已确认 REQ-043 在本机项目管理器中实现已加入/全部本机项目分层、加入与退出、单项目激活、嘉立创EDA强绑定校验与状态展示，保留现有项目、会话与工作路径数据
+- 获取时间：2026-12-15
+- 释放时间：2026-12-15
+- 关联：CHANGE-187、CHANGE-190
+
+### LOCK-021
+- REQ：REQ-042
+- 状态：已释放
+- 持有者：OpenCode
+- 会话 ID：`ses_d85cec5e4ffeKG5J4G6GVg2Eam`
+- 启动命令：`执行REQ-042`
+- 授权范围：按已确认 REQ-042 优化原理图 Agent 系统提示词和相关加载入口，覆盖全链路、分区美观约束、示例流程及模拟验收；不新增工具 API，不对未指定真实工程执行写入
+- 获取时间：2026-12-15
+- 释放时间：2026-12-15
+- 关联：CHANGE-185、CHANGE-186
+
+### LOCK-020
+- REQ：REQ-041
+- 状态：已释放
+- 持有者：OpenCode
+- 会话 ID：`ses_d85db1799ffeR5hI2c4SNglHad`
+- 启动命令：`执行REQ-041`
+- 授权范围：按 `.project/requirements.md` 中已确认的 REQ-041 实现多模型提供商共存与快速/质量模型跨提供商选择，补齐验收与验证
+- 获取时间：2026-12-15 22:52:00 +08:00
+- 释放时间：2026-12-15
+- 关联：CHANGE-182、CHANGE-184
+
 ### LOCK-019
 - REQ：REQ-037
 - 状态：实施中

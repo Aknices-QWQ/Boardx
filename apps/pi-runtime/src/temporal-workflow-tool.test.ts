@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createLongDesignTool } from './temporal-workflow-tool.js'
@@ -34,5 +38,5 @@ test('long-design tool reports a readable startup failure and does not claim suc
 
   assert.equal(result.isError, true)
   assert.match(result.content[0].type === 'text' ? result.content[0].text : '', /Temporal worker is unavailable/)
-  assert.deepEqual(events, [{ type: 'workflow_start_failed', error: '长程设计启动失败：Temporal worker is unavailable' }])
+  assert.deepEqual(events, [{ type: 'workflow_start_failed', error: '长程设计未启动：Temporal worker is unavailable' }])
 })

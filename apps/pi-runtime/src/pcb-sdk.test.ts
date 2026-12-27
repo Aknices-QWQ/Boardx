@@ -1,0 +1,229 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { createPcbSdkTool, runTrustedPcbSdk } from './pcb-sdk.js'
+import { readTrackConstraints, readViaConstraints, runPcbSdkTrial } from './pcb-sdk-trial.js'
+
+const target = { projectUuid: 'project', pcbUuid: 'board' }
+const areaNm: [number, number][] = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]]
+
+test('trial checks explicit network and layer width bounds even when native DRC does not list a width violation', async () => {
+  const state = { region: false, rule: 'default' }
+  const named = (minValue: number, isSetDefault: boolean) => ({ isSetDefault, unit: 'mm', form: { data: { '1': { minValue, maxValue: 2.54 } } } })
+  const eda = {
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: target.pcbUuid, parentProjectUuid: target.projectUuid }) },
+    pcb_Drc: {
+      getCurrentRuleConfiguration: async () => ({ config: { Physics: { Track: { defaultWidth: named(0.127, true), wide: named(0.25, false) } } } }),
+      getNetRules: async () => [{ type: 'net', name: 'GND', Track: state.rule }],
+      getRegionRules: async () => state.region ? [{ rule: 'unknown-override' }] : [],
+    },
+  }
+  const read = (widthNm: number, layer: 'Top' | 'Bottom' = 'Top') => readTrackConstraints(target, [
+    { type: 'drawTrace', id: 'preview', net: 'GND', layer, widthNm, pointsNm: [[0, 0], [10_000_000, 0]] },
+  ], async code => new Function('eda', `return (async()=>{${code}})()`)(eda))
+  assert.deepEqual(await read(127_000), [{ net: 'GND', layer: 'Top', rule: 'defaultWidth', widthNm: 127_000, minNm: 127_000, maxNm: 2_540_000 }])
+  assert.equal((await read(127_000, 'Bottom'))[0]?.minNm, 127_000)
+  await assert.rejects(read(25_400), /超出原生规则/)
+  state.rule = 'wide'
+  await assert.rejects(read(127_000), /超出原生规则 wide/)
+  state.region = true
+  await assert.rejects(read(250_000), /区域覆盖规则/)
+})
+
+test('native through-via trial resolves network limits and rejects ambiguous or out-of-range rules', async () => {
+  const state = { region: false, member: 'default', group: 'default', layers: [1, 2] }
+  const eda = {
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: target.pcbUuid, parentProjectUuid: target.projectUuid }) },
+    pcb_Layer: { getStackup: async () => ({ layers: state.layers.map(layerId => ({ layerId, kind: 'copper' })) }) },
+    pcb_Drc: {
+      getCurrentRuleConfiguration: async () => ({ config: {
+        Physics: { 'Via Size': { standard: { isSetDefault: true, unit: 'mm', form: {
+          viaInnerdiameterMin: 0.2999994, viaInnerdiameterMax: 1, viaOuterdiameterMin: 0.499999, viaOuterdiameterMax: 2,
+        } } } },
+        Spacing: { 'Other Spacing': { standard: { isSetDefault: true, unit: 'mil', form: { hole2Hole: 10 } } } },
+      } }),
+      getNetRules: async () => [{ 'Via Size': state.group, sub: [{ name: 'GND', 'Via Size': state.member }] }],
+      getRegionRules: async () => state.region ? [{}] : [],
+    },
+  }
+  const read = (drillNm: number) => readViaConstraints(target, [{ type: 'placeThroughVia', id: 'via', net: 'GND', atNm: [0, 0],
+    drillNm, diameterNm: 600_000 }], async code => new Function('eda', `return (async()=>{${code}})()`)(eda))
+  assert.deepEqual(await read(300_000), { holeSpacingNm: 254_000, sizes: [{ id: 'via', rule: 'standard',
+    drillNm: [300_000, 1_000_000], diameterNm: [499_999, 2_000_000] }] })
+  await assert.rejects(read(127_000), /超出原生尺寸规则/)
+  state.member = 'standard'
+  await assert.rejects(read(300_000), /分组尺寸规则不一致/)
+  state.group = 'standard'
+  state.region = true
+  await assert.rejects(read(300_000), /区域规则覆盖/)
+  state.region = false
+  state.layers = [1, 3, 2]
+  await assert.rejects(read(300_000), /两层板/)
+})
+
+async function fixture(t: TestContext, source: string) {
+  const root = await mkdtemp(join(tmpdir(), 'boardx-pcb-sdk-test-'))
+  t.after(() => rm(root, { force: true, recursive: true }))
+  const scriptPath = 'scripts/pcb/design.py'
+  const snapshotFile = join(root, 'board.json')
+  await mkdir(join(root, 'scripts', 'pcb'), { recursive: true })
+  await writeFile(join(root, scriptPath), source)
+  const snapshot = {
+    schemaVersion: 1, source: 'detached', target, layers: ['Top', 'Bottom'],
+    outline: { outer: { vertices: areaNm.map(([x, y]) => ({ x, y })) }, holes: [] },
+    parts: [], keepouts: [],
+    tracks: [{ id: 'existing', net: 'VDD', layer: 'Top', width: 200_000, points: [{ x: 2_000_000, y: 2_000_000 }, { x: 3_000_000, y: 2_000_000 }] }],
+    rules: { source: 'fixture', min_width: 150_000, copper_clearance: 100_000, edge_clearance: 100_000 },
+    coverage: { outline: true, layers: true, parts: true, copper: true, areas: true, connectivity: true },
+  }
+  await writeFile(snapshotFile, JSON.stringify(snapshot))
+  const input = { target, scriptPath, snapshot: { detachedPath: 'board.json' },
+    scope: { id: 'fixture', areaNm, movableParts: [], nets: ['VDD'], layers: ['Top'] } }
+  return { root, input, snapshotFile }
+}
+
+const planScript = `from pcb import Candidate, Report, mm, point
+
+def run(project, pcb):
+    def candidate(width):
+        draft = pcb.fork(str(width))
+        draft.trace(net='VDD', layer='Top', width=width, points=[point(mm(5), mm(5)), point(mm(7), mm(5))])
+        return Candidate(str(width), draft.change_set(), Report((), -42), 1)
+    return [candidate(200_000), candidate(50_000)]
+`
+
+test('trusted planner replays exact candidates in a separate process and ignores script reports', async t => {
+  const { root, input, snapshotFile } = await fixture(t, planScript)
+  const before = await readFile(snapshotFile, 'utf8')
+  const result = await runTrustedPcbSdk(root, input)
+  const [{ traceLengthNm, changeSet }] = result.candidates as { traceLengthNm: number; changeSet: { operations: { widthNm: number }[] } }[]
+  assert.equal(traceLengthNm, 2_000_000)
+  assert.equal(changeSet.operations[0]?.widthNm, 200_000)
+  assert.equal((result.candidates as unknown[]).length, 1)
+  assert.match(JSON.stringify(result.rejected), /TRACE_WIDTH/)
+  assert.equal(result.edaWriteAttempted, false)
+  assert.equal(await readFile(snapshotFile, 'utf8'), before)
+})
+
+test('a change set cannot replay under a different scope revision', async t => {
+  const source = planScript.replace('from pcb import', 'from dataclasses import replace\nfrom pcb import')
+    .replace('draft.change_set(),', 'replace(draft.change_set(), scope_revision="stale"),')
+  const { root, input } = await fixture(t, source)
+  await assert.rejects(runTrustedPcbSdk(root, input), /STALE_SNAPSHOT/)
+})
+
+test('historical observations run offline and cannot qualify an incompletely observed candidate', async t => {
+  const { root, input } = await fixture(t, planScript)
+  const observed = (value: unknown) => ({ status: 'observed', value })
+  const objects = Object.fromEntries(['components', 'pads', 'lines', 'polylines', 'arcs', 'vias', 'regions', 'fills', 'pours', 'poured']
+    .map(kind => [kind, observed([])])) as Record<string, ReturnType<typeof observed>>
+  objects.lines = observed([{ PrimitiveId: 'native-line', Layer: 1, Net: 'VDD', LineWidth: 10, StartX: 80, StartY: 80, EndX: 120, EndY: 80 }])
+  objects.polylines = observed([{ Layer: 11, path: [0, 0, 'L', 400, 0, 400, 400, 0, 400, 0, 0] }])
+  const source = JSON.stringify({ schemaVersion: 1, source: 'live', units: 'mil', target, objects,
+    stackup: observed({ layers: [{ kind: 'copper', layerId: 1 }, { kind: 'copper', layerId: 2 }] }),
+    netlist: observed({ components: {} }), rules: observed({ config: {} }) })
+  const dir = join(root, '.boardx', 'pcb', 'snapshots')
+  const snapshotId = createHash('sha256').update(source).digest('hex')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, `${snapshotId}.json`), source)
+  const result = await runTrustedPcbSdk(root, { ...input, snapshot: { snapshotId } })
+  assert.equal(result.observationId, snapshotId)
+  assert.notEqual(result.boardSnapshotId, snapshotId)
+  assert.deepEqual(result.candidates, [])
+  assert.equal((result.rejected as unknown[]).length, 2)
+  assert.match(JSON.stringify(result.rejected), /INCOMPLETE_COVERAGE/)
+  assert.equal(result.rulesAvailable, false)
+  await assert.rejects(runTrustedPcbSdk(root, { ...input, target: { ...target, pcbUuid: 'other' }, snapshot: { snapshotId } }), /目标 PCB/)
+
+  const tool = createPcbSdkTool(root, target.projectUuid)
+  const execute = (source: string) => tool.execute('test', { target, snapshotId, scope: input.scope, source }, undefined, undefined, undefined as never)
+  const analyzed = await execute('def run(project, pcb):\n    return {"layers": pcb.layers.copper, "project": project.project_uuid}\n')
+  assert.equal(analyzed.isError, false)
+  assert.deepEqual((analyzed.details as { analysis: unknown }).analysis, { layers: ['Top', 'Bottom'], project: target.projectUuid })
+  const rejected = await execute(`from pcb import mm, point
+def run(project, pcb):
+    draft = pcb.fork("top")
+    draft.trace(net="VDD", layer=pcb.layers.top, width=mm("0.2"), points=[point(mm(5), mm(5)), point(mm(7), mm(5))])
+    return propose(draft, "top", 1)
+`)
+  assert.equal(rejected.isError, false)
+  assert.deepEqual((rejected.details as { candidates: unknown }).candidates, [])
+  assert.match(JSON.stringify(rejected.details), /INCOMPLETE_COVERAGE/)
+  const [recorded] = (rejected.details as { rejected: { planId: string; changeSet: unknown; readyForWrite: boolean }[] }).rejected
+  assert.match(recorded!.planId, /^[a-f0-9]{64}$/)
+  assert.equal(recorded!.readyForWrite, false)
+  const replay = await tool.execute('test', { target, planId: recorded!.planId }, undefined, undefined, undefined as never)
+  assert.equal(replay.isError, false)
+  const replayDetails = replay.details as { snapshotId: string; readyForWrite: boolean; rejected: { changeSet: unknown }[] }
+  assert.equal(replayDetails.snapshotId, snapshotId)
+  assert.equal(replayDetails.readyForWrite, false)
+  assert.deepEqual(replayDetails.rejected[0]!.changeSet, recorded!.changeSet)
+  const wrongPcb = await tool.execute('test', { target: { ...target, pcbUuid: 'other' }, planId: recorded!.planId }, undefined, undefined, undefined as never)
+  assert.equal(wrongPcb.isError, true)
+  assert.match(JSON.stringify(wrongPcb.details), /不属于/)
+  let trialSource = ''
+  let trialTarget: unknown
+  const trialTool = createPcbSdkTool(root, target.projectUuid, async (requested, run) => {
+    assert.deepEqual(requested, target)
+    return run(join(root, 'board.eprj3'))
+  }, async (workspace, manifest, requested, planId) => {
+    trialSource = manifest
+    trialTarget = requested
+    assert.equal(workspace, await import('node:fs/promises').then(fs => fs.realpath(root)))
+    assert.equal(planId, recorded!.planId)
+    return { status: 'verified_on_copy', readyForWrite: false }
+  })
+  const trial = await trialTool.execute('trial', { target, planId: recorded!.planId, trial: true }, undefined, undefined, undefined as never)
+  assert.equal(trial.isError, false)
+  assert.equal(trialSource, join(root, 'board.eprj3'))
+  assert.deepEqual(trialTarget, target)
+  assert.equal((trial.details as { readyForWrite: boolean }).readyForWrite, false)
+  const unsupported = await execute('def run(project, pcb):\n    return open("unused")\n')
+  assert.equal(unsupported.isError, true)
+  assert.match(JSON.stringify(unsupported.details), /function open is unavailable/)
+  const outside = await execute(`from pcb import mm, point
+def run(project, pcb):
+    draft = pcb.fork("outside")
+    draft.trace(net="VDD", layer=pcb.layers.top, width=mm("0.2"), points=[point(mm(5), mm(5)), point(mm(30), mm(5))])
+    return propose(draft, "outside", 1)
+`)
+  assert.equal(outside.isError, false)
+  const [hardFailure] = (outside.details as { rejected: { planId: string }[] }).rejected
+  assert.match(JSON.stringify(outside.details), /COPPER_OUTSIDE_BOARD/)
+  await assert.rejects(runPcbSdkTrial(root, join(root, 'must-not-open.eprj3'), target, hardFailure!.planId), /硬违规/)
+  const via = await tool.execute('test', { target, snapshotId, scope: { ...input.scope, layers: ['Top', 'Bottom'] },
+    source: `from pcb import mm, point
+
+def run(project, pcb):
+    draft = pcb.fork("layer-change")
+    draft.through_via(net="VDD", at=point(mm(5), mm(5)), drill=mm(".3"), diameter=mm(".6"))
+    return propose(draft, "layer-change", 1)
+`,
+  }, undefined, undefined, undefined as never)
+  assert.equal(via.isError, false)
+  const [unqualified] = (via.details as { rejected: { planId: string; issues: { code: string }[]; changeSet: { operations: unknown[] } }[] }).rejected
+  assert.deepEqual(unqualified!.changeSet.operations, [{ type: 'placeThroughVia', id: 'draft-via-1', net: 'VDD',
+    atNm: [5_000_000, 5_000_000], drillNm: 300_000, diameterNm: 600_000 }])
+  assert(unqualified!.issues.some(issue => issue.code === 'VIA_RULES_UNAVAILABLE'))
+  const reuse = await tool.execute('verify', { target, planId: unqualified!.planId }, undefined, undefined, undefined as never)
+  assert.equal(reuse.isError, false)
+  assert.match(JSON.stringify(reuse.details), /VIA_RULES_UNAVAILABLE/)
+  await assert.rejects(runPcbSdkTrial(root, join(root, 'must-not-open.eprj3'), target, unqualified!.planId), /指定走线与连通端点/)
+})
+
+test('analysis returns JSON without treating script text or an alternate target as a runnable request', async t => {
+  const { root, input } = await fixture(t, 'def run(project, pcb):\n    return {"layers": pcb.layers.copper, "notes": "核对"}\n')
+  const result = await runTrustedPcbSdk(root, input)
+  assert.deepEqual(result.analysis, { layers: ['Top', 'Bottom'], notes: '核对' })
+  assert.deepEqual(result.candidates, [])
+  await assert.rejects(runTrustedPcbSdk(root, { ...input, scriptPath: '../design.py' }), /相对/)
+  await assert.rejects(runTrustedPcbSdk(root, { ...input, source: 'print(1)' }), /请求无效/)
+  await assert.rejects(runTrustedPcbSdk(root, { ...input, target: { ...target, pcbUuid: 'other' } }), /another project or board/)
+})

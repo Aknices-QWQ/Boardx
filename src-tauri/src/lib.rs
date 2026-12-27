@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 use serde::Serialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -183,27 +187,19 @@ fn copy_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 #[tauri::command]
-fn get_eda_window_link_status() -> bool {
-    #[cfg(windows)]
-    {
-        return window_pair::is_linked();
-    }
-    #[cfg(not(windows))]
-    false
+#[cfg(windows)]
+fn get_eda_window_link_status(app: tauri::AppHandle) -> Result<window_pair::LinkStatus, String> {
+    app.try_state::<window_pair::WindowLink>()
+        .map(|link| link.status())
+        .ok_or_else(|| "嘉立创 EDA 窗口联动不可用。".into())
 }
 
 #[tauri::command]
-fn set_eda_window_linked(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        window_pair::set_linked(app, enabled);
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (app, enabled);
-        Err("嘉立创EDA窗口联动仅支持 Windows 桌面版。".to_string())
-    }
+#[cfg(windows)]
+fn update_eda_window_link(app: tauri::AppHandle, request: window_pair::LinkAction) -> Result<(), String> {
+    app.try_state::<window_pair::WindowLink>()
+        .ok_or_else(|| "嘉立创 EDA 窗口联动不可用。".to_string())?
+        .send(request)
 }
 
 #[tauri::command]
@@ -538,8 +534,10 @@ pub fn run() {
             lcsc_browser::open_lcsc_login,
             lcsc_browser::hide_lcsc_login,
             execute_approved_command,
+            #[cfg(windows)]
             get_eda_window_link_status,
-            set_eda_window_linked,
+            #[cfg(windows)]
+            update_eda_window_link,
             resolve_system_proxy_for_url
         ])
         .setup(|app| {

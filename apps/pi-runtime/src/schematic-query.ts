@@ -1,4 +1,9 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { createHash, randomUUID } from 'node:crypto'
+import { watch } from 'node:fs'
 import { encode } from '@toon-format/toon'
 import { Value } from '@sinclair/typebox/value'
 import { buildQueryGraph, matches, queryField, type Node, type QueryGraph } from './schematic-query-graph.js'
@@ -7,7 +12,7 @@ import type { QuerySource, SourcePlan } from './schematic-query-source.js'
 
 type OutputType = { kind: Kind; type: 'objects' | 'paths' }
 type Exported = OutputType & { seeds: Seed[] }
-type Entry = { source: QuerySource; graph: QueryGraph; plan: SourcePlan; capturedAt: number; digest: string }
+type Entry = { source: QuerySource; graph: QueryGraph; plan: SourcePlan; capturedAt: number; digest: string; unsubscribe?: () => void }
 type SourceFailure = { status: 'ambiguous' | 'not_found'; candidates?: unknown; edaApiCalls: number }
 type Hop = { edge: string; node: Node; evidence: string[] }
 type Seed = { node: Node; origin: Node; path: Hop[] }
@@ -17,6 +22,12 @@ const budget = 12_000
 const defaults = ['id', 'kind', 'sheetId', 'designator', 'number', 'name', 'model', 'value', 'status']
 const netFields = ['nets', 'status']
 const propertyFields = ['model', 'value', 'manufacturerPart', 'supplierPart', 'subPartName', 'properties']
+const defaultLibraryFields = ['id', 'type', 'libraryUuid', 'status', 'name', 'description', 'pins', 'pinStatus']
+const savedGeometryFields = new Set(['id', 'primitiveId', 'uniqueId', 'designator', 'componentType', 'kind', 'key', 'sheetId', 'number', 'x', 'y', 'rotation', 'line', 'width', 'net'])
+
+function defaultLibrarySteps(): MatchStep[] {
+  return [{ id: 'library', start: { kind: 'library_object' }, select: [{ from: 'start', as: 'libraryObjects', fields: defaultLibraryFields }] }]
+}
 
 function selectors(step: MatchStep): Selector[] {
   return [...(Array.isArray(step.start) ? step.start : 'from' in step.start ? [] : [step.start]), ...(step.walk ?? []).map(walk => walk.to)]
@@ -105,7 +116,14 @@ function planSource(input: GraphRequest): SourcePlan {
   const regions = !documented && !placement && !netlist && steps.length > 0 && steps.every(step => step.region && !step.walk?.length && !('from' in step.start)
     && selectors(step).every(selector => ['component', 'label', 'obstacle', 'wire'].includes(selector.kind))) ? steps.map(step => step.region!) : undefined
   const regionSheets = regions && !input.crossSheet && !input.target?.sheetIds && !input.target?.sheetNames ? [...new Set(regions.map(region => region.sheetId))] : undefined
+  const savedGeometry = Boolean(!input.target?.sheetNames && !input.crossSheet
+    && !input.libraryObjects && !documented && !geometry && !netlist && !graphicGeometry
+    && kinds.length && kinds.every(kind => kind === 'component' || kind === 'pin' || kind === 'wire')
+    && edges.every(edge => edge === 'has_pin' || edge === 'other_pin' || edge === 'match')
+    && fields.every(field => savedGeometryFields.has(field))
+    && steps.every(step => step.select?.length && step.select.every(projection => projection.fields?.length)))
   return { ...input.target, ...(regionSheets ? { sheetIds: regionSheets } : {}), allPages: input.crossSheet, geometry, wireGeometry, graphicGeometry, netlist, pins, pinDesignators, designators, regions, nearbyAnchors: planNearby(input),
+    savedGeometry, savedFileOnly: input.source === 'saved_file', preferCanvas: input.source === 'canvas', preserveActiveSheet: input.preserveActiveSheet,
     libraryObjects: input.libraryObjects,
     components: documented || placement || kinds.some(kind => ['component', 'pin', 'net', 'label'].includes(kind)) || kinds.includes('library_object') && !input.libraryObjects,
     properties: documented || edges.includes('library') || kinds.includes('library_object') || fields.some(field => propertyFields.includes(field) || field.startsWith('properties.'))
@@ -119,6 +137,7 @@ function validateSteps(steps: MatchStep[]) {
     if (step.region && (step.region.minX >= step.region.maxX || step.region.minY >= step.region.maxY)) throw Error(`步骤 ${step.id} 的图面范围无效。`)
     const start = step.start
     const firstKind = Array.isArray(start) ? undefined : start.kind
+    const arrayKind = Array.isArray(start) && start.length > 0 && start.every(selector => selector.kind === start[0].kind) ? start[0].kind : undefined
     if ('from' in start) {
       const output = outputs.get(start.from)?.get(start.output)
       if (output?.kind !== start.kind || output.type !== (start.type ?? 'objects')) throw Error(`步骤 ${step.id} 的引用必须指向前序步骤中同类型的已声明输出。`)
@@ -128,16 +147,24 @@ function validateSteps(steps: MatchStep[]) {
       if (aliases.has(walk.as) || (walk.repeat && walk.repeat.min > walk.repeat.max)) throw Error(`步骤 ${step.id} 的遍历别名或步数无效。`)
       aliases.set(walk.as, walk.to.kind)
     }
+    const resolve = (name: string): { declared: boolean; kind: Kind | undefined } => {
+      if (aliases.has(name)) return { declared: true, kind: aliases.get(name) ?? (name === 'start' ? arrayKind : undefined) }
+      if (name === step.id) return { declared: true, kind: arrayKind ?? firstKind }
+      return { declared: false, kind: undefined }
+    }
     const required = [...(step.select ?? []).map(item => item.from), ...(step.where ?? []).flatMap(item => [item.left, item.right]), ...(step.groupBy ? [step.groupBy.from] : []), ...(step.placement ? [step.placement.from] : [])]
-    if (required.some(name => !aliases.has(name))) throw Error(`步骤 ${step.id} 引用了未声明的别名。`)
+    const missing = [...new Set(required.filter(name => !resolve(name).declared))]
+    if (missing.length) throw Error(`步骤 ${step.id} 引用了未声明的别名：${missing.join('、')}（可用别名：start、遍历 as、本步骤 ID）。`)
     if (step.select?.some((item, index, list) => ['path', 'evidence', 'placement'].includes(item.as) || list.findIndex(other => other.as === item.as) !== index)) {
       throw Error(`步骤 ${step.id} 的返回字段名重复或保留。`)
     }
     const exports = new Map<string, OutputType>()
     for (const item of step.emit ?? []) {
-      const kind = aliases.get(item.from) ?? (item.from === 'start' && Array.isArray(start) && start.every(selector => selector.kind === start[0].kind) ? start[0].kind : undefined)
-      if (!kind || exports.has(item.name)) throw Error(`步骤 ${step.id} 的导出必须具有唯一名称和对象类型。`)
-      exports.set(item.name, { kind, type: item.type ?? 'objects' })
+      const target = resolve(item.from)
+      if (!target.declared) throw Error(`步骤 ${step.id} 的导出 ${item.name} 引用了未声明的别名 ${item.from}（可用别名：start、遍历 as、本步骤 ID）。`)
+      if (!target.kind) throw Error(`步骤 ${step.id} 的导出 ${item.name} 无法确定对象类型；请使用类型一致的 start 选择器或遍历别名。`)
+      if (exports.has(item.name)) throw Error(`步骤 ${step.id} 的导出名称重复：${item.name}。`)
+      exports.set(item.name, { kind: target.kind, type: item.type ?? 'objects' })
     }
     outputs.set(step.id, exports)
   }
@@ -178,12 +205,14 @@ function evaluate(graph: QueryGraph, step: MatchStep, previous: Map<string, Map<
   const exports = new Map<string, Exported>()
   const paths: Binding[] = []
   let limited = false
+  const aliasNode = (binding: Binding, name: string) => binding.nodes.get(name) ?? (name === step.id ? binding.nodes.get('start') : undefined)
+  const aliasEndpoint = (binding: Binding, name: string) => binding.endpoints.get(name) ?? (name === step.id ? binding.endpoints.get('start') : undefined)
   const items = sources.map((source, index) => {
     const matched: Binding[] = []
     let ambiguous = false
     let incomplete = false
     const testPath = (binding: Binding) => (step.where ?? []).every(condition => {
-      const left = binding.nodes.get(condition.left), right = binding.nodes.get(condition.right)
+      const left = aliasNode(binding, condition.left), right = aliasNode(binding, condition.right)
       if (!left || !right) return false
       switch (condition.op) {
         case 'same': return left === right
@@ -246,11 +275,11 @@ function evaluate(graph: QueryGraph, step: MatchStep, previous: Map<string, Map<
   const offset = step.offset ?? 0
   const rows = paths.slice(offset, offset + (step.limit ?? 20)).map(binding => {
     const last = binding.path.at(-1)?.node ?? binding.nodes.get('start')
-    const selected = step.select ? Object.fromEntries(step.select.map(item => [item.as, project(binding.nodes.get(item.from), item.fields)])) : { match: project(last) }
+    const selected = step.select ? Object.fromEntries(step.select.map(item => [item.as, project(aliasNode(binding, item.from), item.fields)])) : { match: project(last) }
     const refs = [...new Set([...binding.nodes.values(), binding.origin].flatMap(node => node.evidence).concat(binding.path.flatMap(hop => hop.evidence)))]
     return {
       ...selected,
-      ...(step.placement ? { placement: graph.placement(binding.nodes.get(step.placement.from), step.placement) } : {}),
+      ...(step.placement ? { placement: graph.placement(aliasNode(binding, step.placement.from), step.placement) } : {}),
       ...(step.includePath ? { path: [{ node: project(binding.origin) }, ...binding.path.map(hop => ({ edge: hop.edge, node: project(hop.node) }))] } : {}),
       ...(evidence && refs.length ? { evidence: refs } : {}),
     }
@@ -258,9 +287,9 @@ function evaluate(graph: QueryGraph, step: MatchStep, previous: Map<string, Map<
   if (status === 'ok') for (const item of step.emit ?? []) {
     const output = outputTypes.get(item.name)!
     const seeds = paths.flatMap(binding => {
-      const node = binding.nodes.get(item.from)
+      const node = aliasNode(binding, item.from)
       if (!node) return []
-      return output.type === 'paths' ? [{ node, origin: binding.origin, path: binding.path.slice(0, binding.endpoints.get(item.from)) }]
+      return output.type === 'paths' ? [{ node, origin: binding.origin, path: binding.path.slice(0, aliasEndpoint(binding, item.from)) }]
         : [{ node, origin: node, path: [] }]
     })
     exports.set(item.name, { ...output, seeds: output.type === 'paths' ? seeds : [...new Map(seeds.map(seed => [seed.node.key, seed])).values()] })
@@ -268,7 +297,7 @@ function evaluate(graph: QueryGraph, step: MatchStep, previous: Map<string, Map<
   if (status === 'ok') previous.set(step.id, exports)
   const groups = new Map<string, { values: Record<string, unknown> | null; count: number }>()
   if (step.groupBy) for (const binding of paths) {
-    const values = project(binding.nodes.get(step.groupBy.from), step.groupBy.fields)
+    const values = project(aliasNode(binding, step.groupBy.from), step.groupBy.fields)
     const key = JSON.stringify(values)
     const group = groups.get(key) ?? { values, count: 0 }
     group.count++
@@ -284,26 +313,38 @@ function evaluate(graph: QueryGraph, step: MatchStep, previous: Map<string, Map<
 export function createGraphQuery(load: (plan: SourcePlan, onCommand: () => void, signal?: AbortSignal) => Promise<QuerySource | SourceFailure>) {
   const cache = new Map<string, Entry>()
   let generation = 0
+  const remove = (id: string) => {
+    cache.get(id)?.unsubscribe?.()
+    cache.delete(id)
+  }
   return {
-    invalidate() { generation++; cache.clear() },
+    invalidate(target?: { projectUuid: string; sheetId: string }) {
+      generation++
+      for (const [id, { source, plan }] of cache) {
+        if (!target || source.project.uuid === target.projectUuid &&
+            (plan.netlist || plan.allPages || source.sheets.some(sheet => sheet.uuid === target.sheetId))) remove(id)
+      }
+    },
     async execute(input: GraphRequest, signal?: AbortSignal) {
       if (!Value.Check(graphRequestSchema, input)) throw Error('原理图查询参数无效。')
-      if (!input.steps && !input.evidenceRefs) throw Error('请提供步骤或证据引用。')
+      const steps = input.steps ?? (input.libraryObjects?.length ? defaultLibrarySteps() : [])
+      if (!steps.length && !input.evidenceRefs) throw Error('请提供步骤或证据引用。')
       if (input.evidenceRefs && !input.snapshotId) throw Error('回查证据必须指定 snapshotId。')
       if (input.snapshotId && input.documentedRelations) throw Error('器件资料关系只能随新快照提供。')
-      const steps = input.steps ?? []
       const types = validateSteps(steps)
-      const plan = planSource(input)
+      const plan = planSource({ ...input, steps })
       const stats = { toolCalls: 1, cacheHits: 0, cliCalls: 0, edaApiCalls: 0 as number | null }
       const schema = 'boardx.schematic.query/1'
       const now = Date.now()
-      for (const [key, entry] of cache) if (now - entry.capturedAt >= ttlMs) cache.delete(key)
+      for (const [key, entry] of cache) if (now - entry.capturedAt >= ttlMs) remove(key)
       let id = input.snapshotId
       let entry = id ? cache.get(id) : undefined
       const stale = (reason: string) => ({ schema, status: 'stale', reason, stats })
       if (id) {
         if (!entry) return stale('snapshot_expired_or_invalidated')
         const { source, plan: cachedPlan } = entry
+        if (plan.savedFileOnly && source.source !== 'saved_file' || plan.preferCanvas && source.source === 'saved_file') return stale('snapshot_source_mismatch')
+        if (steps.length && source.source === 'saved_file' && !plan.savedGeometry) return stale('snapshot_missing_data')
         const selected = source.sheets.filter(sheet => plan.sheetIds?.includes(sheet.uuid) || plan.sheetNames?.includes(sheet.name))
         const fullScope = cachedPlan.allPages
         const missingAnchor = plan.sheetIds?.some(id => !selected.some(sheet => sheet.uuid === id))
@@ -351,9 +392,20 @@ export function createGraphQuery(load: (plan: SourcePlan, onCommand: () => void,
         if (readGeneration !== generation) return stale('snapshot_changed_during_read')
         if ('status' in source) return { schema, ...source, stats }
         entry = { source, graph: buildQueryGraph(source, input.documentedRelations), plan, capturedAt: Date.now(),
-          digest: createHash('sha256').update(JSON.stringify({ ...source, documentedRelations: input.documentedRelations, edaApiCalls: undefined })).digest('hex') }
+          digest: createHash('sha256').update(JSON.stringify({ ...source, sourcePath: undefined, documentedRelations: input.documentedRelations, edaApiCalls: undefined })).digest('hex') }
         id = randomUUID()
-        if (cache.size >= 6) cache.delete(cache.keys().next().value!)
+        if (source.sourcePath) {
+          const snapshotId = id
+          const changed = () => remove(snapshotId)
+          try {
+            const listener = watch(source.sourcePath, { persistent: false }, changed)
+            listener.on('error', changed)
+            entry.unsubscribe = () => listener.close()
+          } catch {
+            return stale('snapshot_file_unavailable')
+          }
+        }
+        if (cache.size >= 6) remove(cache.keys().next().value!)
         cache.set(id, entry)
       }
       const graph = entry!.graph
@@ -366,11 +418,46 @@ export function createGraphQuery(load: (plan: SourcePlan, onCommand: () => void,
         : new Set(statuses).size === 1 && statuses[0] !== 'ok' ? statuses[0] : 'partial'
       return { schema, status, snapshot: { id, hash: entry!.digest, capturedAt: new Date(entry!.capturedAt).toISOString(), expiresAt: new Date(entry!.capturedAt + ttlMs).toISOString(),
         projectUuid: entry!.source.project.uuid, schematicUuid: entry!.source.schematicUuid, sheetIds: entry!.source.sheets.map(sheet => sheet.uuid),
+        source: entry!.source.source ?? 'canvas', ...(entry!.source.sourceRevision ? { sourceRevision: entry!.source.sourceRevision } : {}),
         ...(entry!.plan.netlist ? { netlistStatus: graph.netlist.status } : {}) },
         steps: results, ...(proof ? { evidence: proof } : {}), ...(graph.issues.length ? { coverage: { total: graph.issues.length, examples: graph.issues.slice(0, 12) } } : {}),
         ...(meter.remaining <= 0 ? { warning: 'traversal_budget_exceeded' } : {}), stats }
     },
   }
+}
+
+export function normalizeQueryGraphToolInput(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  const input = value as Record<string, unknown>
+  if (input.action !== 'query_graph') return value
+  const raw = input.graph
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return value
+  const graph = { ...(raw as Record<string, unknown>) }
+  let changed = false
+  if (graph.version === undefined) {
+    const version = input.version ?? 1
+    if (version === 1 || version === '1') {
+      graph.version = 1
+      changed = true
+    }
+  }
+  if (graph.steps === undefined && graph.start !== undefined) {
+    const step: Record<string, unknown> = { id: typeof graph.id === 'string' && graph.id ? graph.id : 'query' }
+    for (const key of ['start', 'walk', 'where', 'select', 'emit', 'groupBy', 'placement', 'region', 'includePath', 'limit', 'offset']) {
+      if (key in graph) {
+        step[key] = graph[key]
+        delete graph[key]
+        changed = true
+      }
+    }
+    if ('id' in graph) {
+      delete graph.id
+      changed = true
+    }
+    graph.steps = [step]
+    changed = true
+  }
+  return changed ? { ...input, graph } : value
 }
 
 export async function graphToolResult(raw: Awaited<ReturnType<ReturnType<typeof createGraphQuery>['execute']>>, input: GraphRequest) {

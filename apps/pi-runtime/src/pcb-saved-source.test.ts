@@ -1,0 +1,116 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { compareSavedPcb } from './pcb-saved-source.js'
+
+const line = (type: string, value: unknown, id?: string) => `${JSON.stringify({ type, id })}||${JSON.stringify(value)}`
+const observed = <T>(value: T) => ({ status: 'observed', value })
+
+async function fixture(t: TestContext) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'boardx-pcb-persistence-')))
+  t.after(() => rm(root, { force: true, recursive: true }))
+  const projectPath = join(root, 'test.eprj3')
+  const pcbPath = join(root, 'pcb', 'PCB1.epcb2')
+  const target = { projectUuid: createHash('sha256').update(root).digest('hex'), pcbUuid: 'board' }
+  const manifest = { format: 'folder', profile: {
+    boards: { group: { title: 'Board1', uuid: 'group' } },
+    pcbs: { board: { uuid: 'board', title: 'PCB1', board: 'group' } },
+  } }
+  await writeFile(projectPath, JSON.stringify(manifest))
+  await mkdir(join(root, 'pcb'))
+  const source = [
+    line('DOCHEAD', { docType: 'FOOTPRINT', uuid: 'library' }),
+    line('COMPONENT', { x: 900 }, 'c1'),
+    line('DOCHEAD', { docType: 'PCB', uuid: 'board' }),
+    line('META', { title: 'PCB1', board: 'group' }),
+    line('ATTR', { parentId: 'c1', key: 'Designator', value: 'C1' }),
+    line('COMPONENT', { layerId: 1, x: 30, y: -167.6, angle: -90 }, 'c1'),
+    line('PAD_NET', { padNet: 'GND' }, JSON.stringify(['PAD_NET', 'c1', '1', 'pin'])),
+    line('POLY', { layerId: 11, netName: '', width: 5, path: [0, 0, 'L', 300, 0, 300, 300, 0, 300, 0, 0] }, 'outline'),
+    line('LINE', { layerId: 1, netName: 'GND', width: 8, startX: 30, endX: 60, startY: -10, endY: -10 }, 'trace'),
+    line('VIA', { viaType: 'NORMAL', ruleName: '', unusedInnerLayers: [], netName: 'GND', centerX: 60, centerY: -10,
+      holeDiameter: 15, viaDiameter: 30, locked: false }, 'via'),
+  ].join('|\r\n')
+  await writeFile(pcbPath, source)
+  const pad = { PrimitiveId: 'c1pin', ParentComponentPrimitiveId: 'c1', PadNumber: '1', Net: 'GND' }
+  const observation = { target, schemaVersion: 1, source: 'live', units: 'mil', pcbName: 'PCB1', boardName: 'Board1', draftState: 'unmarked', objects: {
+    pads: observed([{ ...pad, ParentComponentPrimitiveId: null }]),
+    components: observed([{ PrimitiveId: 'c1', Designator: 'C1', Layer: 1, X: 30, Y: -167.59999999999997, Rotation: 270, pads: [pad] }]),
+    polylines: observed([{ PrimitiveId: 'outline', Layer: 11, Net: null, LineWidth: 5, path: [0, 0, 'L', 300, 0, 300, 300, 0, 300, 0, 0] }]),
+    lines: observed([{ PrimitiveId: 'trace', Layer: 1, Net: 'GND', LineWidth: 8, StartX: 60, StartY: -10, EndX: 30, EndY: -10 }]),
+    vias: observed([{ PrimitiveId: 'via', ViaType: 0, DesignRuleBlindViaName: '', Net: 'GND', X: 60, Y: -10,
+      HoleDiameter: 15, Diameter: 30, PrimitiveLock: false }]),
+  } }
+  const compare = (capture = async () => observation) => compareSavedPcb(projectPath, target, capture)
+  return { compare, projectPath, pcbPath, source, manifest, observation }
+}
+
+test('compares only the target PCB records, allowing full-turn angles, reversed lines and sub-nm tails', async t => {
+  const { compare, observation } = await fixture(t)
+  const before = await compare()
+  assert.equal(before.parity, 'matched')
+  assert.deepEqual(before.checked, Object.fromEntries(['components', 'pads', 'lines', 'polylines', 'vias'].map(key => [key, { saved: 1, canvas: 1 }])))
+  assert.match(before.sourceRevision, /^[a-f0-9]{64}$/)
+  observation.draftState = 'dirty'
+  observation.objects.components.value[0]!.X += 1
+  observation.objects.lines.value[0]!.LineWidth += 1
+  const changed = await compare()
+  assert.equal(changed.parity, 'different')
+  assert.equal(changed.draftState, 'dirty')
+  assert.equal(changed.sourceRevision, before.sourceRevision)
+  assert.deepEqual(changed.differences, [
+    { category: 'components', id: 'c1', status: 'changed' }, { category: 'lines', id: 'trace', status: 'changed' },
+  ])
+})
+
+test('does not claim parity when live pad identities cannot be reconciled', async t => {
+  const { compare, observation } = await fixture(t)
+  observation.objects.pads.value[0]!.Net = 'VDD'
+  const result = await compare()
+  assert.equal(result.parity, 'unknown')
+  assert.deepEqual(result.unobserved, ['pads'])
+  assert.equal(result.checked.pads, undefined)
+})
+
+test('reports changes to a plain through via and leaves unsupported via records unverified', async t => {
+  const { compare, pcbPath, source, observation } = await fixture(t)
+  const [via] = observation.objects.vias.value
+  via!.HoleDiameter = 16
+  const changed = await compare()
+  assert.equal(changed.parity, 'different')
+  assert.deepEqual(changed.differences, [{ category: 'vias', id: 'via', status: 'changed' }])
+  observation.objects.vias.value = []
+  const missing = await compare()
+  assert.deepEqual(missing.differences, [{ category: 'vias', id: 'via', status: 'savedOnly' }])
+  observation.objects.vias.value = [via!]
+  via!.ViaType = 1
+  const blind = await compare()
+  assert.equal(blind.parity, 'unknown')
+  assert.deepEqual(blind.unobserved, ['vias'])
+  via!.ViaType = 0
+  await writeFile(pcbPath, source.replace('"unusedInnerLayers":[]', '"unusedInnerLayers":[3]'))
+  const exemptInnerLayer = await compare()
+  assert.equal(exemptInnerLayer.parity, 'unknown')
+  assert.deepEqual(exemptInnerLayer.unobserved, ['vias'])
+})
+
+test('rejects concurrent board or manifest changes and a file with the wrong PCB identity', async t => {
+  const { compare, projectPath, pcbPath, source, manifest, observation } = await fixture(t)
+  await assert.rejects(compare(async () => {
+    await writeFile(pcbPath, `${source}|\n`)
+    return observation
+  }), /在采集期间变化/)
+  await assert.rejects(compare(async () => {
+    await writeFile(projectPath, `${JSON.stringify(manifest)}\n`)
+    return observation
+  }), /在采集期间变化/)
+  await writeFile(pcbPath, source.replace('"docType":"PCB","uuid":"board"', '"docType":"PCB","uuid":"elsewhere"'))
+  await assert.rejects(compare(async () => assert.fail('must verify file identity before capturing')), /缺少目标 PCB/)
+})

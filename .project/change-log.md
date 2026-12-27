@@ -1106,6 +1106,463 @@
 - 依据：首次自然语言整板测试进入命令等待，调整后用相同输入复测。类型检查、70 项测试、开发版更新通过。
 - 操作者：OpenCode
 
+### 2026-12-15 | CHANGE-181
+- 对象：`REQ-041`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：新增已确认需求“多模型提供商共存与快速/质量模型跨提供商选择”：支持添加、编辑、删除多个模型提供商，快速模型与质量模型可分别在不同提供商中选择模型，并保留自动匹配和旧配置兼容；登记验收条件，等待 `执行REQ-041`。
+- 依据：用户先提出“允许添加多个模型提供商 大小模型可以选择不同提供商的不同模型”，确认“大小模型”指快速模型和质量模型，审阅整理后的范围与验收条件后回复“确认 直接添加到需求”。本次仅登记需求，未修改业务代码。只读检查发现当前工作区已有相关未提交基础实现，尚待完整验收。
+- 操作者：OpenCode
+
+### 2026-12-15 | CHANGE-182
+- 对象：`REQ-041`、`LOCK-020`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：`REQ-041` 状态由“已确认”转为“实施中”；登记 `LOCK-020`，授权范围为按已确认需求补齐多模型提供商共存与快速/质量模型跨提供商选择的实现、失效提示与验收验证。
+- 依据：用户于 2026-12-15 在当前指令发出 `执行REQ-041`。
+- 操作者：OpenCode `ses_d85db1799ffeR5hI2c4SNglHad`
+
+### 2026-12-15 | CHANGE-183
+- 对象：新增 `REQ-042`（`.project/requirements.md`）、新增 `PROP-008`（`.project/proposals.md`）、新增 `DEC-030`（`.project/decisions.md`）、`.project/project-state.md`
+- 变化：新增已确认需求“原理图绘制全链路提示词与美观约束”，登记提示词优先复用现有原理图读取、写入、回读和保存工具的方案及对应决策；状态为已确认，等待 `执行REQ-042`。
+- 依据：用户要求分析当前原理图工具、设计绘制案例和全链路、优化分区与美观并拟定约束提示词；用户确认方案方向后明确回复“确认需求”。本次只登记需求及方案记录，未修改业务代码或对真实 EDA 图纸执行写入。
+- 操作者：OpenCode
+
+### 2026-12-15 | CHANGE-184
+- 对象：`REQ-041`、`LOCK-020`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`、`apps/pi-runtime/src/ai-models.ts`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/ai-models.test.ts`、`src/ModelSettings.tsx`
+- 变化：`REQ-041` 由实施中转为已完成，释放 `LOCK-020`。补齐多提供商凭据持久化与重启校验、快速/质量模型跨提供商解析和实际请求隔离、编辑移除模型与删除引用提供商时的 `clearedDesignModels` 明确失效提示、加载失效配置提示、缺少有效 API Key 时禁止保存/选择/执行、自动匹配过滤无效凭据、编辑已保存服务时复用本机凭据获取模型列表，以及设置页“提供商 · 模型”和不可用状态展示；新增 6 项核心验收测试。
+- 依据：用户 `执行REQ-041` 授权实施。验证：`npm --prefix apps/pi-runtime run typecheck` 通过；`apps/pi-runtime` 全量测试仅 `research.test.ts` 1 项既有失败，`ai-models.test.ts` 8 项、`toon-tool-results.test.ts` 5 项通过；根目录 `npm run build`、`npm run lint`（仅既有警告）和 `git diff --check` 通过；独立进程探针验证多提供商配置与 API Key 跨重启可用且快速/质量解析到各自 Base URL 与 API 类型。
+- 操作者：OpenCode `ses_d85db1799ffeR5hI2c4SNglHad`
+
+### 2026-12-15 | CHANGE-185
+- 对象：`REQ-042`、`LOCK-021`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：`REQ-042` 状态由“已确认”转为“实施中”；登记 `LOCK-021`，授权范围为按已确认需求更新原理图 Agent 系统提示词与相关加载入口、增加代表性模拟场景验证；不新增工具 API，不对未指定真实工程执行写入。
+- 依据：用户于 2026-12-15 在当前指令发出 `执行REQ-042`。
+- 操作者：OpenCode `ses_d85cec5e4ffeKG5J4G6GVg2Eam`
+
+### 2026-12-15 | CHANGE-186
+- 对象：`REQ-042`、`LOCK-021`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/agent-policy.test.ts`、`apps/pi-runtime/src/hardware-design-graph.ts`、`apps/pi-runtime/src/hardware-design-graph.test.ts`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：`REQ-042` 实施中 -> 已完成；新增共享原理图绘制指南，并接入 Boardx 系统提示词、新会话/续聊资源加载、长程 schematic 阶段和有界 schematic 工作项；加入 USB-C 5V / 3.3V MCU 传感器板流程示例及分区、栅格、正交布线、器件/文本避让、目标与规格澄清、分批回读、电气/视觉审查和回执约束；释放 `LOCK-021`。
+- 依据：用户当前指令 `执行REQ-042`。验证：Pi Runtime 类型检查通过；定向策略和硬件设计图测试 11/11 通过；全量测试 77/78，通过者含本次新增用例，唯一失败为既有 `research.test.ts` 搜索重试次数断言；`git diff --check` 通过。未调用真实模型或真实 EDA 写入。
+- 操作者：OpenCode `ses_d85cec5e4ffeKG5J4G6GVg2Eam`
+
+### 2026-12-15 | CHANGE-187
+- 对象：新增 `REQ-043`（`.project/requirements.md`）、新增 `LOCK-022`（`.project/locks.md`）、`.project/project-state.md`
+- 变化：`REQ-043` 已确认 -> 实施中；登记 `LOCK-022`，授权范围为按已确认需求实现本机项目加入/退出、单项目激活、嘉立创EDA强绑定校验与状态展示。
+- 依据：用户确认需求草稿并明确发出 `执行REQ-043`。
+- 操作者：OpenCode
+
+### 2026-12-15 | CHANGE-188
+- 对象：新增 `REQ-044`（`.project/requirements.md`）、新增 `DEC-031`（`.project/decisions.md`）、`.project/project-state.md`
+- 变化：新增已确认需求“窗口联动窗口句柄失效时重新检查并自动续联”：句柄失效时先检查 Boardx 与嘉立创EDA窗口是否仍存在，均存在则更新句柄并自动恢复联动；确认窗口不存在才停止联动并显示准确提示，且不自动重启嘉立创EDA。同步登记 `DEC-031` 采用方案 A。
+- 依据：用户报告窗口联动提示“嘉立创EDA或 Boardx 窗口已关闭，窗口联动已停止。”；在方案 A/B/C 中选择 A，并在确认 EDA 确实不存在时只停止提示、不自动重启后指示“登记”。本次仅登记需求，未修改业务代码。
+- 操作者：OpenCode
+
+### 2026-12-15 | CHANGE-189
+- 对象：`REQ-044`、`LOCK-023`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`、`src-tauri/src/window_pair.rs`
+- 变化：`REQ-044` 已确认 -> 已完成，登记并释放 `LOCK-023`。窗口联动中已记录句柄失效时先重新枚举 Boardx 与嘉立创EDA窗口，均存在则更新句柄、重新并排摆放并恢复联动且不显示关闭提示；确认缺失才按缺失方显示准确提示并停止，不自动重启 EDA。手动停止联动时不触发恢复或提示；补充 EDA 专业版标题识别和缺失提示单元测试。
+- 依据：用户于 2026-12-15 发出 `执行REQ-044`。验证：`cargo check` 通过，`cargo test` 6/6 通过，`rustfmt --check src-tauri/src/window_pair.rs`、`git diff --check -- src-tauri/src/window_pair.rs` 通过；`npm run build` 因既有未提交的 `src/App.tsx` 中 `activeProjectStatus` 未使用而失败，与本次改动无关。未执行真实窗口关闭/重建端到端手动验证。
+- 操作者：OpenCode `ses_d85b191ccffeAXJ3FcvqoDWQUV`
+### 2026-12-16 | CHANGE-191
+- 对象：新增 `REQ-045`（`.project/requirements.md`）、新增 `LOCK-024`（`.project/locks.md`）、`.project/project-state.md`
+- 变化：`REQ-045` 已确认 -> 实施中，登记 `LOCK-024`。将 EDA 桥接与项目工程管理从 API Gateway 切换为嘉立创EDA 官方 CLI，提供 Runtime 工程管理接口，保留既有项目绑定与切换行为。
+- 依据：用户于 2026-12-16 指示“把桥接改为cli 工程管理也用cli cli可以打开工程”，并在当前指令发出 `执行REQ-045 本对话全部切入`。
+- 操作者：OpenCode `ses_d85b191ccffeAXJ3FcvqoDWQUV`
+
+### 2026-12-16 | CHANGE-192
+- 对象：`REQ-045`、`LOCK-024`、`apps/pi-runtime/src/easyeda-cli.ts`、`apps/pi-runtime/src/server.ts`、`src/easyeda-bridge.ts`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：`REQ-045` 实施中 -> 已完成，释放 `LOCK-024`。新增官方 CLI 工程管理方法，Runtime 暴露当前工程读取、打开工程、创建工程接口；前端桥接移除 49620–49629 端口探测与 API Gateway 提示，改为调用 Runtime CLI 接口，导出签名与既有项目绑定/切换行为保持不变。
+- 依据：用户于 2026-12-16 发出 `执行REQ-045 本对话全部切入`。验证：`npm run build` 通过；`npm --prefix apps/pi-runtime run typecheck` 通过；`npm --prefix apps/pi-runtime test` 77/78 通过（`research.test.ts` DuckDuckGo 断言为既有失败）；`npm run lint` 仅既有警告；`git diff --check` 通过；真实 CLI 会话读取并重新打开工程 `111` 成功。未执行真实创建工程验证。
+- 操作者：OpenCode `ses_d85b191ccffeAXJ3FcvqoDWQUV`
+
+### 2026-12-16 | CHANGE-193
+- 对象：`REQ-042`、真实嘉立创 EDA 工程 `111` / `Schematic1` / `P1`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：补充真实模型与 EDA 端到端验证结果。Boardx Agent 在测试前无器件的 P1 绘制两只 10kΩ Res_0603 分压器；独立 Protel2 回读确认 `5V → R1-1`、`R1-2/R2-1 → VOUT`、`R2-2 → GND`，最终连接批次 verified/saved 均为 true。中间网络符号写入批次 needsReconcile 且 saved=false，模型重读后分批连接成功。尝试按历史恢复起始页时，系统因未核实/手工变化保护而拒绝；随后按精确对象 ID 删除本次测试 7 个新增图元，删除批次 applied=7/7、verified=true、saved=true。独立终态回读确认仅保留原有图框与一条导线，Protel2 网表为空。记录当前质量模型不支持图片输入，视觉审查仅依据几何数据。
+- 依据：用户要求在已打开原理图上进行真实实测，并在当前对话授予“最高权限”；按启动前说明完成测试后恢复原始图面内容。最终真实状态由官方 CLI/Runtime 只读回读核验。
+- 操作者：OpenCode `ses_d85cec5e4ffeKG5J4G6GVg2Eam`
+
+### 2026-12-15 | CHANGE-190
+- 对象：`REQ-043`、`LOCK-022`、`src/project-store.ts`、`src/App.tsx`、`src/App.css`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：`REQ-043` 实施中 -> 已完成，释放 `LOCK-022`。项目存储增加 `joined` 状态并兼容旧数据（缺省视为已加入），新增 `hasBoundEdaProject`；项目管理器分为“工作区已加入项目”和“全部本机项目”，支持退出项目移回全部本机项目、重新加入、单项目激活、空工作区从全部本机项目加入；加入/切换时校验并打开绑定嘉立创EDA工程，不一致时明确确认，取消/打开失败/校验不一致时不激活到错误工程并保留原激活状态，启动恢复校验失败时暂停激活并提示；未绑定工程的项目可正常激活并显示未绑定提示；菜单与选择器显示激活状态、加入状态、会话数量、EDA绑定与校验状态，退出保留项目、会话、工作路径与绑定数据。
+- 依据：用户于 2026-12-15 发出 `执行REQ-043`。验证：`npm run build` 通过（仅有既有 chunk 体积提示），`npm run lint` 仅 `src/App.tsx` 既有 effect 相关警告，无本次新增错误，`git diff --check` 通过；未执行真实嘉立创EDA多项目切换与桌面端手动端到端验收。
+- 操作者：OpenCode
+
+### 2026-12-16 | CHANGE-194
+- 对象：`REQ-046`、`DEC-032`、`.project/requirements.md`、`.project/decisions.md`、`.project/project-state.md`、Pi Runtime、共享历史类型和聊天界面
+- 变化：新增决策及需求，完成实施。原理图写入回执独立于主动发布的功能组，单项定位时才显示彩框。前端构建、Runtime 类型检查和 42 项定向测试通过，真实模型和桌面联调待验证。
+- 依据：用户要求取消自动添加 Review 并选定方案 1。
+- 操作者：OpenCode
+
+### 2026-12-16 | CHANGE-196
+- 对象：`REQ-048`、`.project/requirements.md`、`.project/project-state.md`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/hardware-design-graph.ts`、`apps/pi-runtime/src/easyeda-schematic.ts`、相关测试
+- 变化：新建 REQ 并进入实施中。补充普通导线省略显式网络名、局部共地母线、实测间距起点、镜像/旋转、标签避让和调后双重复核；质量门最多执行两次只读原理图检查，图像支持可用时检查原生图，不支持时关闭图像检查工具并标记视觉验收未完成。原理图写入 schema/EDA 调用支持 mirror；读取 snapshot 返回可见 labels 并将 mirror/labels 纳入恢复哈希；modifyObject 支持 nameX/nameY/designatorX/designatorY 并回读核验；禁止带线器件的直接移动；匿名普通导线按路径和网表端点核验，保护自动内部网名。
+- 验证：Pi Runtime 全量测试 81/81，typecheck、`npm run build`、`git diff --check` 通过。DeepSeek V4.1 Flash 1214 只读审查确认长程阶段此前缺少图面验收和可用读图门，最终方案由 OpenCode 复核。
+- 未完成：尚未用本轮实现对真实 EDA 写入匿名普通导线，尚未验证标签属性在 CLI 序列化、recoveryHash 与 restore 回读中的实际稳定性。此前启动的 4180 Runtime 可能仍运行旧进程，需重启后做这些真实核查。
+- 操作者：OpenCode
+
+### 2026-12-16 | CHANGE-195
+- `REQ-047` 新增并完成。修改 `apps/pi-runtime/src/server.ts`、`.project/requirements.md`、`.project/project-state.md`，保留 `P1-LDO.png`。
+- 用户要求直接调用工具并在测试页进行工程实测。OpenCode 增加本机直写接口，类型检查通过，无效参数和带 Origin 请求分别返回 400 和 403。工程 111 的 P1 绘制 6 个器件、5 个电源符号，执行 10 项连接，核对原生截图和 4 个网络的 14 个引脚。按 ID 清理并保存，回读哈希与起始一致。
+- 通用电阻关闭 BOM/PCB 后等待编号超时。LED 旋转属性更新后引脚未变，重新放置纠正。替换 LED 和放置电源符号时出现读取冲突，重读确认。仅改线宽后 LED_A 变为自动网名，同时指定线宽和网名后核验保存通过。
+
+### 2026-12-16 | CHANGE-197
+- `REQ-048` 从实施中转为已完成。OpenCode 根据五轮实绘反馈完成 Runtime 绘图规则、写入脚本、引脚和标签核验、历史校验及审查预算。DeepSeek Flash 1214 协助补充工具行为测试，主助手修正模拟对象并复验。
+- `111/P1` 实测 C1 名称横坐标 610 → 615 → 610，两次均核验保存。临时 C4/C5 分别镜像和正常放置，普通导线未传网名，Protel2 确认两端同属 `$1N59`。历史恢复核验保存通过，图页与恢复哈希均回到基线。保留第五版 C6186、图框与原短导线。复核四网 14 个引脚及 `P1-LDO-v5-verified.png`，PNG 与第五版字节一致。
+- Runtime 测试 89/89、typecheck、build、diff-check 通过。质量门仅在有核验保存回执及可用工具时分配至多两次只读调用。当前质量模型不支持图片，由主助手直接复核原生截图。
+
+### 2026-12-16 | CHANGE-198
+- 对象：新增 `REQ-049`（`.project/requirements.md`）、`.project/project-state.md`
+- 变化：新增已确认需求“内置 Python 运行时与 Agent 受控 Python 工具”：运行时与 numpy/scipy/matplotlib 随 Windows 安装包内置分发；仅提供 Agent 受控 Python 工具，支持代码片段和工作区脚本，可导入 Boardx 官方内置库并允许开发时扩展；脚本可读写文件并联网，内置运行环境只读、不污染系统 Python。
+- 依据：用户于 2026-12-16 提出“内置python runtime”，补充“两者都有 预设一些库 我们可以自己写库”，并在提问窗口确认运行时形态、工具入口、预装库、自定义库范围、平台与隔离边界，最终选择“确认并登记需求”。本次仅登记需求，未修改业务代码。
+- 操作者：OpenCode
+
+### 2026-12-16 | CHANGE-199
+- 对象：`REQ-049`、`LOCK-025`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`
+- 变化：`REQ-049` 已确认 -> 实施中；登记 `LOCK-025`，授权范围为内置 Python 运行时与预装库、Agent 受控 Python 工具、Boardx 官方内置库及只读保护。
+- 依据：用户于 2026-12-16 在当前指令发出 `执行REQ-049`。
+- 操作者：OpenCode `ses_d80a81bb5ffeaDLI56fp72JpGz`
+
+### 2026-12-16 | CHANGE-200
+- 对象：`REQ-049`、`LOCK-025`、`.project/requirements.md`、`.project/locks.md`、`.project/project-state.md`、`apps/pi-runtime/src/python-runtime.ts`、`apps/pi-runtime/src/python-runtime.test.ts`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/agent-policy.test.ts`、`apps/pi-runtime/package.json`、`src-tauri/src/pi_runtime.rs`、`src-tauri/tauri.conf.json`、`src-tauri/resources/python/`
+- 变化：`REQ-049` 实施中 -> 已完成，释放 `LOCK-025`。内置 Python 3.14.3 Windows amd64 运行时、`numpy 2.4.2`、`scipy 1.17.1`、`matplotlib 3.10.8` 及依赖和 Boardx `boardx` 官方库（electronics/plotting）加入 `src-tauri/resources/python/`；新增 `python_run` Agent 工具支持代码片段/工作区脚本、参数、工作区内运行目录、超时、结构化输出和修改/生成文件列表；Tauri 资源打包 `resources/python/` 并向 Pi Runtime 注入 `BOARDX_PYTHON_RUNTIME_DIR`；脚本执行期间对运行时根目录设置临时只读 ACL 并串行恢复，兼容无系统 Python/无 `PATH` 环境。验证：Pi Runtime 定向测试 10/10、全量测试 96/96、typecheck、前端 build、`cargo check` 通过；清空 `PATH` 的内置运行时导入测试通过；`npx tauri build --debug --no-bundle` 因现有运行中的 `app.exe` 锁定目标文件未完成重链接，`target/debug/python/` 资源清单与源目录一致。已知边界：只读保护不防御拥有 ACL 修改权限的同用户脚本主动解除限制。
+- 依据：用户于 2026-12-16 发出 `执行REQ-049`。
+- 操作者：OpenCode `ses_d80a81bb5ffeaDLI56fp72JpGz`
+
+### 2026-12-16 | CHANGE-201
+- 对象：`REQ-046`、`.project/requirements.md`、`.project/project-state.md`、`apps/pi-runtime/src/agent-policy.ts`
+- 变化：同步更新原理图绘图提示词，明确写入回执自动记录但不自动生成 Review/彩框；LLM 按功能阶段创建批次、从实际回执挑选关键变化发布；Review 不审批、不替代核验和恢复。Runtime 全量测试 97/97、类型检查、前端构建和差异检查通过。
+- 依据：用户要求把提示词同步修改为新的 Review 逻辑。
+- 操作者：OpenCode
+
+### 2026-12-17 | CHANGE-204
+- 对象：新增 `REQ-050`（`.project/requirements.md`）、新增 `DEC-033`（`.project/decisions.md`）；更新 `.project/project-state.md`；`src/App.tsx`、`src/App.css`、`src/DesignMemory.css`、`src/assets/project-board.svg`
+- 变化：新增 REQ-050、DEC-033 并完成代码实施；Boardx 全局界面转为 Engineering field guide 视觉，重点适配与嘉立创 EDA 并排的窄窗口；摘要已反映真实桌面验收状态。
+- 依据：用户此前要求全面 UI 重设计、确认暗色 IDE 和并排窄窗优先并委托助手选定方向；当前会话已生效的“最高权限”覆盖本项目需求确认及实施启动门槛。生产构建通过；浏览器验证 400/520/1440px 无文档横向溢出，截图记录于 `.impeccable/review/field-guide-narrow.png`、`field-guide-drawer.png`、`field-guide-settings-narrow.png`。原生 Tauri/EDA 集成验收待进行。
+- 操作者：OpenCode `ses_d808431c1ffewEIThgY8YDymv2`
+
+### 2026-12-17 | CHANGE-202
+- 对象：新增 `REQ-051`（`.project/requirements.md`）、新增 `DEC-034`（`.project/decisions.md`）、更新 `.project/project-state.md`
+- 变化：登记“Boardx 项目可选绑定嘉立创EDA工程”，由实施中开始实施；修改 Boardx 项目模型为可选绑定、取消项目生命周期中的强制 EDA 校验、在真正 EDA 操作前复用官方 CLI 切换并核验绑定工程，并明确未绑定项目的设计记忆本地能力与 EDA 错误提示；部分修订 `REQ-002`/`REQ-043` 的强制绑定与加入/切换校验范围。
+- 依据：当前对话已生效“最高权限”，由模型自行审批需求及实施范围；不登记授权/审批记录、不获取状态锁。历史需求与变更记录保持不变。
+- 操作者：OpenCode
+
+### 2026-12-17 | CHANGE-203
+- 对象：`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/agent-policy.test.ts`、`apps/pi-runtime/src/temporal-workflow-tool.ts`、`apps/pi-runtime/src/temporal-workflow-tool.test.ts`、`src/App.tsx`、`.project/project-state.md`
+- 变化：新增通用失败汇报约束（只报告失败原因一句和用户下一步一句，不自我辩护、不列能力表、不主动展开后续方案）；收紧 `start_long_design` 工具说明与设计分流提示（失败后结束本轮、不再调用其他工具、不重复回执）；缩短启动失败错误文案并移除前端“长程设计状态待确认”前缀。
+- 依据：当前对话已生效“最高权限”，用户要求收敛工具失败时冗长的防御性回复。定向测试 7/7 通过，Pi Runtime typecheck、前端生产构建和差异检查通过；全量测试 95/96，唯一失败是修改文案后同步更新的既有断言（已修复）。
+- 操作者：OpenCode
+
+### 2026-12-17 | CHANGE-205
+- 对象：`REQ-037`、`DEC-035`、`.project/requirements.md`、`.project/decisions.md`、`.project/project-state.md`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/agent-policy.test.ts`、`apps/pi-runtime/src/ask-user.ts`、`apps/pi-runtime/src/foreground-design.ts`、`apps/pi-runtime/src/foreground-design-store.ts`、`apps/pi-runtime/src/foreground-design.test.ts`、`apps/pi-runtime/src/foreground-review.ts`、`apps/pi-runtime/src/foreground-review.test.ts`、`apps/pi-runtime/package.json`、`src/App.tsx`、`src/project-store.ts`
+- 变化：`REQ-037` 的新多阶段设计任务改为当前聊天 Pi 前台持续执行，不再调用 `start_long_design` 交接 Temporal；进度与工具活动保持同一聊天，检查点折叠至任务详情。新增独立质量模型复核工具；本机 SQLite 按聊天/前台任务持久化质量检查点、EDA 写入意图及回执，关键写入必须先通过同阶段复核，中断后必须回读原 EDA 目标并禁止直接重复提交。用户停止、切换离开聊天或关闭应用会中止前台请求，未增加后台恢复调度。更新正式需求实施方向、登记 `DEC-035` 并刷新项目摘要。DS1214 在指定范围实现质量复核工具及策略；OpenCode 完成 SQLite、服务端接线、前端及整合。
+- 依据：用户在当前对话明确要求同一聊天中的 Pi 自然持续推进、任务不在后台执行，并授权引入 SQL；当前对话已生效“最高权限”，模型据此审批对 `REQ-037` 的实施及方向补充。Runtime 全量测试 109/109、Pi Runtime typecheck、前端生产构建通过；本次文件范围 `git diff --check` 通过。全工作区 `git diff --check` 仍报告既有未触碰的 `apps/pi-runtime/src/easyeda-schematic.ts:1195` 尾随空格。lint 无错误但报告警告。真实模型/EDA 写入与关闭应用后的桌面恢复尚未端到端验收。
+- 操作者：OpenCode；DS1214（`agent-policy.ts`、`agent-policy.test.ts`、`foreground-review.ts`、`foreground-review.test.ts`）
+
+### 2026-12-17 | CHANGE-206
+- 对象：`REQ-052`、`apps/pi-runtime/src/easyeda-schematic.ts`、`apps/pi-runtime/src/schematic-query.test.ts`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：新增并完成 `REQ-052` 代码实施状态。原理图写入改为最多 5 项有界顺序 CLI 批次；保留器件放置独立等待，加入逐操作目标/源码基线校验、连续回执验证、外部编辑冲突防护，以及超时和写后读回失败的 unknown/禁止重试保护。失败批次源码仅供诊断，不替换最后可信基线。定向测试 40/40、Runtime 全量 111/111、typecheck、生产构建和文件范围 diff-check 通过。真实 `111/P1` 实测三项写入 3.027 秒，逐项恢复合计 8.341 秒；独立回读确认哈希和网表恢复。最终异常路径的实图复验因 EDA 当前未打开工程待后续进行。
+- 依据：当前对话此前已生效“最高权限”，用户要求依据官方 CLI 绘图经验优化原理图写入；以已授权范围完成实现和项目记录。
+- 操作者：OpenCode
+
+### 2026-12-17 | CHANGE-207
+- 对象：`REQ-053`、`src/App.css`、`src/index.css`、`src/DesignMemory.css`、`src/assets/project-board.svg`、`.project/requirements.md`、`.project/project-state.md`
+- 变化：新增并完成 `REQ-053`。工作台和电路板插图改用石墨灰、蓝灰和冰蓝色。共用主按钮、选中态、焦点及状态色。生产构建和浏览器首页、设置页检查通过。
+- 依据：用户提出更换配色，沿用 `REQ-050` 的暗色工作台和窄窗使用场景。
+- 操作者：OpenCode
+
+### 2026-12-17 | CHANGE-208
+- 对象：新增 `REQ-054`（`.project/requirements.md`）；更新 `.project/project-state.md`；`src/App.tsx`、`src/App.css`
+- 变化：登记并开始实施设置页面导航与表单层级优化，涵盖五类设置、AI 服务分组、控件与操作层级，以及窄窗/宽屏适配；保持现有设置功能和数据行为。后续记录将补充实际修改文件与验证结果。
+- 依据：用户确认设置类别导航、表单层级与留白、已配置服务和长程模型分组及响应式可读性的需求范围；用户在当前对话明确说出“最高权限”，由模型审批需求与范围并直接实施，不获取状态锁。用户已有工作区改动予以保留。
+- 操作者：OpenCode
+
+### 2026-12-19 | CHANGE-209
+- 对象：新增 `REQ-055`（`.project/requirements.md`）；更新 `.project/project-state.md`；`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/agent-policy.test.ts`、`apps/pi-runtime/src/hardware-design-graph.test.ts`
+- 变化：大幅精简 `schematicDrawingGuide` 与 `boardxAgentPolicy`，只保留 Boardx 特定易错事实、必要底线和安全/真实性约束；按用户要求保留 10mil 小型电源模块参考坐标间距及相关调整原则；删除完整流程示例、模块内部布局示例、仿真参数微操作、Python 库清单、错误表达风格限制和重复规则。同步调整强绑定旧原文的测试断言。
+- 依据：用户确认“主策略 + 原理图指南”“大幅精简”，并要求只保留“不知道就会反复排错的内容和一些必要的”，单独要求保留具体坐标间距；用户随后在当前对话明确说出“最高权限”，由模型审批需求并直接实施，不登记授权或锁记录。已有工作区改动予以保留。Runtime 全量测试 112/112、typecheck、指定文件 `git diff --check` 通过。
+- 操作者：OpenCode
+
+### 2026-12-19 | CHANGE-210
+- 对象：新增 `REQ-056`（`.project/requirements.md`）；更新 `.project/project-state.md`；`src/App.tsx`、`src/App.css`、`src/easyeda-bridge.ts`、`apps/pi-runtime/src/easyeda-cli.ts`、`apps/pi-runtime/src/server.ts`
+- 变化：新增 `/api/easyeda/projects` 与 `listEasyedaWorkspaceProjects` 读取当前工作空间全部 EDA 工程（工作空间树优先，团队工程列表回退）；侧栏与空状态页新增可见“添加工程”入口和工程选择弹层，选择后自动创建同名 Boardx 项目与工作区并校验打开绑定工程，重复 UUID 复用已有项目，名称重复/读取或打开失败给出中文提示且不创建半成品项目；旧“关联当前嘉立创EDA工程”“在 Boardx 新建同名嘉立创EDA工程”入口保留代码但隐藏；未打开项目时显示当天活跃项目（本地日期）及默认折叠的全部项目，点击项目自动打开绑定 EDA 工程并保留不一致时未保存修改确认。前端构建、Pi Runtime typecheck、全量测试 112/112 通过；本机当前无嘉立创 EDA CLI 会话，真实 EDA 实测待进行。
+- 依据：用户确认工程管理需求细节并在当前对话明确说出“最高权限”，按 `DEC-029` 由模型自行审批需求与范围并直接实施；不登记授权或锁记录。已有工作区改动予以保留。
+- 操作者：OpenCode
+
+### 2026-12-20 | CHANGE-211
+- 对象：新增 `BUG-011`（`.project/bugs.md`）；更新 `.project/project-state.md`；`src/project-store.ts`、`src/App.tsx`
+- 变化：修复中止回复后工具活动残留 `running` 并永久显示“未完成”的问题。新增 `settleRunningActivities()`，在 `readProjects()` 与 `sendMessage()` 最终快照保存时将遗留 `running` 活动标记为 `failed`。前端 `npm run build` 与 `git diff --check` 通过；运行中的桌面端需刷新/重启前端生效。
+- 依据：用户只读诊断后明确要求“修复”；属 Bug 快速修复范围。
+- 操作者：OpenCode
+
+### 2026-12-20 | CHANGE-212
+- 对象：新增 `BUG-012`（`.project/bugs.md`）；更新 `.project/project-state.md`；`apps/pi-runtime/src/design-resources.ts`、`apps/pi-runtime/src/design-memory.test.ts`
+- 变化：修复带前导空白/BOM 的有效 PDF 规格书被资料缓存误拒的问题。`isPdf()` 跳过可选 UTF-8 BOM 与 PDF 规范允许的前导空白后识别 `%PDF-`，保留 32 MiB 上限、纯文本分支和错误提示；新增回归测试。Pi Runtime typecheck 与全量测试 113/113 通过；实际文件头 `  %PDF-1.5` 的 893022 字节立创附件经 `downloadPublicFile` 返回 200；未重启运行中的 Pi Runtime。镜像链接 HTTP 403 与本次修复无关。
+- 依据：用户明确要求“修复这个bug”；属 Bug 快速修复范围。
+- 操作者：OpenCode
+
+### 2026-12-23 | CHANGE-213
+- 对象：新增 `REQ-057`（`.project/requirements.md`）、`DEC-036`（`.project/decisions.md`）；更新 `.project/project-state.md`；新增 `schematic_layout.py`、`tests/test_schematic_layout.py`、`tests/__init__.py`、`schematic_layout_demo.svg`、`docs/schematic-layout-sdk.md`；同步 `src-tauri/resources/python/Lib/site-packages/boardx/schematic_layout.py` 与 `boardx/__init__.py`
+- 变化：交付 Python 标准库原理图相对布局与正交走线 SDK 首版，支持显式优先级约束、循环依赖检测、同名引脚消歧、模块组、四模式动态导线、`check()` 校验与 SVG 输出。回归测试 31/31 通过，示例 `demo().check()` 为 `ok=True`（0 errors / 0 warnings），`import boardx` 副本验证可运行。EDA 导出、自动避障与布线优化留待后续。
+- 依据：用户明确要求实现该 SDK、采用显式优先级与同名引脚消歧，并在当前对话授予“最高权限”，由模型审批需求并直接实施；不登记状态锁。
+- 操作者：OpenCode
+
+### 2026-12-23 | CHANGE-214
+- 对象：新增 `REQ-058`（`.project/requirements.md`）、`DEC-037`（`.project/decisions.md`）；更新 `.project/project-state.md`；新增/修改 `apps/pi-runtime/src/schematic-layout.ts`、`apps/pi-runtime/src/schematic-layout-python.ts`、`apps/pi-runtime/src/schematic-layout.test.ts`、`apps/pi-runtime/src/easyeda-schematic.ts`、`apps/pi-runtime/src/server.ts`、`apps/pi-runtime/package.json`
+- 变化：将原理图相对布局 SDK 接入 Pi Runtime：新增 `schematic_layout` 工具、真实 EDA 几何/引脚适配与旋转坐标保持、几何哈希和布局版本存储、受限内置 Python 执行、计划编译校验（拒绝非引脚/带偏移端点、缺少 UUID、镜像翻转）以及经 `schematic_write` 的分阶段移动/放置/回读引脚/重算正交 via/连接应用；`undo` 仅恢复布局版本。定向测试 6/6、Runtime typecheck 通过，全量 118/119（唯一失败为既有外部搜索测试）；本机无可用嘉立创 EDA CLI 会话，真实 EDA 端到端写入与保存待验收。
+- 依据：用户在当前对话要求实现该方向并明确说出“最高权限”，由模型审批需求并直接实施，不登记状态锁。
+- 操作者：OpenCode
+
+### 2026-12-23 | CHANGE-215
+- 对象：新增 `REQ-059`（`.project/requirements.md`）；更新 `.project/project-state.md`；修改 `src/App.tsx`、`apps/pi-runtime/src/agent-policy.ts`、`apps/pi-runtime/src/agent-policy.test.ts`、`apps/pi-runtime/src/server.ts`
+- 变化：按用户要求临时禁用设计记忆：移除活动栏“设计记忆”入口、组件视图分支与导入；移除系统提示词中的设计记忆提示块、Sleep 提示中的设计记忆引用及资源加载器 memory 参数；移除 `design_memory` 工具注册、会话记忆加载、聊天与任务提示词中的设计记忆摘要注入、工具标签和 PCB/原理图写入的记忆守卫/约束回读接线。保留 `DesignMemory.tsx`、设计记忆后端模块、`/api/design-memory` 接口与 `.boardx` 数据，未删除数据。
+- 依据：用户当前对话提出“先禁用设计记忆 等待我换方案 去除提示词和模型入口”，随后在当前对话明确说出“最高权限”，由模型审批需求并直接实施，不登记授权或状态锁。
+- 操作者：OpenCode
+
+### 2026-12-23 | CHANGE-216
+- 对象：新增 `BUG-013`（`.project/bugs.md`）；更新 `.project/project-state.md`；修改 `apps/pi-runtime/src/schematic-layout-python.ts`、`apps/pi-runtime/src/schematic-layout.ts`、`apps/pi-runtime/src/schematic-layout.test.ts`
+- 变化：修复 `schematic_layout` 受限执行器仅提供顶层 `add_existing`/`add_part`、未提供 `Layout` 方法且工具说明未明确语法导致调用报 `AttributeError` 的问题；为 `Layout` 增加兼容方法并委托原助手，明确工具提示与组件元数据错误信息中的两种调用形式，新增回归测试。定向测试 7/7、Runtime typecheck 通过；全量 Runtime 测试 119/120（唯一失败为既有外部搜索测试）。未重启运行中的 Pi Runtime，未操作真实 EDA。
+- 依据：用户报告该失败后明确回复“bug fix”；属 Bug 快速修复范围。
+- 操作者：OpenCode
+
+### 2026-12-26 | CHANGE-217
+- 对象：新增 `REQ-060`、`DEC-038`，更新 `.project/project-state.md`。
+- 变化：登记并实施 Boardx 包装原生 Schematic SDK 脚本执行；打包固定的上游 Python 包，接通 Agent 工具、工程/图页绑定及写入回执，进入真实 EDA 验收。
+- 依据：用户明确选择 Boardx 包装原生 SDK、允许编写可信 `.py` 且不隔离，并要求直接实施。
+- 操作者：OpenCode
+
+### 2026-12-26 | CHANGE-218
+- 对象：`REQ-060`（`.project/requirements.md`、`.project/project-state.md`）；Pi Runtime 的 SDK 工具、Python 执行器及原理图闭环。
+- 变化：代码接入完成。真实 EDA 测试图页 `P1` 通过 Boardx 工具创建脚本、布局并放置两只电阻、走线、回读网表和保存，落盘源码独立核对通过。错误工程和图页被拒绝。SDK 单测 81/81、Pi Runtime 123/123、Runtime 类型检查、前端构建与 `cargo check` 通过。新 CLI 会话未加载已关闭的工程，重新打开后的 EDA 网表验收仍待进行。
+- 依据：真实嘉立创 EDA Pro 4.1.140 工具回执、落盘源码核对和本地测试结果。
+- 操作者：OpenCode
+
+### 2026-12-26 | CHANGE-219
+- 对象：`REQ-060`（`.project/requirements.md`、`.project/project-state.md`）。
+- 变化：真实 EDA 验收进行中 -> 已完成。通过官方 CLI 新建可见会话并等待目标工程 `ready`，确认匹配 UUID 后用 SDK 回读 `P1` 的完整网表；`SDK_LINK` 精确对应 `R901.2` 和 `R902.1`，无缺失或意外连接。
+- 依据：关闭原测试会话后，来自重新加载工程的新会话的实际网表。
+- 操作者：OpenCode
+
+### 2026-12-26 | CHANGE-220
+- 对象：新增 `REQ-061`、`DEC-039`，更新 `.project/project-state.md`。
+- 变化：登记嘉立创 EDA 启动确认、离线工作及多个窗口切换联动的正式需求并开始实施。
+- 依据：用户明确要求在 EDA 未运行时询问是否启动，拒绝后进入离线模式，并要求多窗口识别和切换绑定。
+- 操作者：OpenCode
+
+### 2026-12-26 | CHANGE-221
+- 对象：`REQ-061`、`.project/project-state.md`、Windows 联动、状态栏与离线 EDA 入口。
+- 变化：实施中 -> 代码实施完成，待桌面实机验收。无可用窗口时仅在确认后启动；离线可访问绑定项目的本地内容并可重连；多窗口可选择与改绑。
+- 依据：前端构建和 Runtime 类型检查通过，Runtime 124/124、Rust 6/6；400px Playwright 模拟确认、离线切换项目、窗口改绑及窗口关闭提示，离线项目切换未调用 EDA 接口。
+- 操作者：OpenCode
+
+### 2026-12-26 | CHANGE-222
+- 对象：新增 `REQ-062`；更新 `.project/project-state.md`、Boardx 工程入口、Pi Runtime EDA 打开接口与 Windows 窗口联动。
+- 变化：新增并完成代码实施。点击工程自动打开目标；切换前检查已打开的工程及未保存文件，提示保存、不保存或取消。保存失败不切换，源窗口或文件变化需重新确认；校验目标 UUID 后激活项目，复用或联动对应的 EDA 窗口。真实 EDA 已验证读取列表、出现确认与复用目标；真实保存和冷启动打开待验收。桌面开发栈已更新并启动。
+- 依据：用户要求点击工程自动拉起工程，其他工程或未保存文件打开时提示是否先保存；前端构建、类型检查、Runtime 124/124、Rust 6/6 及定向模拟验证通过。
+- 操作者：OpenCode
+
+### 2026-12-26 | CHANGE-223
+- 对象：新增 `REQ-063`，更新 `.project/project-state.md`；Pi Runtime 的 `load_skills`、模型请求系统提示投影及首批两项技能。
+- 变化：Agent 可以按需加载 `web-search` 和 `schematic-sdk`，所选指引从下一次模型请求起在本轮生效，不写入聊天历史。主提示保留路由，旧原理图工具标明兼容用途。Pi Runtime 126/126、类型检查和差异检查通过。
+- 依据：用户要求动态选择加入提示词并明确指定搜索、SDK 技能；模拟模型适配器请求验证。
+- 操作者：OpenCode
+
+### 2026-12-26 | CHANGE-224
+- 对象：新增 `REQ-064`，更新 `.project/project-state.md`、`docs/architecture.md`、Agent 工作区指引及搜索、原理图 SDK 技能。
+- 变化：核实每项目独立工作区及实机写入，统一资料、脚本、产物和内部状态的目录约定；记录 PCB 后续的只读、少量直接写入和 SDK 脚本分工。既有文件保留原路径。定向测试 17/17、Runtime 类型检查和差异检查通过。
+- 依据：用户要求核实工作区并整理架构，以支持 PCB 后续接入 SDK。
+- 操作者：OpenCode
+
+### 2026-12-26 | CHANGE-225
+- 对象：新增 `REQ-065`、`docs/schematic-collaboration-requirements.md`；更新 `.project/requirements.md` 和 `.project/project-state.md`。
+- 变化：新增 → 已确认，完成需求整理；明确文件与画布读取规则、人工未保存内容保护、非活动页协作、共享约束、串行提交、核验恢复和 12 项验收场景。独立副本等后续方向单列；业务功能待实施。
+- 依据：用户要求先将原理图 SDK 接入、读取同步和人机多图页协作讨论合并为完整 Markdown 需求。保留已有单页读取及隔离工程实测的适用范围。
+- 操作者：OpenCode
+
+### 2026-12-26 | CHANGE-226
+- 对象：`REQ-065`、Pi Runtime 原理图查询与写入、Boardx 内置原理图 SDK 执行器及需求文档。
+- 变化：已确认 → 实施中。新增明确版本的保存版单页器件与引脚几何读取、可复用快照、SDK 活动页与草稿保护、指定网或整张原理图的精确网络成员核验；记录其他 EDA 文档的共用状态层和专用适配边界。
+- 依据：用户要求启动实施并询问扩展到其他文档。真实 `测试 / P1` 校验文件读取及快照复用；隔离工程验证 P1 草稿保留时底层 Source API 可写 P2。Boardx 非活动页写入与核验、跨页调度及恢复闭环仍待实施。
+- 验证：隔离工程通过真实 Boardx SDK 接口验证未激活页、跨出目标页以及人工草稿均拦截，干净活动页可成功写入并落盘。Runtime 全量测试 129/129；最后的写入保护调整通过定向测试 46/46 及类型检查。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-227
+- 对象：`REQ-065`、Pi Runtime、内置原理图 SDK 执行器、原理图历史与需求文档。
+- 变化：实施中 → 实施中，打通只读取源文件和按页后台新增器件、导线及文字；写入前校验版本和声明的依赖，串行执行，记录独立落盘和待核验状态。添加双网表验证、单批安全撤回和前端操作入口。遇未保存草稿而全工程同步可能触及其他页时延期核验。记录 12 项验收进展。
+- 验证：真实 `测试 / P1` 的 50 引脚、33 组导线文件和画布一致；隔离三页工程对 P2 的电阻和连接完成后台落盘和 Protel2/JLCEDA 核验；P3 单批撤回、脚本抛错后部分落盘和禁止重跑验证通过。Runtime 131/131、类型检查与前端构建通过；真实跨页漏接、自动资源分配及剩余限制见需求文档。
+- 依据：用户要求按所附 `docs/schematic-collaboration-requirements.md` 实施与验收。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-228
+
+- 对象：新增 `REQ-066`、`DEC-040` 和 `docs/pcb-sdk-design.md`；更新架构文档与项目摘要。
+- 变化：新增 → 设计交付完成。确定与原理图 SDK 对齐的命名、脚本候选与原生提交边界、两层板首个切片、接口、恢复流程及 PCB01–PCB10 验收场景。
+- 依据：用户要求命名对齐，并明确要求开始设计、自动执行本轮工作。
+- 验证：核对嘉立创 CLI 4.1.140 本机 API 说明，既有 PCB 和写入队列定向测试 10/10；未实现新产品功能或写入真实 PCB。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-229
+
+- 对象：`REQ-065`、Pi Runtime、内置 SDK 执行器、原理图历史与需求文档。
+- 变化：实施中 → 实施中。增加按页并行准备、保存计划和脚本版本，提交时串行并复核版本与声明的跨页依赖。原理图查询提供画布版本、草稿对比、按页失效和草稿状态下的切页保护。分别记录画布/网表核验和 DRC；执行器记录已确认的原生写入进度，结果未决时拦截重放。
+- 依据：继续按 `docs/schematic-collaboration-requirements.md` 的首版范围逐项实施及验收。
+- 验证：`测试 / P1` 保存版和画布比对为零差异；隔离工程验证准备时间重叠、图页写入串行、P1 草稿保护。P2 画布和双网表一致，原生 PNG 可读，DRC 为 0 错误/2 警告；P3 器件与导线撤回后其他页文件不变。独立取消试验追溯已落盘文字、拦截重放并安全撤回。Runtime 133/133、类型检查、前端构建、Python 语法与差异检查通过。回执和未验证场景见需求文档 §7.2。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-230
+
+- 对象：`REQ-066`、`docs/pcb-sdk-design.md`、项目摘要。
+- 变化：设计交付完成 → 保持设计交付完成，追加嘉立创隔离板阶段 A 证据，并细化磁盘自动同步、翻面坐标和命令组的适用边界。
+- 依据：用户要求继续 PCB SDK 工作，按首版规格的阶段 A 先验证原生 EDA 能力。
+- 验证：嘉立创 4.1.140 离线副本对照 50/50 个原理图引脚；器件移动、`+3V3` 四段走线、物理接触、零新增 DRC、独立落盘及重开一致。命令组回滚、通孔两层邻接在副本通过；原文件与用户会话保持一致，未接入产品功能。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-231
+
+- 对象：新增 `REQ-067`、内置 Python `pcb` 包与 `tests/test_pcb_sdk.py`，更新开发规格和项目摘要。
+- 变化：新增 → 离线切片完成。支持规范快照、隔离候选、分层几何与物理连通、SVG 和带范围摘要的可重放变更；不开放原生提交。
+- 依据：按用户要求继续阶段 A 之后的 PCB SDK 工作，采用 `DEC-040` 和开发规格的阶段 B。
+- 验证：Boardx 内置 Python 下 17 项 PCB 测试、系统 Python 全量 48 项测试、1,200 项独立直线距离对照均通过。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-232
+
+- 对象：新增 `REQ-068`、`pcb_inspect`、嘉立创 Python 投影及针对性测试；更新开发规格和项目摘要。
+- 变化：新增 → 只读快照已接入。采集当前活动 PCB 的原生观察，按内容摘要保存、核对旧版，部分几何投影到 `pcb`；覆盖缺失不放行写入。
+- 依据：用户要求继续 PCB SDK 工作；沿用 `DEC-040` 的快照、候选与原生提交边界。
+- 验证：真实隔离 PCB 双次采集、精确接点读取、关闭会话后缓存复读及文件/用户会话不变均已核对；Runtime 定向 30/30、类型检查、Python 全量 50/50。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-233
+
+- 对象：`REQ-065`、Boardx Pi 聊天、原理图读取工具及 SDK 技能指引。
+- 变化：实施中 → 实施中。真实模型联调发现保存版图形查询被误作版本入口，以及未指定工程的读取可能重复消歧。新增 `get_saved_revision`，把聊天工程绑定传给隐式 EDA 读取；磁盘基线沿用后台写入的无标记页判断，改进技能与工具指引。
+- 依据：用户要求通过真实 LLM 验证原理图协作工具能否从普通聊天自主调用并执行。
+- 验证：`gpt-6.2-sol` 通过 `/api/tasks/stream` 从页名自行定位、准备、串行后台写入并续聊核验。隔离工程 P2/P3 字符确已落盘，P1 未保存草稿和活动页保持；续聊验证 P2 和原生 PNG，P3 状态为待核验。Runtime 138/138、类型检查及前端构建通过。回执见需求文档 §7.3。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-234
+
+- 对象：新增 `REQ-069`、本地 `pcb_sdk_run`、内置 Python `boardx.pcb_sdk_runner` 和回归用例；更新规格与项目摘要。
+- 变化：新增 → 可信脚本本地入口与独立复验完成，支持缓存嘉立创观察和离线快照。Agent 自动执行和提交仍待验收。
+- 依据：用户要求继续 PCB SDK 工作；沿用 `DEC-040` 的候选/提交边界与 `REQ-068` 的只读快照。
+- 验证：实际命令通过两条离线候选、拒绝真实历史快照的不完整候选；新增 Runtime 4/4、类型检查、Python 50/50、内置 PCB 19/19。Runtime 141/142，现有 `python_run` 只读保护测试可独立复现失败。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-235
+
+- 对象：`REQ-060`、`REQ-065`、`BUG-014`、原理图后台撤回与实机测试。
+- 变化：保留需求状态，增加 `tests/schematic_sdk_live.mjs`；后台撤回后独立核对落盘，不因活动画布状态或首次文件采集不稳定而误报已恢复的图页，不重发撤回请求。
+- 依据：用户要求以可复跑用例实测原生原理图 SDK。
+- 验证：真实嘉立创 EDA Pro 4.1.140 上分批通过 6 个实机用例；Runtime 定向 50/50、类型检查、Python 布局 31/31。全量 Runtime 141/142，未通过的既有 `python_run` 只读保护用例本轮单测重跑通过。实机回执与复跑命令见需求文档 §7.4。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-236
+
+- 对象：新增 `REQ-070`，Agent PCB SDK 规划、嘉立创专项只读验证与 PCB 写入账本。
+- 变化：新增 → Agent 受限规划与宿主复验可用；真实板读回和旧工具迟到写入恢复可验证。`pcb_apply` 仍待接入。
+- 依据：用户要求继续完成 PCB SDK；遵循 `DEC-040`。
+- 验证：嘉立创隔离工程磁盘/画布一致、原理图 50/50、`+3V3` 四段连接、重复 DRC 42 项无新增，CLI 迟到写入防重并恢复。类型检查、Python 52/52、内置 PCB 21/21。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-237
+
+- 对象：新增 `REQ-071`（`.project/requirements.md`），更新 `.project/project-state.md`。
+- 变化：新增 → 已确认；等待 `执行REQ-071`。
+- 依据：用户明确要求聊天历史迁到独立本地存储、支持备份恢复和随项目迁移、支持 Markdown 导出，并报告重启后历史消失。
+- 排查：只读检查确认 WebView 的旧项目存储有键痕迹，Pi Runtime 仍有本地聊天文件；尚未确定用户缺失的会话及根因。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-238
+
+- 对象：`REQ-070`、Agent 受限 Python、候选计划 ID、PCB 只读/写入核对、隔离副本候选试验及规格记录。
+- 变化：实施中 → 实际只读和封闭副本候选提交完成；用户原工程候选提交与人工并发仍未验收。
+- 依据：用户要求继续完成 PCB SDK；仅在临时隔离副本验证原生落图，不把试验写入发往原目标工程。
+- 验证：候选计划重放、活动板保存版/网表/DRC/物理线链实测；临时副本器件移动和新路由均保存、关闭重开，DRC 新增 0，原工程和用户会话不变。Runtime 151/151、Python 52/52、内置 PCB 21/21、类型检查通过。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-239
+
+- 对象：`REQ-070`、Agent `pcb_sdk_run` 的隔离副本实测入口、`pcb-sdk` 技能及开发规格。
+- 变化：阶段 A 仅本地 CLI → Agent 也可从绑定工程获取文件夹路径，在经身份检查的独立 OFFLINE + headless 副本实测已记录计划；不向源 PCB 下发候选写入。
+- 依据：用户持续要求完整推进 PCB SDK；按 `DEC-040` 将不确定候选的真实 API 试验限定到新复制的离线工程。
+- 验证：通过已核验夹具工程路径调用 Agent 工具，实际创建、写入并重开嘉立创离线副本；50 个焊盘网络匹配，GND 端点连通，DRC 从 42 降至 41、0 新增；源文件与用户会话未变，试验会话已关闭。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-240
+- 对象：新增 `REQ-072`（`.project/requirements.md`）、新增 `DEC-041`（`.project/decisions.md`）、`AGENTS.md`、`.opencode/skills/implementation/SKILL.md`、`.agents/skills/implementation/SKILL.md`、`.project/project-state.md`
+- 变化：新增并完成 Agent 自动本地提交规则。获准写入任务完成且适用验证通过后，仅提交本任务由 Agent 产生且可可靠隔离的改动；不推送远程，排除既有用户/其他 Agent 改动；验证失败、任务未完成、无法安全隔离或提交失败时保留工作区并报告。
+- 依据：用户确认“自动本地提交”；随后在当前对话明确说出“最高权限”，由模型自行审批并直接实施。开始实施前工作区已有大量改动；本次只对规则文件和对应项目记录作定向修改，不纳入既有改动。
+- 验证：检查规则文本一致性、目标差异和 `git diff --check`；本次工作区已有改动不作为提交内容。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-241
+
+- 对象：`REQ-071`、Pi Runtime SQLite 会话存储、前端旧记录迁移、项目备份/导入和 Markdown 导出。
+- 变化：已确认 → 代码实施完成；桌面端迁移及备份往返验收待实测。
+- 依据：用户在当前对话明确授予“最高权限写入”，并询问 SQLite；采用独立 SQLite 数据库，保留仍可读取的旧 WebView 数据。
+- 验证：Pi Runtime 全量 153/153、类型检查、前端生产构建、Tauri `cargo check` 和 `git diff --check` 通过。当前工作区含大量本任务开始前的改动，未能安全隔离全部任务差异，未执行本地提交。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-242
+
+- 对象：`REQ-065`、`REQ-070`、内置 Agent 基础系统提示及模型请求测试。
+- 变化：能力和需求状态不变；根据会话实际注册的工具，向模型说明原理图 SDK 的多页读写／补验、PCB SDK 候选／副本试验、原板写入与不确定结果的恢复。原理图历史回执没有变更标记时不要求生成 Review。
+- 依据：用户指出当前系统提示仍是原有内容，要求与已接入的 SDK 能力对齐。
+- 验证：提示与技能定向测试 9/9，覆盖实际发送给模型的 system 消息、按需技能注入及会话续开后工具限制；Runtime 全量 153/153、类型检查和差异检查通过。提示拼装及测试依赖现有未提交的 SDK 与会话改动，未单独提交。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-243
+
+- 对象：新增 `REQ-073`（`.project/requirements.md`）与 `DEC-042`（`.project/decisions.md`），更新 `.project/project-state.md`。
+- 变化：登记已确认的首版本地 PDF 精确查找与局部看图需求，等待 `执行REQ-073`。
+- 依据：用户提供 ADAS1000 Rev. D 手册用于实测，并对批量精确查找、复用文档、直接局部渲染的首版建议回复“执行”。本轮未启动业务代码实施。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-244
+
+- 对象：`REQ-070`、PCB 隔离原生试验、嘉立创就绪探测和直接写入目标拦截。
+- 变化：隔离副本验证增加原生网络线宽规则与命令组；先核对再提交、保存和重开，检测到新增问题且原生修改已返回时撤回并核对画布和磁盘。改用分次读回，不重复发送不明确的打开标签或原生命令。
+- 依据：用户要求继续完成 PCB SDK；实机 1 mil 走线未被夹具的详细 DRC 单独报告，需读取适用线宽规则。
+- 验证：1 mil 在写前被 5 mil 下限拒绝；10 mil 的 GND 路线及器件移动实际提交、重开一致，DRC 42→41、0 新增；独立负例触发原生 DRC，撤回后副本 PCB 哈希回到基线。另实测同会话两个 CLI 客户端的操作被同一组一起撤回，证实不能用于隔离用户活动板提交。PCB 定向 28/28、目标类型检查和 Python 52/52 通过；全量 Runtime 153/154，唯一失败为并行 PDF 改动所涉的文本提取用例。用户工程和会话未变。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-245
+
+- 对象：`REQ-073`、`DEC-042`、`DEC-043`、项目摘要、Pi Runtime PDF 工具与 Tauri Windows 资源。
+- 变化：已确认 → 代码实施及运行时验收完成；原生 PDFium 替换 unpdf，普通聊天接入批量精确查阅及图片回退，保留原资料接口并版本化索引。
+- 依据：用户明确要求更换为 PDFium。
+- 验证：ADAS1000 79 页实测，三张图片在本地模拟模型请求与聊天预览逐字节一致；Runtime 全量 155/155、类型检查、Tauri `cargo check --offline` 通过。未重启运行中的桌面实例或实测安装包；聊天与资源接线依赖工作区未提交的项目改动，未单独提交。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-246
+
+- 对象：`REQ-068`、`REQ-070`、Python PCB 铜形投影、旧计划复验和隔离试验。
+- 变化：顶层 SMD 增加 `OVAL` 圆端铜形的精确查询、预览及几何核对；影响到的旧 `planId` 仍可按原投影复验，原生试验须基于新版投影重新规划。
+- 依据：用户要求继续 PCB SDK；实机快照含 16 个原先未投影的 U2 焊盘。
+- 验证：同一缓存投影 23→39/50，Python 拦截与 U2.16 的跨网接触；更新计划后嘉立创离线副本命令组提交成功，GND 端点实际连通、DRC 42→41 无新增、保存版和重开一致。源文件和用户会话不变。项目 Python 54/54、内置 PCB 23/23、PCB 定向 Runtime 28/28、类型检查通过；全量 Runtime 限制并发重跑 155/155。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-247
+
+- 对象：`REQ-070`、嘉立创普通通孔保存版核对及 PCB09 原生验收证据。
+- 变化：`pcb_inspect {compareSaved: true}` 对照普通通孔的 ID、网络、中心、孔径、外径和锁定，报告变更、缺失和未覆盖类型。SDK 仍不生成通孔写入候选。
+- 依据：用户要求继续 PCB SDK；补齐两层样板普通通孔的原生持久化证据。
+- 验证：离线副本原生提交 `+3V3` 15/30 mil 过孔与两面走线；保存文件存在 `VIA/NORMAL`，重开后相同过孔和两层邻接仍存在，DRC 42 项、0 新增；源和用户会话未变。保存版实测 1/1 匹配，仅在内存修改观察孔径即可检出对应差异、板文件哈希不变。PCB 定向 29/29、全量 Runtime 156/156、类型检查通过。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-248
+
+- 对象：`REQ-070`、PCB 只读连通核对、写入历史回执。
+- 变化：两层板支持从顶/底层直线经普通通孔追踪同网互相可核对的邻接，返回有序 `path`、`lineIds`、`viaIds`。找不到原会话时明确返回 `original_session_unavailable`，保留账本原记录和写入保护。
+- 依据：用户要求继续 PCB SDK；完成双层实际铜路径核对，并明确原会话丢失的恢复边界。
+- 验证：真实嘉立创副本检出 5 段线及 1 个通孔；只在测试副本移除通孔后，两端仍各自接触同网走线，结果为 `unknown`。源文件和用户会话未改动。真实 CLI 会话列表接入内存账本验证缺失原会话时保留记录、拒绝新写入；测试覆盖单向邻接、盲孔、多层板以及原会话缺失后不重发。Runtime 156/156、类型检查通过。
+- 未验收：真实写入后丢失回执并关闭原会话的完整试验，两次都在副本就绪或原生 CLI 调用阶段中断；未取得提交证据，复查副本板字节未变、无遗留试验会话。仍不能将磁盘状态用于自动解除未知写入。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-249
+
+- 对象：`REQ-073`、Agent 系统提示词、网页搜索技能及受限设计任务的工具选择。
+- 变化：优先使用 `pdf` 查阅用户指定或项目已有的本地 PDF，提示精确无命中时看候选页、图表和公式核对原图。允许选型、原理图、仿真及 PCB 阶段访问只读 PDF；OpenAI Responses 的 `pdf` 声明保留各操作的可选参数。
+- 依据：用户要求检查 Agent 提示词并授权落实本地 PDF 优先策略。
+- 验证：提示词与阶段工具定向测试 19/19、Runtime 类型检查通过；本地模拟 Responses 请求确认提示词与工具声明仅在 `pdf` 可用时发送。依赖工作区未提交的 PDF 与会话改动，未单独提交。
+- 操作者：OpenCode
+
 ### 2026-12-27 | CHANGE-250
 
 - 对象：`REQ-074`、`DEC-044`、`.project/requirements.md`、`.project/decisions.md`、`.project/project-state.md`。
@@ -1113,11 +1570,27 @@
 - 依据：用户查看整页草图后明确同意，包含统一侧栏、会话搜索与分组、会话菜单和连续工具调用折叠。
 - 操作者：OpenCode
 
+### 2026-12-27 | CHANGE-251
+
+- 对象：`REQ-073`、Agent 内置提示词。
+- 变化：补充真实模型自主选择 `pdf`、精确查找后看图及页码引用的实测记录；提示已知范围时用 `from/to` 限定搜索页码。
+- 依据：用户要求继续核验 Agent 的 PDF 调用策略。
+- 验证：隔离会话里 `gpt-6.2-sol` 对未点名工具的自然语言请求主动执行两次 `pdf search` 和两次 `pdf view`，第三次模型请求含两张 PNG；答案正确引用第 15 页引脚表和第 3 页功能框图。定向测试 19/19、类型检查通过；全量运行在内置 Python 只读断言失败，单独复跑同样失败。未重启桌面实例，未单独提交。
+- 操作者：OpenCode
+
 ### 2026-12-27 | CHANGE-252
 
 - 对象：`REQ-074`、`LOCK-026`、项目摘要。
 - 变化：已确认 → 实施中，获取聊天页重构实施锁。
 - 依据：用户发出 `执行REQ-074`。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-253
+
+- 对象：`REQ-070`、两层板离线通孔候选与嘉立创历史观察投影。
+- 变化：Python 新增 `draft.through_via`、`placeThroughVia` 变更和保留内孔的两层铜连通；核对两层范围、孔径、环宽、钻孔间距及异网铜间距。旧协议继续读取；原生通孔投影变化时，旧计划只允许按原投影复验。
+- 依据：用户要求继续 PCB SDK；将前序原生通孔核验证据接入候选设计。
+- 验证：本地 CLI 独立通过两段走线和 0.30/0.60 mm 镀通孔候选；真实嘉立创缓存中的重叠钻孔被 Agent 规划和脚本无关重放拦截。项目 Python 57/57、内置 PCB 26/26、PCB 专项 29/29、Runtime 串行重跑 157/157、类型检查通过。并行全量一次在既有 `python_run` 运行时只读用例失败，单测及串行全量复跑通过。通孔候选不进入原生写入。
 - 操作者：OpenCode
 
 ### 2026-12-27 | CHANGE-254
@@ -1140,4 +1613,51 @@
 - 对象：`REQ-074`、聊天工作台前端及其共享类型。
 - 变化：解除 `CHANGE-255` 所述提交阻碍。使用重构前的 `App.tsx` 快照，将已有前端依赖单独保存为 `593efe2`；重构、测试及对应的项目记录另行提交。排除 Pi Runtime、Rust 和无关工作区改动。
 - 依据：用户要求本地提交并明确选择“连同前端依赖提交”。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-257
+
+- 对象：`REQ-070`、嘉立创普通通孔候选的隔离原生试验。
+- 变化：两层板候选可在隔离副本创建普通通孔及走线。写前核验网络尺寸范围和孔间距，写后独立核验新增过孔几何、实际跨层路径、DRC、保存版与重开路径。
+- 依据：用户要求继续完成 PCB SDK，落实前序离线 `placeThroughVia` 到实际副本。
+- 验证：实机 Agent 工具返回 `verified_on_copy`：GND 路径顶层→通孔→底层→通孔→顶层，保存版通孔 2/2，重开一致，DRC 42→41 且 0 新增。5 mil 钻孔写前拒绝；顶层捷径负例撤回，副本 PCB 字节回到基线；源文件及用户会话未变。Runtime 串行复跑 158/158、PCB 专项 30/30、类型检查通过。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-258
+
+- 对象：`REQ-070`、嘉立创命令组的生产独占编辑验收。
+- 变化：单次原生调用内的命令组未通过独占编辑验收；确认活动原板 `pcb_apply` 保持未注册。
+- 依据：用户要求在隔离 `.eprj3` 上让第二个客户端尝试并发编辑，并据此决定是否开放原板提交。
+- 验证：A 在一次 CLI 调用内开组并移动 C1，B 的独立 CLI 进程在 A 提交或回滚之前完成 R1 移动。提交后画布与磁盘同时含两次编辑；撤销已提交命令组与直接回滚均恢复两器件到基线。恢复后的副本重开一致，源工程哈希及用户会话未变，拥有的试验会话均已关闭。未执行原会话丢失恢复验收。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-259
+
+- 对象：`REQ-070`、PCB 写入回执丢失与原会话关闭的实机验收。
+- 变化：完成实际落盘但原会话及其回执不可用时的保护验证；不改变业务实现或解除写入保护。
+- 依据：用户要求在新的隔离 `.eprj3` 中写入、截留成功回执、关闭原会话，再重开工程和 SQLite 核对待核对状态与防重发。
+- 验证：`pcb_operations` 在嘉立创副本将 C1 的 X 从 628 改为 629 mil 后成功保存。试验驱动截留成功回执，关闭原会话及账本；新会话磁盘与画布匹配，原操作仍为 `reconcile_required`，`pcb_history/reconcile` 返回 `original_session_unavailable`。原 ID 重试只返回待核对回执，新操作被拦截；原生写入总计 1 次，源文件和用户会话未变。相关 Runtime 定向测试 3/3 通过。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-260
+
+- 对象：新增 `REQ-075`（`.project/requirements.md`）、新增 `DEC-046`（`.project/decisions.md`）、`.project/project-state.md`；Boardx 第一方源文件与根目录许可证
+- 变化：新增并开始实施 AGPL-3.0-only 及来源保护附加条款；保留 Apache-2.0 扩展和随附第三方材料各自的许可边界。
+- 依据：用户同意 AGPL-3.0-only 和 §7(b)/§7(c) 来源署名与衍生版本标识方向，并要求应用许可证。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-261
+
+- 对象：`REQ-075`、`DEC-046`、项目摘要、根目录许可证及说明、第一方源码、包元数据、Tauri 资源配置。
+- 变化：实施中 → 已完成。加入原版 AGPL 正文与单独的第 7 条来源保护条款；在适用源码中标记并同步清单和 Tauri 资源。已独立授权的组件保持原许可，未向随包的 `schematic` 上游代码授予 Boardx 许可。
+- 依据：用户要求应用许可证。
+- 验证：GNU 正文逐字节一致；核对 152 个文件去除新增声明后与工作区原内容一致；前端构建、Pi Runtime 类型检查、聊天测试 7/7、Tauri 离线 `cargo check` 通过，并检查 Tauri 构建输出的两份许可文件。未发布。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-261
+
+- 对象：新增 `REQ-076`、`DEC-047`（`.project/requirements.md`、`.project/decisions.md`）、`scripts/daily-github-push.ps1`、Windows 计划任务 `Boardx-DailyGitHubPush`、`.gitignore`、项目摘要，以及本次整库提交。
+- 变化：新增每日 GitHub 自动推送任务（每日 23:30 检查并推送 `main` 到 `origin/main`），不修改 `AGENTS.md`；首次提交并推送当前工作区改动。
+- 依据：用户在当前对话明确说出“最高权限”，同意创建定时任务并说“先提交一次”；由模型决定采用 Windows 计划任务。
+- 验证：计划任务已注册；脚本首次实跑完成推送；`git status` 与推送结果已核对。
 - 操作者：OpenCode

@@ -1,4 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
@@ -51,7 +55,7 @@ import { createProject, createSession, hasBoundEdaProject, isBoardxProjectRecord
 import { WorkflowQuestionForm } from './WorkflowQuestionForm'
 import { EdaWindowLink, offlineEdaMessage, useEdaWindowLink } from './EdaWindowLink'
 import { BoardxMark, CopyReply, MoreActions, ReplyText, SessionList } from './ChatControls'
-import { displayTimeline } from './chat-display'
+import { displayTimeline, toolLabel } from './chat-display'
 import './ChatWorkspace.css'
 type CommandRequest = { id: string; program: string; args: string[]; cwd: string; workspacePath: string; timeoutMs: number; createdAt: number }
 type CommandExecutionResult = { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }
@@ -218,6 +222,9 @@ function App() {
   const resolvingCommandRef = useRef(false)
   const initialProjectOpenedRef = useRef(false)
   const chatMessagesRef = useRef<HTMLDivElement>(null)
+  const turnsRef = useRef<HTMLDivElement>(null)
+  const followLatest = useRef(true)
+  const lastScrollTop = useRef(0)
   const [readingHistory, setReadingHistory] = useState(false)
   const joinedProjects = projects.filter(isProjectJoined)
   const unjoinedProjects = projects.filter((project) => !isProjectJoined(project))
@@ -347,16 +354,11 @@ function App() {
     </section>
   }
 
-  function sheetResults(activities?: ToolActivity[]) {
-    if (!activities) return null
-    const receipts = new Map(activities.flatMap(a => a.sheetReceipt ? [[a.sheetReceipt.id, a.sheetReceipt] as const] : []))
-    const writes = [...receipts.values()]
-    const saved = writes.filter(r => r.saved && r.verified).length
+  function sheetResults(activity: ToolActivity, receipts: Map<string, SheetReceipt>) {
+    const { sheetReview: group, sheetError, sheetReceipt: write } = activity
     return <>
-      {activities.map(({ id, sheetReview: group, sheetError }) => {
-        if (sheetError) return <div className="sheet-warning" key={id}>原理图写入失败 · {sheetError}</div>
-        if (!group) return null
-        return <details className="sheet-receipt" key={id}>
+      {sheetError && <div className="sheet-warning">原理图写入失败 · {sheetError}</div>}
+      {group && <details className="sheet-receipt">
           <summary>Review · {group.title} · {group.sheetName} · {group.items.length} 项</summary>
           <div className="sheet-actions">{group.items.map(item => {
             const receipt = receipts.get(item.receiptId)
@@ -365,13 +367,13 @@ function App() {
               <i />定位 · {{ added: '新增', removed: '删除', changed: '修改' }[item.kind]} {item.label}
             </button>
           })}</div>
-        </details>
-      })}
-      {writes.length > 0 && <details className="sheet-receipt">
-        <summary className={saved === writes.length ? 'sheet-success' : 'sheet-warning'}>原理图写入 · {saved}/{writes.length} 批核验通过并保存 · 查看或撤回</summary>
-        {writes.map(r => receiptCard(r))}
+        </details>}
+      {write && <details className="sheet-receipt">
+        <summary className={write.saved && write.verified && !write.warning ? 'sheet-success' : 'sheet-warning'}>
+          {write.sheetName} · {write.reverted ? '已撤回' : receiptStatus(write)}{write.warning && ` · ${write.warning}`} · 查看详情
+        </summary>
+        {receiptCard(write)}
       </details>}
-      {writes.filter(r => r.warning || !r.saved || !r.verified).map(r => <div key={r.id} className="sheet-warning">{r.sheetName} · {receiptStatus(r)} {r.warning}</div>)}
     </>
   }
 
@@ -413,8 +415,12 @@ function App() {
   }, [projects, activeProject?.id, activeSession?.id, projectStoreReady])
 
   function showLatestMessage() {
+    followLatest.current = true
     const messages = chatMessagesRef.current
-    if (messages) messages.scrollTop = messages.scrollHeight
+    if (messages) {
+      messages.scrollTop = messages.scrollHeight
+      lastScrollTop.current = messages.scrollTop
+    }
     setReadingHistory(false)
   }
 
@@ -426,17 +432,17 @@ function App() {
 
   useLayoutEffect(() => {
     const messages = chatMessagesRef.current
-    if (!messages || !latestTurnId || readingHistory) return
-    // Keep the latest reply in view as the composer grows or the window is resized.
-    const observer = new ResizeObserver(() => { messages.scrollTop = messages.scrollHeight })
+    const turns = turnsRef.current
+    if (!messages || !turns || !latestTurnId) return
+    // Both the viewport and its content can resize without a new stream event.
+    const observer = new ResizeObserver(() => {
+      if (followLatest.current || messages.scrollHeight - messages.clientHeight - messages.scrollTop <= 2) showLatestMessage()
+      else setReadingHistory(true)
+    })
     observer.observe(messages)
+    observer.observe(turns)
     return () => observer.disconnect()
-  }, [chatVisible, latestTurnId, readingHistory])
-
-  useLayoutEffect(() => {
-    const messages = chatMessagesRef.current
-    if (messages && !readingHistory) messages.scrollTop = messages.scrollHeight
-  }, [readingHistory, liveReply?.text, liveReply?.timeline.length, liveReply?.activities.length, runs.length])
+  }, [chatVisible, latestTurnId])
 
   useEffect(() => {
     if (!activeProject || initialProjectOpenedRef.current || edaMode === 'checking') return
@@ -1848,9 +1854,16 @@ function App() {
             </section>}
 
             <div className="chat-viewport">
-            <div className="chat-messages" ref={chatMessagesRef} aria-live="polite" onScroll={({ currentTarget }) => {
+            <div className="chat-messages" ref={chatMessagesRef} aria-live="polite" onClickCapture={event => {
+              // Inspecting details is intentional reading, not automatic stream growth.
+              if ((event.target as Element).closest('summary, .tool-batch-toggle, .chat-tool-view-switch')) followLatest.current = false
+            }} onScroll={({ currentTarget }) => {
               const remaining = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight
-              setReadingHistory(Boolean(latestTurnId) && remaining > 24)
+              // A queued scroll from our own last write may arrive after an image has grown.
+              if (remaining <= 8) followLatest.current = true
+              else if (currentTarget.scrollTop < lastScrollTop.current) followLatest.current = false
+              lastScrollTop.current = currentTarget.scrollTop
+              setReadingHistory(Boolean(latestTurnId) && !followLatest.current)
             }}>
               {!activeSession && <div className="chat-empty-state"><FileText size={25} /><h2>先创建一个会话</h2><p>会话会保存在当前项目中。</p><button className="new-project-button" onClick={addSession}><Plus size={14} />新建会话</button></div>}
               {activeSession && runs.length === 0 && !liveReply && <div className="chat-empty-state">
@@ -1865,16 +1878,18 @@ function App() {
                   </button>)}
                 </div>
               </div>}
-              {[...runs].filter((run) => run.id !== liveReply?.id).reverse().map((run) => <article className="chat-exchange" id={`exchange-${run.id}`} tabIndex={-1} key={run.id}>
+              <div className="chat-turns" ref={turnsRef}>
+              {[...runs].reverse().map((run) => {
+                const streaming = run.id === liveReply?.id ? liveReply : null
+                return <article className="chat-exchange" id={`exchange-${run.id}`} tabIndex={-1} key={run.id}>
                 {run.sourceReplyId ? <div className="chat-reply-status">长程设计 · {workflowStatusLabel(run.status ?? 'running')}</div> : <div className="chat-user-message">{run.prompt}</div>}
                 <div className="chat-assistant-message">
-                  <div className="chat-assistant-heading"><BoardxMark /><strong>Boardx</strong>{run.status === 'stopped' && <span className="chat-reply-status">已停止</span>}{run.status === 'failed' && <span className="chat-reply-status failed"><CircleAlert size={14} />回复失败</span>}{run.status === 'interrupted' && <span className="chat-reply-status">前台任务已中断</span>}<time>{run.time}</time></div>
-                  {run.timeline?.length ? <ToolTimeline timeline={run.timeline} activities={run.activities ?? []} /> : <>
-                    <ReplyText text={run.result} />
-                    {!!run.activities?.length && <ToolTimeline timeline={run.activities.map(call => ({ type: 'activity', activityId: call.id }))} activities={run.activities} />}
-                  </>}
+                  <div className="chat-assistant-heading"><BoardxMark /><strong>Boardx</strong>{run.status === 'stopped' && <span className="chat-reply-status">已停止</span>}{run.status === 'failed' && <span className="chat-reply-status failed"><CircleAlert size={14} />回复失败</span>}{run.status === 'interrupted' && <span className="chat-reply-status">前台任务已中断</span>}{streaming ? <span className="chat-thinking"><i />{replyStatus}</span> : <time>{run.time}</time>}</div>
+                  {streaming && researchVerification && <div className="chat-login-prompt" role="status"><strong>{researchVerification.service} 搜索验证</strong><p>{researchVerification.query}。请在弹出的内置浏览器中完成验证，最多等待 60 秒。验证通过后会继续当前搜索，超时后自动尝试下一来源。</p></div>}
+                  {!streaming && !run.timeline?.length && <ReplyText text={run.result} />}
+                  <ToolTimeline timeline={streaming?.timeline ?? run.timeline ?? []} activities={streaming?.activities ?? run.activities ?? []} live={!!streaming} renderSheet={sheetResults} />
+                  {streaming && lcscLoginMessage && <div className="chat-login-prompt" role="status"><strong>请登录立创商城</strong><p>{lcscLoginMessage}当前任务会在登录后继续。</p><div><button className="text-button" disabled={lcscLoginBusy} onClick={() => void openLcscLogin()}>{lcscLoginBusy ? '正在打开…' : '打开登录页面'}</button><button className="new-project-button" disabled={lcscLoginBusy} onClick={() => void resumeLcscTask()}>{lcscLoginBusy ? '请稍候…' : '我已登录，继续'}</button></div></div>}
                   {run.status === 'interrupted' && <div className="chat-reply-status">发送“继续”可接着做。涉及未确认的写入时会先回读 EDA。</div>}
-                  {sheetResults(run.activities)}
                   {run.mode === 'temporal' && run.timeline?.length && ['failed', 'stage_blocked', 'completed', 'awaiting_approval'].includes(run.status ?? '') ? <ReplyText text={run.result} /> : null}
                   {run.mode === 'temporal' && run.status === 'awaiting_user' && run.question && <WorkflowQuestionForm
                     key={run.question.id}
@@ -1911,19 +1926,10 @@ function App() {
                       {run.mode === 'temporal' && run.status === 'awaiting_approval' && <button className="approve-design-button" onClick={() => void approveWorkflow(run)}><Check size={13} />批准设计结果</button>}
                     </div>
                   </details>}
-                  <CopyReply run={run} />
+                  {!streaming && <CopyReply run={run} />}
                 </div>
-              </article>)}
-              {liveReply && <article className="chat-exchange">
-                <div className="chat-user-message">{liveReply.prompt}</div>
-                <div className="chat-assistant-message">
-                  <div className="chat-assistant-heading"><BoardxMark /><strong>Boardx</strong><span className="chat-thinking"><i />{replyStatus}</span></div>
-                  {researchVerification && <div className="chat-login-prompt" role="status"><strong>{researchVerification.service} 搜索验证</strong><p>{researchVerification.query}。请在弹出的内置浏览器中完成验证，最多等待 60 秒。验证通过后会继续当前搜索，超时后自动尝试下一来源。</p></div>}
-                  {liveReply.timeline.length > 0 && <ToolTimeline timeline={liveReply.timeline} activities={liveReply.activities} live />}
-                  {sheetResults(liveReply.activities)}
-                  {lcscLoginMessage && <div className="chat-login-prompt" role="status"><strong>请登录立创商城</strong><p>{lcscLoginMessage}当前任务会在登录后继续。</p><div><button className="text-button" disabled={lcscLoginBusy} onClick={() => void openLcscLogin()}>{lcscLoginBusy ? '正在打开…' : '打开登录页面'}</button><button className="new-project-button" disabled={lcscLoginBusy} onClick={() => void resumeLcscTask()}>{lcscLoginBusy ? '请稍候…' : '我已登录，继续'}</button></div></div>}
-                </div>
-              </article>}
+              </article>})}
+              </div>
             </div>
             {readingHistory && <button className="chat-latest" type="button" onClick={showLatestMessage}><ArrowDown size={14} />回到最新</button>}
             </div>
@@ -2180,23 +2186,45 @@ async function consumeTaskStream(response: Response, onEvent: (event: TaskStream
   return result
 }
 
-function ToolActivityList({ activities, live }: { activities: ToolActivity[]; live: boolean }) {
-  const [expanded, setExpanded] = useState(false)
-  if (activities.length === 1) return <div className="chat-tool-list"><ToolActivityCard activity={activities[0]} live={live} /></div>
-  const timed = activities.every(call => call.durationMs !== undefined)
-  return <details className="tool-batch" onToggle={event => setExpanded(event.currentTarget.open)}>
-    <summary><Check size={15} />已完成 {activities.length} 次工具调用
-      {timed && <span title="各次工具耗时之和">累计 {formatDuration(activities.reduce((sum, call) => sum + (call.durationMs ?? 0), 0))}</span>}
-      <ChevronDown size={14} />
-    </summary>
-    {expanded && <div className="chat-tool-list" aria-label="工具调用记录">
-      {activities.map(activity => <ToolActivityCard activity={activity} live={live} key={activity.id} />)}
-    </div>}
-  </details>
+type ToolContext = {
+  live: boolean
+  receipts: Map<string, SheetReceipt>
+  renderSheet: (call: ToolActivity, receipts: Map<string, SheetReceipt>) => ReactNode
 }
 
-function ToolTimeline({ timeline, activities, live = false }: { timeline: ChatTimelineItem[]; activities: ToolActivity[]; live?: boolean }) {
+function ToolActivityList({ activities, live, receipts, renderSheet }: ToolContext & { activities: ToolActivity[] }) {
+  const [expanded, setExpanded] = useState(false)
+  const running = activities.filter(call => call.status === 'running')
+  const failed = activities.filter(call => call.status === 'failed').length
+  const latest = running.at(-1) ?? activities[activities.length - 1]
+  const timed = !running.length && activities.every(call => call.durationMs !== undefined)
+  const total = activities.reduce((sum, call) => sum + (call.durationMs ?? 0), 0)
+  return <section className="tool-batch" aria-label="工具调用记录">
+    <button className="tool-batch-toggle" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      {running.length ? <span className="chat-tool-status running" /> : failed ? <CircleAlert className="batch-warning" size={15} /> : <Check size={15} />}
+      <strong>工具调用 · {activities.length}</strong>
+      {running.length > 0 && <span className="batch-active">{running.length} 项{toolStatusLabel('running', live)}</span>}
+      {failed > 0 && <span className="batch-warning">{failed} 项失败</span>}
+      {timed && <span className="batch-duration" title="各次工具耗时之和">累计 {formatDuration(total)}</span>}
+      <ChevronDown size={14} />
+    </button>
+    <div className="chat-tool-list">
+      {activities.map(activity => {
+        const important = activity.status === 'failed' || activity.pcbNotice || activity.sheetError || activity.sheetReceipt || activity.sheetReview
+        if (!expanded && !important && activity !== latest && activity.status !== 'running') return null
+        return <div key={activity.id} className="tool-entry">
+          <ToolActivityCard activity={activity} live={live} />
+          {important && renderSheet(activity, receipts)}
+        </div>
+      })}
+    </div>
+  </section>
+}
+
+function ToolTimeline({ timeline, activities, live, renderSheet }: Omit<ToolContext, 'receipts'> & { timeline: ChatTimelineItem[]; activities: ToolActivity[] }) {
   const items = displayTimeline(timeline, activities)
+  if (!items.length) return null
+  const receipts = new Map(activities.flatMap(a => a.sheetReceipt ? [[a.sheetReceipt.id, a.sheetReceipt] as const] : []))
   return <div className="chat-timeline" aria-label="助手回复、工具调用和图片">
     {items.map((item, index) => {
       if (item.type === 'text') {
@@ -2204,16 +2232,17 @@ function ToolTimeline({ timeline, activities, live = false }: { timeline: ChatTi
       }
       if (item.type === 'user') return <div className="chat-user-message chat-inserted-message" key={`user-${index}`}>{item.content}</div>
       if (item.type === 'question_answer') return <QuestionAnswerSummary key={item.questionId} result={item.result} />
-      if (item.type === 'image') {
-        const activity = activities.find(call => call.id === item.activityId)
-        return <ChatImagePreview key={`image-${index}`} imageId={item.imageId} source={activity?.name} />
-      }
-      return <ToolActivityList key={`activity-${item.calls[0].id}`} activities={item.calls} live={live} />
+      if (item.type === 'images') return <div className="tool-images" key={`images-${index}`} aria-label="发送给 AI 的图片">
+        {item.images.map((image, i) => <ChatImagePreview key={image.imageId ?? i} imageId={image.imageId}
+          source={image.source ? toolLabel(image.source) : undefined} />)}
+      </div>
+      return <ToolActivityList key={item.calls[0].id} activities={item.calls} live={live} receipts={receipts} renderSheet={renderSheet} />
     })}
   </div>
 }
 
 function ChatImagePreview({ imageId, source }: { imageId?: string; source?: string }) {
+  const viewer = useRef<HTMLDialogElement>(null)
   const [preview, setPreview] = useState<{ id: string; url?: string }>()
   const [failedUrl, setFailedUrl] = useState<string>()
 
@@ -2237,9 +2266,17 @@ function ChatImagePreview({ imageId, source }: { imageId?: string; source?: stri
   const label = source ? `发送给 AI 的图片 · ${source}` : '发送给 AI 的图片'
   const current = preview?.id === imageId ? preview : undefined
   return <figure className="chat-image">
-    <figcaption>{label}</figcaption>
+    <figcaption title={label}>{source ?? label}</figcaption>
     {current?.url && current.url !== failedUrl
-      ? <img src={current.url} alt={label} onError={() => setFailedUrl(current.url)} />
+      ? <>
+        <button type="button" className="image-thumbnail" title={`放大 · ${label}`} onClick={() => viewer.current?.showModal()}>
+          <img src={current.url} alt={label} onError={() => setFailedUrl(current.url)} />
+        </button>
+        <dialog ref={viewer} className="sheet-preview" aria-label={label}>
+          <header>{label}<button type="button" aria-label="关闭预览" onClick={() => viewer.current?.close()}><X size={18} /></button></header>
+          <img src={current.url} alt={label} />
+        </dialog>
+      </>
       : <span role="status">{imageId && !current ? '正在加载图片…' : '图片无法预览'}</span>}
   </figure>
 }
@@ -2253,14 +2290,14 @@ function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: bo
   const lcscResult = expanded && view === 'raw' ? parseLcscCatalogResult(activity.result) : null
   const call = <details className={`chat-tool-call tool-${activity.status}`} onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>
-      <span className={`chat-tool-status ${activity.status}`} />
-      <strong title={activity.name}>{activity.kind === 'command' ? '命令 · ' : ''}{activity.name}</strong>
-      {activity.summary && <span className="chat-tool-summary" title={activity.summary}>{activity.summary}</span>}
+      <strong title={activity.name}>{toolLabel(activity)}</strong>
       {activity.durationMs !== undefined && <span className="chat-tool-duration">{formatDuration(activity.durationMs)}</span>}
       <span className="chat-tool-state">{toolStatusLabel(activity.status, live)}</span>
       <ChevronDown size={13} />
     </summary>
     {expanded && <div className="chat-tool-detail">
+      <span className="tool-original-name">{activity.name}</span>
+      {activity.summary && !activity.summary.startsWith('正在调用') && <span className="tool-commentary">{activity.summary}</span>}
       <div><span>输入参数</span><pre>{formatActivityValue(activity.args)}</pre></div>
       {hasModelResult && <div className="chat-tool-view-switch" role="group" aria-label="工具结果视图">
         <button type="button" className={view === 'model' ? 'active' : ''} onClick={() => setSelectedView('model')}>模型输入</button>
@@ -2273,11 +2310,11 @@ function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: bo
   if (!activity.pcbNotice) return call
   const failed = activity.status === 'failed'
   return <div className="pcb-write-receipt">
+    {call}
     <div className={`pcb-write-notice ${activity.status}`} role={failed ? 'alert' : 'status'}>
       <strong>{failed ? 'PCB 写入异常' : 'PCB 写入结果'}</strong>
       <div>{activity.pcbNotice}</div>
     </div>
-    {call}
   </div>
 }
 

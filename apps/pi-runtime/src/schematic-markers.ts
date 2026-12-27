@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 export const markerColors = {
   removed: { r: 238, g: 57, b: 57 },
   added: { r: 19, g: 184, b: 94 },

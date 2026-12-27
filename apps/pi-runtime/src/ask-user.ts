@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { randomUUID } from 'node:crypto'
 import { Type } from '@sinclair/typebox'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
@@ -31,12 +35,13 @@ function readAnswer(question: UserQuestion, value: unknown): UserQuestionAnswer 
   return { selected, ...(typeof other === 'string' ? { other: other.trim() } : {}) }
 }
 
-export function createUserQuestionTool(sendEvent: (event: Record<string, unknown>) => void) {
+export function createUserQuestionTool(sendEvent: (event: Record<string, unknown>) => void, lifetime?: AbortSignal) {
   type Outcome = { status: 'answered'; result: UserQuestionResult } | { status: 'cancelled' }
   let pending: { request: UserQuestionRequest; finish: (outcome: Outcome) => void } | undefined
 
   async function ask(questions: UserQuestion[], signal?: AbortSignal): Promise<UserQuestionResult | undefined> {
-    if (pending) return
+    if (lifetime) signal = signal ? AbortSignal.any([signal, lifetime]) : lifetime
+    if (pending || signal?.aborted) return
     const request = { id: randomUUID(), questions }
     const outcome = await new Promise<Outcome>((resolve) => {
       const cancel = () => pending?.finish({ status: 'cancelled' })
@@ -63,6 +68,7 @@ export function createUserQuestionTool(sendEvent: (event: Record<string, unknown
     parameters,
     executionMode: 'sequential',
     async execute(_toolCallId, input, signal, _onUpdate, _context) {
+      if (lifetime) signal = signal ? AbortSignal.any([signal, lifetime]) : lifetime
       if (signal?.aborted) return { content: [{ type: 'text', text: '询问已取消。' }], details: {}, isError: true }
       if (pending) return { content: [{ type: 'text', text: '已有询问正在等待回答。' }], details: {}, isError: true }
       const questions: UserQuestion[] = input.questions.map((question) => question.type === 'text'

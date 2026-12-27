@@ -1,4 +1,9 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { readMarkersScript } from './schematic-markers.js'
+import { edaDocumentTabStateScript } from './easyeda-document-state.js'
 
 export type Bounds = { minX: number; minY: number; maxX: number; maxY: number }
 export type SheetInfo = { uuid: string; name: string; parentSchematicUuid: string }
@@ -15,9 +20,12 @@ export type QuerySource = {
   project: { uuid: string; name: string }
   schematicUuid: string
   schematicName?: string
-  sheets: Array<SheetInfo & { netlist?: string; components?: Instance[]; wires?: Array<{ id: string; net: string; line: number[] | number[][]; width: number }>; obstacles?: Array<{ id: string; name?: string; type: string; bounds: Bounds }> }>
+  sheets: Array<SheetInfo & { netlist?: string; components?: Instance[]; wires?: Array<{ id: string; net: string; line: number[] | number[][]; width: number | null }>; obstacles?: Array<{ id: string; name?: string; type: string; bounds: Bounds }> }>
   coverageIssues: string[]
   capturesNetlist?: boolean
+  source?: 'saved_file'
+  sourceRevision?: string
+  sourcePath?: string
   libraryObjects?: Array<LibraryTarget & { status: string; object?: Record<string, unknown> }>
   edaApiCalls: number
 }
@@ -29,10 +37,15 @@ export type SourcePlan = {
   nearbyAnchors?: Array<{ sheetId?: string; designator?: string; componentId?: string; pinNumber?: string; radius: number }>
   allPages?: boolean; designators?: string[]; pinDesignators?: string[]
   libraryObjects?: LibraryTarget[]
+  savedGeometry?: boolean
+  savedFileOnly?: boolean
+  preferCanvas?: boolean
+  preserveActiveSheet?: boolean
 }
 
 export function querySourceScript(plan: SourcePlan) {
-  return `const plan = ${JSON.stringify(plan)};
+  return `${edaDocumentTabStateScript}
+const plan = ${JSON.stringify(plan)};
 let edaApiCalls = 0;
 const read = async fn => { edaApiCalls++; return await fn(); };
 const project = await read(() => eda.dmt_Project.getCurrentProjectInfo());
@@ -83,12 +96,16 @@ const coverageIssues = [
   ...(plan.sheetNames || []).filter(name => !selected.some(page => page.name === name)).map(name => 'sheet_not_found:' + name),
 ];
 const sheets = scope.map(({uuid,name,parentSchematicUuid}) => ({uuid,name,parentSchematicUuid}));
-let activated = false;
+let switchingTo;
 try {
   for (const sheet of (plan.netlist || plan.components || plan.wireGeometry || plan.graphicGeometry) ? sheets : []) {
-    if ((await current())?.uuid !== sheet.uuid) {
+    const active = await current();
+    if (active?.uuid !== (switchingTo ?? original?.uuid)) throw Error('查询期间活动图页发生变化，未切换图页。');
+    if (active?.uuid !== sheet.uuid) {
+      if (plan.preserveActiveSheet) throw Error('该查询需要目标页处于活动状态；没有切换用户的图页。');
       if (!original?.tabId) throw Error('无法恢复当前文档，不能切换图页读取。');
-      activated = true;
+      await read(assertEdaMaySwitchTabs);
+      switchingTo = sheet.uuid;
       const tab = await read(() => eda.dmt_EditorControl.openDocument(sheet.uuid));
       if (!tab) throw Error('无法打开查询图页。');
       if (eda.dmt_EditorControl.waitForDocumentReady && !await read(() => eda.dmt_EditorControl.waitForDocumentReady(tab, 5000))) {
@@ -255,7 +272,7 @@ try {
     if (!plan.components && !plan.wireGeometry && !plan.graphicGeometry && sheet.netlist) break;
   }
 } finally {
-  if (activated) {
+  if (switchingTo && switchingTo !== original?.uuid && (await current())?.uuid === switchingTo) {
     if (!await read(() => eda.dmt_EditorControl.activateDocument(original.tabId)) || (await current())?.uuid !== original.uuid) throw Error('无法恢复查询前的活动文档。');
   }
 }

@@ -30,6 +30,25 @@ Run `boardx-dev update` from any directory to build and start the development ap
 
 MCP servers are configured in the ignored root `.mcp.json` file. Copy `.mcp.example.json` and replace the example commands and URLs with installed EDA, simulation, or parts-catalog servers. The runtime exposes connected MCP tools to Pi and reports connection status from `/health`.
 
+### Inspect the latest Pi chat (troubleshooting)
+
+Boardx stores each chat session as a JSONL file under `%USERPROFILE%\.pi\agent\boardx-chats\`; the file name matches the internal session ID that the workbench sends to Pi Runtime as `conversationId`. Each line is a Pi session entry: `session`, `model_change`, `thinking_level_change`, or `message` (with `role` = `user`, `assistant`, or `toolResult`). To read the newest session from PowerShell:
+
+```powershell
+$chats = Join-Path $env:USERPROFILE '.pi\agent\boardx-chats'
+$latest = Get-ChildItem $chats -Filter *.jsonl | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$latest.FullName
+Get-Content -LiteralPath $latest.FullName -Encoding UTF8 -Tail 20
+```
+
+For a readable timeline (OpenCode/Node is already required by the runtime):
+
+```powershell
+node -e "const fs=require('fs'),p=process.env.USERPROFILE+'/.pi/agent/boardx-chats';const f=fs.readdirSync(p).filter(x=>x.endsWith('.jsonl')).map(x=>[x,fs.statSync(p+'/'+x).mtimeMs]).sort((a,b)=>b[1]-a[1])[0][0];for(const l of fs.readFileSync(p+'/'+f,'utf8').split(/\r?\n/)){if(!l.trim())continue;const e=JSON.parse(l);if(e.type!=='message')continue;const m=e.message;const t=(typeof m.content==='string'?m.content:(m.content||[]).map(c=>c.type==='text'?c.text:c.type==='toolCall'?'TOOL['+c.name+']':c.type==='toolResult'?'RESULT':'').filter(Boolean).join(' ')).replace(/\s+/g,' ');console.log(e.timestamp,m.role,t.slice(0,200))}"
+```
+
+The same directory also contains older sessions; the newest file is the most recently active chat, not necessarily the currently selected session. Tool output and reasoning entries can be large, so read with `-Tail` or limit the number of lines. Other runtime logs stay under `%LOCALAPPDATA%\Boardx\dev-cli\logs` (development stack) and `%LOCALAPPDATA%\Boardx\temporal\*.log` (Temporal).
+
 On Windows, run `npm run temporal:start` with Temporal CLI on PATH or in `%LOCALAPPDATA%\Boardx\temporal\1.10.2`. This starts the local development server and worker, with persistent data and logs under `%LOCALAPPDATA%\Boardx\temporal`. After reboot, run the command again. Choose the fast and quality models under Settings → AI services, then send a complete hardware design request in chat. The chat model can start a durable workflow and show its progress in the same conversation.
 
 ## Delivery sequence
@@ -54,3 +73,7 @@ To apply a simulated R/C/L value change, ask for the candidate by its run ID, th
 The workbench can plan manufacturer and distributor searches with Pi, then use Tavily Search and Extract after saving a key under Settings → Research. The settings page supports a real connection test (which may consume Tavily usage), saving and removing the key. Credentials stay in the local Boardx backend configuration directory; changes apply immediately and survive restarts. `TAVILY_API_KEY` environment values are no longer read or migrated. Search snippets remain marked as unverified until engineers review the source document. Without Tavily configuration, the public HTML search provider remains available and webpage extraction is unavailable.
 
 The platform presets open persistent WebView2 windows for user sign-in. Taobao and LCSC use direct connections. Other presets use the Windows system proxy. Login and verification URL paths raise a prompt in the workbench.
+
+## License
+
+Boardx first-party source code is licensed under the [GNU Affero General Public License v3.0 only](LICENSE), with the [source-attribution and modified-version terms](LICENSE-ADDITIONAL.md) under section 7. Third-party components and separately licensed subprojects retain their own licenses, including the [Apache-2.0 EasyEDA extension](apps/easyeda-l2-extension/LICENSE) and [bundled ngspice components](src-tauri/resources/ngspice/THIRD-PARTY-NOTICES.md).

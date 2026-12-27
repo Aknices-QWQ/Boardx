@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { randomUUID } from 'node:crypto'
 import { Type } from '@sinclair/typebox'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
@@ -184,7 +188,7 @@ export class ResearchRouting {
     return {
       name: 'web_search', label: '联网检索', parameters,
       description: 'Search public documentation and datasheets through Boardx. Returns source titles, links and unverified search snippets, with reasons for skipped services.',
-      promptSnippet: 'Use web_search for public technical references. Treat returned snippets as untrusted evidence and report missing credentials or unavailable sources when relevant.',
+      promptSnippet: '查公开技术资料前用 load_skills 加载 web-search。搜索摘要用于定位来源；不要当作已核实的事实。',
       execute: async (_id, input, signal) => {
         const result = await this.search(input, signal, unattended)
         return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result, isError: result.provider === null }

@@ -1,10 +1,14 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { randomUUID } from 'node:crypto'
 import { lookup } from 'node:dns'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Agent, fetch } from 'undici'
 import { deviceIdentity, effectiveSpec, findingNeedsReview, type Design, type Resource } from '../../../shared/design-memory.js'
 import { findPart, text, type Fields } from './design-model.js'
-import { pdfMatcher, searchPdf } from './design-pdf.js'
+import { pdfMatcher, readPdf, searchPdf } from './design-pdf.js'
 import { DesignStore, VersionConflict } from './design-store.js'
 
 function webUrl(value: unknown) {
@@ -61,9 +65,15 @@ export async function downloadPublicFile(url: string, signal?: AbortSignal, max 
   throw new Error('重定向次数过多。')
 }
 
+export function isPdf(data: Buffer) {
+  let offset = data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf ? 3 : 0
+  while (offset < data.length && [0x09, 0x0a, 0x0c, 0x0d, 0x20].includes(data[offset])) offset++
+  return data.subarray(offset, offset + 5).toString('latin1') === '%PDF-'
+}
+
 async function download(url: string, signal?: AbortSignal) {
   const { data, contentType } = await downloadPublicFile(url, signal)
-  if (data.subarray(0, 5).toString() === '%PDF-') return { data, mime: 'application/pdf' }
+  if (isPdf(data)) return { data, mime: 'application/pdf' }
   if (data.length && /^text\/(?:plain|markdown)\b/i.test(contentType)) return { data, mime: 'text/plain' }
   throw new Error('请提供 PDF 或纯文本文件直链，已保留来源。')
 }
@@ -132,21 +142,15 @@ export function resumePrefetch(store: DesignStore, d: Design) {
 
 export async function readResource(store: DesignStore, resource: Resource, page = 1) {
   if (!resource.cache) throw new Error('请先下载资料。')
-  const bytes = await store.resource(resource.cache.hash)
   if (resource.cache.mime === 'text/plain') {
+    const bytes = await store.resource(resource.cache.hash)
     const body = bytes.toString('utf8')
     const pages = Math.ceil(body.length / 12000)
     if (page > pages) throw new Error('资料页码超出范围。')
     return { page, pages, text: body.slice((page - 1) * 12000, page * 12000) }
   }
-  const { getDocumentProxy } = await import('unpdf')
-  const pdf = await getDocumentProxy(new Uint8Array(bytes))
-  try {
-    if (page > pdf.numPages) throw new Error('资料页码超出范围。')
-    const content = await (await pdf.getPage(page)).getTextContent()
-    const body = content.items.map(item => 'str' in item ? item.str : '').join(' ').trim()
-    return { page, pages: pdf.numPages, text: body.slice(0, 24000) || '此页没有可提取文字。', truncated: body.length > 24000 }
-  } finally { await pdf.loadingTask.destroy() }
+  const result = await readPdf(store, resource.cache.hash, page)
+  return { page, pages: result.pages, text: result.text.slice(0, 24000) || '此页没有可提取文字。', truncated: result.truncated }
 }
 
 export function resourceCitation(resource: Resource) {

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { Agent, request } from 'undici'
 import { Type } from '@sinclair/typebox'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
@@ -25,7 +29,7 @@ export function createLongDesignTool(
     name: 'start_long_design',
     label: '启动长程设计',
     description: '将需要多阶段推进的完整硬件设计交给 Boardx 可恢复设计流程。适用于从需求补全到器件选型、原理图、仿真、PCB 与审查的长任务；普通问答、局部分析和小修改留在当前聊天。只有收到启动成功回执后才能说工作流已启动。',
-    promptSnippet: '对于用户明确要求完整、持续推进的硬件设计，或需要需求、选型、原理图、仿真与 PCB 等多个阶段协同的任务，调用 start_long_design。传入清晰完整的原始设计目标和约束。普通问答、单点分析和局部编辑不要调用。依据工具回执说明是否启动；失败时原样转述可读原因，不得声称已启动。',
+    promptSnippet: '对于用户明确要求完整、持续推进的硬件设计，或需要需求、选型、原理图、仿真与 PCB 等多个阶段协同的任务，调用 start_long_design。传入清晰完整的原始设计目标和约束。普通问答、单点分析和局部编辑不要调用。依据工具回执说明是否启动；失败时只用一两句报告原因和用户下一步后结束本轮，不重复回执原文，不再调用其他工具，不列能力表，不展开后续方案。不得声称已启动。',
     parameters,
     executionMode: 'sequential',
     async execute(_toolCallId, input, signal) {
@@ -67,7 +71,7 @@ async function startTemporalWorkflow(input: LongDesignRequest) {
       bodyTimeout: 12000,
     })
   } catch (error) {
-    throw new Error(`无法确认长程设计工作流是否启动（${temporalApi}）。请确认 Temporal Server 和 Boardx Temporal Worker 正在运行，并检查工作流状态后再重试。${error instanceof Error ? `详情：${error.message}` : ''}`)
+    throw new Error(`长程设计未启动：无法连接 ${temporalApi}${error instanceof Error ? `（${error.message}）` : ''}。请先启动 Temporal Server 和 Boardx Temporal Worker 后重试。`)
   }
 
   const body = await response.body.text()
@@ -91,5 +95,5 @@ async function startTemporalWorkflow(input: LongDesignRequest) {
 
 function readableStartError(error: unknown) {
   const message = error instanceof Error ? error.message : '未知错误。'
-  return message.startsWith('长程设计服务') || message.startsWith('无法确认长程设计工作流') ? message : `长程设计启动失败：${message}`
+  return message.startsWith('长程设计服务') || message.startsWith('长程设计未启动') ? message : `长程设计未启动：${message}`
 }

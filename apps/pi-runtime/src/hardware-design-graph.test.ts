@@ -1,6 +1,10 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildHardwareDesignGraph, createDesignWorkItem, runDesignWorkItem, type DesignModelMetrics } from './hardware-design-graph.js'
+import { buildDesignWorkItemPrompt, buildHardwareDesignGraph, createDesignWorkItem, runDesignWorkItem, type DesignModelMetrics } from './hardware-design-graph.js'
 
 test('hardware design graph executes each specialist in order and returns stage artifacts', async () => {
   const prompts: string[] = []
@@ -20,6 +24,39 @@ test('hardware design graph executes each specialist in order and returns stage 
   assert.equal(result.review, 'artifact-6')
   assert.match(prompts[1], /artifact-1/)
   assert.match(prompts[5], /artifact-5/)
+  assert.match(prompts[2], /原理图绘制要点/)
+  assert.match(prompts[2], /相邻无源器件中心距 40–60/)
+  assert.doesNotMatch(prompts[2], /USB-C 5V 输入、3\.3V MCU 传感器板/)
+})
+
+test('schematic work-item prompt includes visual and electrical audit rules', () => {
+  const prompt = buildDesignWorkItemPrompt(createDesignWorkItem('run-0:schematic', 'schematic', 'draw a local circuit', {}))
+  assert.match(prompt, /电气审查和视觉审查分别进行/)
+  assert.match(prompt, /只有 EDA 明确确认 saved=true 才报告已保存/)
+  assert.match(prompt, /普通导线默认省略 netName/)
+  assert.match(prompt, /文字与导线重叠时/)
+  assert.match(prompt, /原生图审查证据/)
+  assert.doesNotMatch(prompt, /USB-C 5V 输入、3\.3V MCU 传感器板/)
+  assert.doesNotMatch(prompt, /同一模块内.*局部母线/s)
+})
+
+test('schematic quality gate skips inspection without a saved drawing or available tools', async () => {
+  const workItem = createDesignWorkItem('run-0:schematic-gate', 'schematic', 'inspect final schematic image', {})
+  let gate: { tools: string[]; budget: number } | undefined
+  const model = async (_prompt: string, _onEvent: unknown, role: 'fast' | 'quality', tools: string[], maxToolCalls: number) => {
+    if (role === 'quality') gate = { tools, budget: maxToolCalls }
+    return { text: 'PASS\n图面和连接均已核验。', metrics: { role, candidate: role, providerId: 'p', modelId: role, durationMs: 1, modelCalls: 1, toolCalls: 0, toolDurationMs: 0 } }
+  }
+  const result = await runDesignWorkItem(workItem, model, undefined, { availableTools: ['schematic_operations', 'schematic_write'] })
+  assert.equal(result.passed, true)
+  assert.deepEqual(gate, { tools: [], budget: 0 })
+  const recoveryReceipts = [{ toolName: 'schematic_write', target: { projectUuid: 'p', sheetId: 's' }, verified: true, saved: true }]
+  await runDesignWorkItem(workItem, model, undefined, { availableTools: [], recoveryReceipts })
+  assert.deepEqual(gate, { tools: [], budget: 0 })
+  await runDesignWorkItem({ ...workItem, maxToolCalls: 1 }, model, undefined, { availableTools: ['schematic_operations'], recoveryReceipts })
+  assert.deepEqual(gate, { tools: ['schematic_operations'], budget: 1 })
+  const { buildDesignQualityGatePrompt } = await import('./hardware-design-graph.js')
+  assert.match(buildDesignQualityGatePrompt(workItem, 'saved'), /只读 schematic_operations 的 read_image/)
 })
 
 test('bounded design work items expose only assigned tools and require a quality gate', async () => {
@@ -33,12 +70,12 @@ test('bounded design work items expose only assigned tools and require a quality
     calls.push({ role, tools: allowedTools, maxToolCalls })
     const text = role === 'fast' ? '候选器件与选型依据' : 'PASS\n验收项均有依据。'
     return { text, metrics: metricsFor(role) }
-  }, undefined, { availableTools: ['ask_user', 'lcsc_catalog', 'research', 'pcb_operations', 'bash'] })
+  }, undefined, { availableTools: ['ask_user', 'lcsc_catalog', 'research', 'pdf', 'pcb_operations', 'bash'] })
 
   assert.equal(result.passed, true)
   assert.equal(result.retryCount, 0)
   assert.deepEqual(calls.map((call) => call.role), ['fast', 'quality'])
-  assert.deepEqual(calls[0].tools, ['ask_user', 'lcsc_catalog', 'research'])
+  assert.deepEqual(calls[0].tools, ['ask_user', 'lcsc_catalog', 'research', 'pdf'])
   assert.deepEqual(calls[1].tools, [])
   assert.equal(calls[0].maxToolCalls, workItem.maxToolCalls)
   assert.equal(result.metrics.length, 2)
@@ -66,7 +103,7 @@ test('a rejected gate gets one read-only revision without repeating write tools'
   assert.equal(fastAttempts, 2)
   assert.ok(calls[0].tools.includes('schematic_write'))
   assert.deepEqual(calls[2].tools, ['ask_user', 'schematic_operations'])
-  assert.equal(calls[3].tools.length, 0)
+  assert.deepEqual(calls[3].tools, [])
 })
 
 test('retry attempts share the work item tool-call budget', async () => {
@@ -119,14 +156,18 @@ test('quality gate receives tool receipts produced during the current attempt', 
   const workItem = createDesignWorkItem('run-5:schematic', 'schematic', 'write and verify a schematic', {})
   const receipts: unknown[] = []
   let gateSawReceipt = false
-  const result = await runDesignWorkItem(workItem, async (prompt, _onEvent, role) => {
+  let gateTools: string[] = []
+  let gateBudget = 0
+  const result = await runDesignWorkItem(workItem, async (prompt, _onEvent, role, tools, maxToolCalls) => {
     if (role === 'fast') {
-      receipts.push({ toolName: 'schematic_write', verified: true, saved: true })
+      receipts.push({ toolName: 'schematic_write', target: { projectUuid: 'p', sheetId: 's' }, verified: true, saved: true })
       return {
         text: 'schematic written, read back, and saved',
         metrics: { role, candidate: 'gpt luna', providerId: 'provider', modelId: 'model', durationMs: 10, modelCalls: 1, toolCalls: 1, toolDurationMs: 2 },
       }
     }
+    gateTools = tools
+    gateBudget = maxToolCalls
     gateSawReceipt = prompt.includes('"toolName": "schematic_write"') && prompt.includes('"saved": true')
     return {
       text: 'PASS\n写入工具回执确认已核验并保存。',
@@ -136,6 +177,8 @@ test('quality gate receives tool receipts produced during the current attempt', 
 
   assert.equal(result.passed, true)
   assert.equal(gateSawReceipt, true)
+  assert.deepEqual(gateTools, ['schematic_operations'])
+  assert.equal(gateBudget, 2)
 })
 
 test('an exhausted stage quality gate triggers a quality-model escalation', async () => {

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 export const pinKey = ({ designator, pinNumber }: { designator: string; pinNumber: string }) =>
   `${designator.toUpperCase()}\u0000${pinNumber.toUpperCase()}`
 
@@ -59,3 +63,62 @@ export function parseProtel2(source: string) {
 }
 
 export type ProtelIndex = ReturnType<typeof parseProtel2>
+
+export function compareJlcSchematicMembership(index: ProtelIndex, raw: unknown, projectUuid: string) {
+  const value = typeof raw === 'string' ? JSON.parse(raw) as unknown : raw
+  if (!value || typeof value !== 'object') throw new Error('未取得 JLCEDA 实时网表。')
+  const { projectId, components } = value as { projectId?: string; components?: Record<string, unknown> }
+  if (projectId && projectId !== projectUuid || !components || typeof components !== 'object' || Array.isArray(components)) {
+    throw new Error('JLCEDA 网表与目标工程不符或格式不完整。')
+  }
+  const byNet = new Map<string, Set<string>>()
+  const refs = new Set<string>()
+  for (const component of Object.values(components)) {
+    if (!component || typeof component !== 'object') throw new Error('JLCEDA 网表器件格式无效。')
+    const { props, pinInfoMap } = component as { props?: { Designator?: string }; pinInfoMap?: Record<string, { net?: string }> }
+    const designator = props?.Designator
+    if (!designator) continue
+    const ref = designator.toUpperCase()
+    if (refs.has(ref)) throw new Error(`JLCEDA 网表位号 ${designator} 不唯一。`)
+    refs.add(ref)
+    for (const [pinNumber, { net }] of Object.entries(pinInfoMap ?? {})) {
+      if (!net?.trim()) continue
+      const pins = byNet.get(net) ?? new Set<string>()
+      if (!byNet.has(net)) byNet.set(net, pins)
+      pins.add(pinKey({ designator, pinNumber }))
+    }
+  }
+  // EDA exporters may name anonymous groups differently. Compare membership
+  // partitions; the expected contract separately enforces explicit net names.
+  const signature = (pins: Iterable<string>) => JSON.stringify([...new Set(pins)].sort())
+  const protel = index.nets.map(net => signature(net.members.map(pinKey))).sort()
+  const jlc = [...byNet.values()].map(signature).sort()
+  return { matched: index.status === 'ok' && JSON.stringify(protel) === JSON.stringify(jlc), protelNetworks: protel.length, jlcNetworks: jlc.length }
+}
+
+export type ExactNetwork = {
+  name?: string
+  pins: Array<{ designator: string; pinNumber: string }>
+}
+
+export function verifyExactSchematicNetworks(index: ProtelIndex, expected: ExactNetwork[], requireAll: boolean,
+  isAmbiguous: (pin: ExactNetwork['pins'][number]) => boolean = pin => index.duplicateRefs.has(pin.designator.toUpperCase())) {
+  const matched = new Set<string>()
+  const checks = expected.map(spec => {
+    const keys = new Set(spec.pins.map(pinKey))
+    const unavailable = index.status !== 'ok' || spec.pins.some(pin => isAmbiguous(pin) || (index.byPin.get(pinKey(pin))?.length ?? 0) > 1)
+    const first = spec.pins[0]
+    const found = first && index.byPin.get(pinKey(first))?.[0]
+    const actual = new Set(found?.members.map(pinKey))
+    const verified = !unavailable && !!found && !matched.has(found.id) && keys.size === spec.pins.length
+      && (!spec.name || found.name === spec.name) && keys.size === actual.size && [...keys].every(key => actual.has(key))
+    if (verified) matched.add(found.id)
+    const status = unavailable ? 'unavailable' as const : verified ? 'passed' as const : 'failed' as const
+    return { ...spec, actualName: found?.name, actualPins: found?.members.map(({ designator, pinNumber }) => ({ designator, pinNumber })), status }
+  })
+  const unavailable = index.status !== 'ok' || checks.some(check => check.status === 'unavailable')
+  const unexpected = requireAll && !unavailable ? index.nets.filter(net => !matched.has(net.id)).map(net => net.name) : []
+  const status = unexpected.length || checks.some(check => check.status === 'failed') ? 'failed' as const
+    : unavailable ? 'unavailable' as const : 'passed' as const
+  return { status, checks, unexpected }
+}

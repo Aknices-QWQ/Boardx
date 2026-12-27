@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -34,15 +38,42 @@ type ModelSettingsFile = {
   systemProxyUrl: string | null
 }
 
-const configDirectory = resolve(
-  process.env.LOCALAPPDATA ?? process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'),
-  'Boardx',
-)
-const modelSettingsPath = join(configDirectory, 'model-providers.json')
-const authPath = join(configDirectory, 'auth.json')
+export type DesignModelClearanceReason = 'model-removed' | 'provider-removed' | 'invalid-config'
+export type DesignModelClearance = {
+  role: DesignModelRole
+  reason: DesignModelClearanceReason
+  providerId: string
+  providerName: string
+  modelId: string
+  modelName: string
+}
 
-let runtimePromise: Promise<ModelRuntime> | undefined
+type LoadedModelSettings = ModelSettingsFile & {
+  clearedDesignModels: DesignModelClearance[]
+}
+
+function getConfigPaths() {
+  const configDirectory = resolve(
+    process.env.LOCALAPPDATA ?? process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'),
+    'Boardx',
+  )
+  return {
+    configDirectory,
+    modelSettingsPath: join(configDirectory, 'model-providers.json'),
+    authPath: join(configDirectory, 'auth.json'),
+  }
+}
+
+let runtimeState: { authPath: string; promise: Promise<ModelRuntime> } | undefined
 const modelFetch = undiciFetch as unknown as typeof globalThis.fetch
+
+function readUsableStoredApiKey(providerId: string): string | undefined {
+  const credential = readStoredCredential(providerId, getConfigPaths().authPath)
+  if (credential?.type !== 'api_key' || typeof credential.key !== 'string') return undefined
+  const key = credential.key.trim()
+  if (!key || key.length > 8192 || !isAsciiApiKey(key)) return undefined
+  return key
+}
 
 export async function listCompatibleModels(baseUrl: string, apiKey: string): Promise<DiscoveredModel[]> {
   const normalizedBaseUrl = normalizeBaseUrl(baseUrl)
@@ -68,26 +99,48 @@ export async function listCompatibleModels(baseUrl: string, apiKey: string): Pro
   return [...uniqueModels.values()]
 }
 
-export async function getModelSettings() {
+export async function listCompatibleModelsWithStoredCredential(providerId: string, baseUrl: string): Promise<DiscoveredModel[]> {
   const settings = await readModelSettings()
-  const runtime = settings.providers.length > 0 ? await getRuntime(settings) : undefined
+  const provider = settings.providers.find((item) => item.id === providerId)
+  if (!provider) throw new Error('模型服务不存在。')
+  const requestedBaseUrl = normalizeBaseUrl(baseUrl.trim() || provider.baseUrl)
+  if (requestedBaseUrl !== normalizeBaseUrl(provider.baseUrl)) {
+    throw new Error('已修改 Base URL，请重新输入 API Key 后再获取模型列表。')
+  }
+  const apiKey = readUsableStoredApiKey(providerId)
+  if (!apiKey) throw new Error(`模型服务“${provider.name}”尚未配置有效 API Key，请先输入并保存 API Key。`)
+  return listCompatibleModels(provider.baseUrl, apiKey)
+}
+
+export async function getModelSettings(extraCleared: DesignModelClearance[] = []) {
+  const settings = await readModelSettings()
   const legacyModel = !settings.activeProviderId && process.env.PI_API_BASE_URL && process.env.PI_API_KEY && process.env.PI_MODEL_ID
     ? { id: process.env.PI_MODEL_ID, baseUrl: process.env.PI_API_BASE_URL }
     : undefined
+  const clearedDesignModels = dedupeClearances([...settings.clearedDesignModels, ...extraCleared])
   return {
     providers: settings.providers.map((provider) => ({
       ...provider,
-      apiKeyConfigured: Boolean(
-        runtime?.getProviderAuthStatus(provider.id).configured
-          && isAsciiApiKey(readStoredCredential(provider.id, authPath)?.key ?? ''),
-      ),
+      apiKeyConfigured: Boolean(readUsableStoredApiKey(provider.id)),
     })),
     activeProviderId: settings.activeProviderId,
     activeModelId: settings.activeModelId,
     designModelPools: settings.designModelPools,
     useSystemProxy: settings.useSystemProxy,
     legacyModel,
+    clearedDesignModels,
   }
+}
+
+function dedupeClearances(items: DesignModelClearance[]): DesignModelClearance[] {
+  const result: DesignModelClearance[] = []
+  for (const item of items) {
+    if (!result.some((existing) => existing.role === item.role && existing.reason === item.reason
+      && existing.providerId === item.providerId && existing.modelId === item.modelId)) {
+      result.push(item)
+    }
+  }
+  return result
 }
 
 export async function saveManagedProvider(input: {
@@ -102,6 +155,7 @@ export async function saveManagedProvider(input: {
   const name = input.name.trim()
   const baseUrl = normalizeBaseUrl(input.baseUrl)
   const apiKey = input.apiKey?.trim() ?? ''
+  if (apiKey.length > 8192) throw new Error('API Key 长度超出限制，请检查输入。')
   if (apiKey && !isAsciiApiKey(apiKey)) throw new Error('API Key 只能包含 ASCII 字符，请检查输入。')
   const settings = await readModelSettings()
   const id = input.id?.trim() || `openai-${randomUUID()}`
@@ -112,10 +166,26 @@ export async function saveManagedProvider(input: {
   if (!models.some((model) => model.id === input.activeModelId)) throw new Error('请选择有效的活动模型。')
   if (input.api !== 'openai-completions' && input.api !== 'openai-responses') throw new Error('请选择有效的 OpenAI 兼容 API 类型。')
 
-  const previousCredential = readStoredCredential(id, authPath)
-  if (!apiKey && !previous) throw new Error('请填写 API Key。')
+  const previousCredential = readStoredCredential(id, getConfigPaths().authPath)
+  if (!apiKey && !readUsableStoredApiKey(id)) throw new Error('请填写有效的 API Key。')
 
   const provider: ManagedProvider = { id, name, baseUrl, api: input.api, models }
+  const clearedDesignModels: DesignModelClearance[] = []
+  for (const role of ['fast', 'quality'] as const) {
+    const assignment = settings.designModelPools[role]
+    if (!assignment || assignment.providerId !== id) continue
+    if (models.some((model) => model.id === assignment.modelId)) continue
+    const previousProvider = settings.providers.find((item) => item.id === id)
+    const previousModel = previousProvider?.models.find((model) => model.id === assignment.modelId)
+    clearedDesignModels.push({
+      role,
+      reason: 'model-removed',
+      providerId: id,
+      providerName: name,
+      modelId: assignment.modelId,
+      modelName: previousModel?.name ?? assignment.modelId,
+    })
+  }
   const nextSettings: ModelSettingsFile = {
     providers: previous
       ? settings.providers.map((item) => item.id === id ? provider : item)
@@ -123,10 +193,8 @@ export async function saveManagedProvider(input: {
     activeProviderId: id,
     activeModelId: input.activeModelId,
     designModelPools: {
-      fast: settings.designModelPools.fast?.providerId === id && !models.some((model) => model.id === settings.designModelPools.fast?.modelId)
-        ? null : settings.designModelPools.fast,
-      quality: settings.designModelPools.quality?.providerId === id && !models.some((model) => model.id === settings.designModelPools.quality?.modelId)
-        ? null : settings.designModelPools.quality,
+      fast: clearedDesignModels.some((item) => item.role === 'fast') ? null : settings.designModelPools.fast,
+      quality: clearedDesignModels.some((item) => item.role === 'quality') ? null : settings.designModelPools.quality,
     },
     useSystemProxy: settings.useSystemProxy,
     systemProxyUrl: settings.systemProxyUrl,
@@ -149,9 +217,9 @@ export async function saveManagedProvider(input: {
     throw error
   }
 
-  runtimePromise = Promise.resolve(runtime)
+  runtimeState = { authPath: getConfigPaths().authPath, promise: Promise.resolve(runtime) }
 
-  return getModelSettings()
+  return getModelSettings(clearedDesignModels)
 }
 
 async function restoreProviderCredential(
@@ -175,9 +243,12 @@ export async function setActiveModel(providerId: string, modelId: string) {
   if (!provider || !provider.models.some((item) => item.id === modelId)) {
     throw new Error('所选模型不存在。')
   }
-  const nextSettings = { ...settings, activeProviderId: providerId, activeModelId: modelId }
+  if (!readUsableStoredApiKey(providerId)) {
+    throw new Error(`模型服务“${provider.name}”尚未配置有效 API Key，请先保存有效的 API Key。`)
+  }
+  const nextSettings = designSettingsFile(settings, { activeProviderId: providerId, activeModelId: modelId })
   await writeModelSettings(nextSettings)
-  runtimePromise = getRuntime(nextSettings)
+  runtimeState = { authPath: getConfigPaths().authPath, promise: getRuntime(nextSettings) }
   return { activeProviderId: providerId, activeModelId: modelId }
 }
 
@@ -196,13 +267,13 @@ export async function setDesignModelPools(input: Partial<Record<DesignModelRole,
     }
     const configured = findConfiguredDesignModel(assignment, settings.providers)
     if (!configured) throw new Error('所选模型不在已配置服务中，请先在 AI 服务设置中添加该模型。')
-    const credential = readStoredCredential(assignment.providerId, authPath)
-    if (credential?.type !== 'api_key' || !isAsciiApiKey(credential.key) || !credential.key) {
+    if (!readUsableStoredApiKey(assignment.providerId)) {
       throw new Error(`模型服务“${configured.provider.name}”尚未配置有效 API Key。`)
     }
     designModelPools[role] = { providerId: assignment.providerId, modelId: assignment.modelId }
   }
-  await writeModelSettings({ ...settings, designModelPools })
+  await writeModelSettings(designSettingsFile(settings, { designModelPools }))
+  runtimeState = { authPath: getConfigPaths().authPath, promise: getRuntime(await readModelSettings()) }
   return getModelSettings()
 }
 
@@ -211,12 +282,16 @@ export async function getModelProxySettings() {
   return { useSystemProxy: settings.useSystemProxy, systemProxyUrl: settings.systemProxyUrl }
 }
 
-export async function setModelProxySettings(enabled: boolean, proxyUrl: string | null) {
+export async function setModelProxySettings(enabled: boolean, proxyUrl: string | null, refreshOnly = false) {
   if (typeof enabled !== 'boolean') throw new Error('代理开关值无效。')
   const normalizedProxyUrl = proxyUrl ? normalizeProxyUrl(proxyUrl) : null
   const settings = await readModelSettings()
-  const nextSettings = { ...settings, useSystemProxy: enabled, systemProxyUrl: enabled ? normalizedProxyUrl : null }
-  await writeModelSettings(nextSettings)
+  // A pending chat refresh must not undo a user's newer toggle choice.
+  if (refreshOnly && settings.useSystemProxy !== enabled) return { useSystemProxy: settings.useSystemProxy }
+  const nextSettings = designSettingsFile(settings, { useSystemProxy: enabled, systemProxyUrl: enabled ? normalizedProxyUrl : null })
+  if (settings.useSystemProxy !== enabled || settings.systemProxyUrl !== nextSettings.systemProxyUrl) {
+    await writeModelSettings(nextSettings)
+  }
   return { useSystemProxy: nextSettings.useSystemProxy }
 }
 
@@ -225,29 +300,40 @@ export async function removeManagedProvider(providerId: string) {
   const provider = settings.providers.find((item) => item.id === providerId)
   if (!provider) throw new Error('模型服务不存在。')
 
-  const providers = settings.providers.filter((item) => item.id !== providerId)
-  const nextSettings: ModelSettingsFile = {
-    ...settings,
-    providers,
-    ...(settings.activeProviderId === providerId && { activeProviderId: '', activeModelId: '' }),
-    designModelPools: { ...settings.designModelPools },
-  }
+  const removedClearances: DesignModelClearance[] = []
+  const designModelPools = { ...settings.designModelPools }
   for (const role of ['fast', 'quality'] as const) {
-    if (nextSettings.designModelPools[role]?.providerId === providerId) nextSettings.designModelPools[role] = null
+    const assignment = designModelPools[role]
+    if (!assignment || assignment.providerId !== providerId) continue
+    const model = provider.models.find((item) => item.id === assignment.modelId)
+    removedClearances.push({
+      role,
+      reason: 'provider-removed',
+      providerId,
+      providerName: provider.name,
+      modelId: assignment.modelId,
+      modelName: model?.name ?? assignment.modelId,
+    })
+    designModelPools[role] = null
   }
+  const providers = settings.providers.filter((item) => item.id !== providerId)
+  const nextSettings = designSettingsFile(settings, {
+    providers,
+    ...(settings.activeProviderId === providerId ? { activeProviderId: '', activeModelId: '' } : {}),
+    designModelPools,
+  })
   await writeModelSettings(nextSettings)
   const runtime = await getRuntime(settings)
+  await runtime.logout(providerId).catch(() => undefined)
   runtime.unregisterProvider(providerId)
-  await runtime.removeRuntimeApiKey(providerId).catch(() => undefined)
-  runtimePromise = getRuntime(nextSettings)
-  return getModelSettings()
+  runtimeState = { authPath: getConfigPaths().authPath, promise: getRuntime(nextSettings) }
+  return getModelSettings(removedClearances)
 }
 
 export async function resolveActiveModel(): Promise<{ modelRuntime: ModelRuntime; model: NonNullable<ReturnType<ModelRuntime['getModel']>> } | undefined> {
   const settings = await readModelSettings()
   if (settings.activeProviderId) {
-    const credential = readStoredCredential(settings.activeProviderId, authPath)
-    if (credential?.type !== 'api_key' || !isAsciiApiKey(credential.key)) {
+    if (!readUsableStoredApiKey(settings.activeProviderId)) {
       throw new Error('活动模型的 API Key 未配置或格式无效，请在模型服务设置中重新保存。')
     }
     const runtime = await getRuntime(settings)
@@ -260,7 +346,7 @@ export async function resolveActiveModel(): Promise<{ modelRuntime: ModelRuntime
   const modelId = process.env.PI_MODEL_ID
   if (!baseUrl || !apiKey || !modelId) return undefined
 
-  const runtime = await ModelRuntime.create({ authPath, modelsPath: null, refreshOnCreate: false })
+  const runtime = await ModelRuntime.create({ authPath: getConfigPaths().authPath, modelsPath: null, refreshOnCreate: false })
   runtime.registerProvider('custom-openai', {
     name: 'OpenAI compatible endpoint',
     baseUrl,
@@ -294,8 +380,7 @@ export async function resolveDesignModel(role: DesignModelRole): Promise<Resolve
   if (assignment) {
     const configured = findConfiguredDesignModel(assignment, settings.providers)
     if (!configured) throw new Error(`长程设计${role === 'fast' ? '快速' : '质量'}模型配置已失效，请在设置中重新选择。`)
-    const credential = readStoredCredential(configured.provider.id, authPath)
-    if (credential?.type !== 'api_key' || !isAsciiApiKey(credential.key) || !credential.key) {
+    if (!readUsableStoredApiKey(configured.provider.id)) {
       throw new Error(`长程设计${role === 'fast' ? '快速' : '质量'}模型的 API Key 不可用，请检查 AI 服务设置。`)
     }
     const model = runtime.getModel(configured.provider.id, configured.model.id)
@@ -312,8 +397,7 @@ export async function resolveDesignModel(role: DesignModelRole): Promise<Resolve
   const available: ResolvedDesignModel[] = []
 
   for (const provider of settings.providers) {
-    const credential = readStoredCredential(provider.id, authPath)
-    if (credential?.type !== 'api_key' || !isAsciiApiKey(credential.key) || !credential.key) continue
+    if (!readUsableStoredApiKey(provider.id)) continue
     for (const configuredModel of provider.models) {
       const model = runtime.getModel(provider.id, configuredModel.id)
       if (!model) continue
@@ -362,16 +446,22 @@ function normalizeModelLabel(value: string) {
 }
 
 async function getRuntime(settings?: ModelSettingsFile): Promise<ModelRuntime> {
-  if (!runtimePromise) {
-    runtimePromise = (async () => {
+  const { configDirectory, authPath } = getConfigPaths()
+  if (!runtimeState || runtimeState.authPath !== authPath) {
+    const promise = (async () => {
       const currentSettings = settings ?? await readModelSettings()
       await mkdir(configDirectory, { recursive: true })
       const runtime = await ModelRuntime.create({ authPath, modelsPath: null, refreshOnCreate: false })
       for (const provider of currentSettings.providers) registerProvider(runtime, provider)
+      await runtime.refresh({ allowNetwork: false })
       return runtime
     })()
+    runtimeState = { authPath, promise }
+    promise.catch(() => {
+      if (runtimeState?.promise === promise) runtimeState = undefined
+    })
   }
-  return runtimePromise
+  return runtimeState.promise
 }
 
 function registerProvider(runtime: ModelRuntime, provider: ManagedProvider) {
@@ -398,18 +488,21 @@ function modelDefinition(model: DiscoveredModel, api: CompatibleApi) {
   }
 }
 
-async function readModelSettings(): Promise<ModelSettingsFile> {
+async function readModelSettings(): Promise<LoadedModelSettings> {
+  const { modelSettingsPath } = getConfigPaths()
   try {
     const contents = await readFile(modelSettingsPath, 'utf8')
     const parsed = JSON.parse(contents) as Partial<ModelSettingsFile>
     const providers = Array.isArray(parsed.providers) ? parsed.providers.filter(isManagedProvider) : []
+    const normalized = normalizeDesignModelPools(parsed.designModelPools, providers)
     return {
       providers,
       activeProviderId: typeof parsed.activeProviderId === 'string' ? parsed.activeProviderId : '',
       activeModelId: typeof parsed.activeModelId === 'string' ? parsed.activeModelId : '',
-      designModelPools: normalizeDesignModelPools(parsed.designModelPools, providers),
+      designModelPools: normalized.designModelPools,
       useSystemProxy: parsed.useSystemProxy === true,
       systemProxyUrl: typeof parsed.systemProxyUrl === 'string' ? parsed.systemProxyUrl : null,
+      clearedDesignModels: normalized.clearedDesignModels,
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptySettings()
@@ -417,29 +510,78 @@ async function readModelSettings(): Promise<ModelSettingsFile> {
   }
 }
 
+function designSettingsFile(settings: ModelSettingsFile, overrides: Partial<ModelSettingsFile> = {}): ModelSettingsFile {
+  return {
+    providers: settings.providers,
+    activeProviderId: settings.activeProviderId,
+    activeModelId: settings.activeModelId,
+    designModelPools: settings.designModelPools,
+    useSystemProxy: settings.useSystemProxy,
+    systemProxyUrl: settings.systemProxyUrl,
+    ...overrides,
+  }
+}
+
 async function writeModelSettings(settings: ModelSettingsFile) {
+  const { configDirectory, modelSettingsPath } = getConfigPaths()
   await mkdir(configDirectory, { recursive: true })
   const temporaryPath = `${modelSettingsPath}.tmp`
-  await writeFile(temporaryPath, JSON.stringify(settings, null, 2), { encoding: 'utf8', mode: 0o600 })
+  await writeFile(temporaryPath, JSON.stringify(designSettingsFile(settings), null, 2), { encoding: 'utf8', mode: 0o600 })
   await rename(temporaryPath, modelSettingsPath)
 }
 
-function emptySettings(): ModelSettingsFile {
-  return { providers: [], activeProviderId: '', activeModelId: '', designModelPools: { fast: null, quality: null }, useSystemProxy: false, systemProxyUrl: null }
+function emptySettings(): LoadedModelSettings {
+  return {
+    providers: [],
+    activeProviderId: '',
+    activeModelId: '',
+    designModelPools: { fast: null, quality: null },
+    useSystemProxy: false,
+    systemProxyUrl: null,
+    clearedDesignModels: [],
+  }
 }
 
-function normalizeDesignModelPools(value: unknown, providers: ManagedProvider[]): ModelSettingsFile['designModelPools'] {
+function normalizeDesignModelPools(value: unknown, providers: ManagedProvider[]): {
+  designModelPools: ModelSettingsFile['designModelPools']
+  clearedDesignModels: DesignModelClearance[]
+} {
   const parsed = value && typeof value === 'object' ? value as Partial<Record<DesignModelRole, unknown>> : {}
-  const normalize = (role: DesignModelRole): DesignModelAssignment | null => {
+  const designModelPools = { fast: null, quality: null } as ModelSettingsFile['designModelPools']
+  const clearedDesignModels: DesignModelClearance[] = []
+  for (const role of ['fast', 'quality'] as const) {
     const assignment = parsed[role]
-    if (!assignment || typeof assignment !== 'object') return null
-    const candidate = assignment as Partial<DesignModelAssignment>
-    if (typeof candidate.providerId !== 'string' || typeof candidate.modelId !== 'string') return null
-    return findConfiguredDesignModel({ providerId: candidate.providerId, modelId: candidate.modelId }, providers)
-      ? { providerId: candidate.providerId, modelId: candidate.modelId }
-      : null
+    if (assignment === undefined || assignment === null) continue
+    const candidate = assignment && typeof assignment === 'object'
+      ? assignment as Partial<DesignModelAssignment>
+      : undefined
+    if (!candidate || typeof candidate.providerId !== 'string' || typeof candidate.modelId !== 'string') {
+      clearedDesignModels.push({
+        role,
+        reason: 'invalid-config',
+        providerId: '',
+        providerName: '未知服务',
+        modelId: '',
+        modelName: '未知模型',
+      })
+      continue
+    }
+    const provider = providers.find((item) => item.id === candidate.providerId)
+    const model = provider?.models.find((item) => item.id === candidate.modelId)
+    if (provider && model) {
+      designModelPools[role] = { providerId: provider.id, modelId: model.id }
+      continue
+    }
+    clearedDesignModels.push({
+      role,
+      reason: 'invalid-config',
+      providerId: candidate.providerId,
+      providerName: provider?.name ?? (candidate.providerId || '未知服务'),
+      modelId: candidate.modelId,
+      modelName: model?.name ?? (candidate.modelId || '未知模型'),
+    })
   }
-  return { fast: normalize('fast'), quality: normalize('quality') }
+  return { designModelPools, clearedDesignModels }
 }
 
 function normalizeBaseUrl(value: string): string {

@@ -21,6 +21,62 @@
 
 ## 当前记录
 
+## BUG-014：已落盘的原理图后台撤回被误标为待核对
+
+- 状态：已修复，真实 EDA 复测通过。
+- 来源日期：2026-12-27
+- 用户任务：用测试用例实测原生原理图 SDK 及单批次恢复。
+- 实际表现：在活动 P2 撤回三端分支后，独立文件对照表明新增器件和导线均已移除，但历史回执为写入未知、未确认保存。
+- 预期表现：恢复前仍检查草稿和版本；恢复后用稳定的磁盘数据证明目标页图元恢复。若仍无法读到稳定版本，则保持待核对，不重发撤回操作。
+- 根因：撤回后的落盘检查复用了写入前的画布状态限制，且一次采集不稳定时没有只读复采。初次实测无法进一步区分该次失败发生在活动画布状态检查还是读前后文件一致性检查。
+- 修复范围：`apps/pi-runtime/src/schematic-background.ts` 的撤回后独立读回改用保存版比对模式，允许一次只读复采；仍校验确定的页 ID、落盘状态和原始图元。撤回前的草稿保护不变。
+- 验证结果：`tests/schematic_sdk_live.mjs` 的 SDK-LIVE-05 在隔离工程重新写入并撤回三端分支，确认目标文件、画布及其他页。Runtime 原理图定向 50/50，类型检查通过。
+- 回退方式：仅回退 `undoBackgroundSchematic` 的撤回后读取改动。
+- 依据：在原生 SDK 实机验收中发现并处理。
+- 关联记录：`REQ-065`、`CHANGE-235`
+
+## BUG-013：schematic_layout 暴露的添加器件助手与工具说明不一致导致 Layout AttributeError
+
+- 状态：已修复（代码与测试通过；运行中的 Pi Runtime 需重启生效）
+- 来源日期：2026-12-23
+- 用户报告：按 `schematic_layout` 流程读取真实几何（6 个器件、0 根导线，几何哈希 `4e329cb1...`）后，布局脚本调用 `layout.add_existing` 报 `Layout object has no attribute 'add_existing'`；按工具说明改用 `add_part` 仍报 `Layout object has no attribute 'add_part'`。两次尝试只得到布局脚本接口失败，未生成布局版本、未修改原理图；用户随后明确指出“bug fix”。
+- 实际表现：`apps/pi-runtime/src/schematic-layout-python.ts` 只在受限执行命名空间提供顶层函数 `add_existing(layout, cid, **kwargs)` 和 `add_part(layout, cid, def_, ...)`，`Layout` 类没有对应方法；模型按工具说明写成 `layout.add_existing(...)` / `layout.add_part(...)` 时触发 `AttributeError`。`last-run.json` 记录 `AttributeError: 'Layout' object has no attribute 'add_part'`，`.boardx/layouts/` 下只有 `geometry.json` 与 `last-run.json`，没有 `revisions/`。
+- 预期表现：工具说明与受限执行环境接口一致；`Layout` 方法与顶层助手函数两种写法均可添加现有器件和新增器件，并保留原有 `_boardx_meta` 来源标记与编译校验。
+- 根因：工具 `promptSnippet` 和 `invalid_component_meta` 错误信息只写了 `add_existing`/`add_part`，未明确它们是顶层函数或给出调用示例；`schematic-layout-python.ts` 未将这两个助手绑定到 `Layout`，导致模型合理推断的方法调用失败。
+- 修复范围：`apps/pi-runtime/src/schematic-layout-python.ts` 在受限执行器内为 `sl.Layout` 增加 `add_existing` 和 `add_part` 包装方法并委托给原顶层助手；`apps/pi-runtime/src/schematic-layout.ts` 明确 `promptSnippet` 和 `invalid_component_meta` 的两种调用形式；`apps/pi-runtime/src/schematic-layout.test.ts` 新增 `layout.add_existing` / `layout.add_part` 回归测试。不改变原有顶层函数、几何、版本存储、写入或保存逻辑。
+- 验证结果：定向 `schematic-layout.test.ts` 7/7 通过；Pi Runtime `typecheck` 通过；全量 Runtime 测试 119/120，唯一失败为既有 `research.test.ts` 外部搜索回退断言，与本次无关；目标文件 `git diff --check` 通过。未重启运行中的 Pi Runtime，未操作真实 EDA。
+- 回退方式：回退 `apps/pi-runtime/src/schematic-layout-python.ts` 中 `_layout_add_existing`/`_layout_add_part` 与 `sl.Layout.add_existing`/`add_part` 绑定、`apps/pi-runtime/src/schematic-layout.ts` 的说明文字和 `apps/pi-runtime/src/schematic-layout.test.ts` 的新增用例后重启 Pi Runtime；无数据结构或用户数据迁移。
+- 授权依据：用户在当前指令中明确要求“bug fix”；属 Bug 快速修复范围。
+- 关联记录：`CHANGE-216`
+
+## BUG-012：带前导空白的有效 PDF 规格书被资料缓存误拒
+
+- 状态：已修复（代码与测试通过；运行中的 Pi Runtime 需重启生效）
+- 来源日期：2026-12-20
+- 用户报告：SY8081DQC 的立创商城 PDF 规格书在 Boardx 设计记忆中绑定后，资源下载报“请提供 PDF 或纯文本文件直链，已保留来源。”，无法缓存；用户明确要求“修复这个bug”。
+- 实际表现：2026-12-19 17:00 UTC 左右绑定 `atta.szlcsc.com/.../6FBB98B556B85C0B71BE59BC14B46BA3.pdf`，`downloadPublicFile` 实际返回 HTTP 200、`application/pdf`、893022 字节，但缓存校验抛错，资源保持无缓存并记录该错误；另一镜像链接 `datasheet.lcsc.com/.../8b9ea88ed1583f67c6de57f2280cfbb4.pdf` 返回 HTTP 403，与本问题无关。
+- 预期表现：内容为 PDF（允许文件头前存在空白字符或 UTF-8 BOM）的资料应被识别并缓存为 `application/pdf`；HTML 等非 PDF 响应仍应拒绝。
+- 根因：`apps/pi-runtime/src/design-resources.ts` 的 `download()` 只检查前 5 个字节是否严格等于 `%PDF-`。该规格书原始字节以单个空格 `0x20` 开头（` %PDF-1.5`），导致魔数判断失败，随后又不满足 `text/plain` 分支而抛出“请提供 PDF 或纯文本文件直链”。PDF 解析库 `unpdf` 可直接读取该原始字节。
+- 修复范围：`apps/pi-runtime/src/design-resources.ts` 新增 `isPdf()`，跳过可选 UTF-8 BOM 与 PDF 规范允许的前导空白（TAB/LF/FF/CR/空格）后检查 `%PDF-`，`download()` 改用它判断 PDF；保留原有 32 MiB 上限、`text/plain`/`text/markdown` 分支和错误提示。`apps/pi-runtime/src/design-memory.test.ts` 增加前导空白、BOM 与非 PDF 拒绝的回归用例。不修改下载器、不重写缓存字节、不改动用户设计记忆数据。
+- 验证结果：回归复现确认实际文件头为 ` %PDF-1.5` 且 `downloadPublicFile` 返回 893022 字节；`npm --prefix apps/pi-runtime run typecheck` 通过；`npm --prefix apps/pi-runtime test` 113/113 通过（含新增 PDF 识别用例）；`unpdf` 可解析该原始 PDF。未重启运行中的 Pi Runtime 或其桌面应用，未重新触发用户项目的资源缓存。
+- 回退方式：回退 `apps/pi-runtime/src/design-resources.ts` 的 `isPdf()` 及 `download()` 调用，以及 `apps/pi-runtime/src/design-memory.test.ts` 的回归用例后重启 Pi Runtime；无数据结构或用户数据迁移。
+- 授权依据：用户在当前指令中明确要求“修复这个bug”；属 Bug 快速修复范围。
+- 关联记录：`CHANGE-212`
+
+## BUG-011：中止回复后联网检索工具活动永久显示“未完成”
+
+- 状态：已修复（代码与前端构建通过；需刷新/重启 Boardx 前端生效）
+- 来源日期：2026-12-20
+- 用户报告：聊天工具卡片中的“联网检索”卡在“正在调用联网检索 / 未完成”，只读诊断后明确要求“修复”。
+- 实际表现：2026-12-19 16:46:15 UTC 发起的 `web_search` 在约 4.76 秒时随整条回复被中止，工具结果为 `This operation was aborted`；历史回看时该工具活动仍为 `running`，前端 `live=false` 将 `running` 显示为“未完成”。
+- 预期表现：回复因停止、切换页面/会话或连接中止而结束时，不应保留永久“执行中/未完成”的工具活动；历史数据中的遗留 `running` 活动应显示为明确终态。
+- 根因：前端在流被中止或未收到 `tool_end` 时通过 `replySnapshot` 持久化了仍为 `running` 的 `ToolActivity`；`ToolActivity.status` 没有中止态，`readProjects()` 只把 `run.status === 'running'` 修正为 `interrupted`，未收尾 `run.activities` 中的 `running` 活动。
+- 修复范围：`src/project-store.ts` 新增 `settleRunningActivities()`，在 `readProjects()` 读取历史 single 回复和 `src/App.tsx` 的 `sendMessage()` 最终保存快照时将遗留 `running` 活动标记为 `failed`（工具卡显示“失败”）；不改变工具执行、重启或服务端中止逻辑，不迁移或删除用户数据。
+- 验证结果：`npm run build`（`tsc -b && vite build`）通过；`git diff --check` 无新增问题。未在运行中的 Tauri/WebView2 界面上实测中止后回看路径。
+- 回退方式：回退 `src/project-store.ts` 的 `settleRunningActivities` 与 `readProjects()` 调用，以及 `src/App.tsx` 的导入和 `finally` 中 `activities` 收尾后重新构建前端；无数据结构或用户数据迁移。
+- 授权依据：用户在当前指令中明确要求“修复”该 Bug。
+- 关联记录：`CHANGE-211`
+
 ## BUG-010：get_context 将成对的占位值误作目标工程和图页
 
 - 状态：代码已修复，用户选择稍后自行重启 Pi Runtime 生效。

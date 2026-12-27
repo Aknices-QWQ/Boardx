@@ -27,13 +27,17 @@
     "active": true,
     "targets": "all",
     "resources": {
+      "../LICENSE": "licenses/boardx/LICENSE",
+      "../LICENSE-ADDITIONAL.md": "licenses/boardx/LICENSE-ADDITIONAL.md",
       "resources/ngspice/Spice64/bin/*": "ngspice/Spice64/bin/",
       "resources/ngspice/Spice64/lib/ngspice/*": "ngspice/Spice64/lib/ngspice/",
       "resources/ngspice/Spice64/share/ngspice/scripts/spinit": "ngspice/Spice64/share/ngspice/scripts/spinit",
       "resources/ngspice/Spice64/docs/COPYING": "ngspice/Spice64/docs/COPYING",
       "resources/ngspice/source/*": "ngspice/source/",
       "resources/ngspice/licenses/*": "ngspice/licenses/",
-      "resources/ngspice/THIRD-PARTY-NOTICES.md": "ngspice/THIRD-PARTY-NOTICES.md"
+      "resources/ngspice/THIRD-PARTY-NOTICES.md": "ngspice/THIRD-PARTY-NOTICES.md",
+      "resources/python/": "python/",
+      "resources/pdfium/": "pdfium/"
     },
     "icon": [
       "icons/32x32.png",

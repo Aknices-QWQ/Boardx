@@ -1,4 +1,9 @@
+// Copyright (C) 2026 Boardx contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
+
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph'
+import { schematicDrawingGuide } from './agent-policy.js'
 
 const DesignState = Annotation.Root({
   task: Annotation<string>,
@@ -10,7 +15,7 @@ const DesignState = Annotation.Root({
   review: Annotation<string>({ reducer: (_previous, next) => next, default: () => '' }),
 })
 
-export type AgentPromptRunner = (prompt: string, onEvent?: (event: unknown) => void) => Promise<string>
+export type AgentPromptRunner = (prompt: string, onEvent?: (event: unknown) => void, options?: { allowedTools?: string[]; maxToolCalls?: number }) => Promise<string>
 
 export const designStageOrder = ['requirements', 'components', 'schematic', 'simulation', 'pcb', 'review'] as const
 export type DesignStageId = typeof designStageOrder[number]
@@ -65,28 +70,28 @@ const stageContracts: Record<DesignStageId, { dependencies: string[]; output: st
     dependencies: ['requirements'],
     output: ['关键器件及其选择依据', '额定值与约束核对', '资料/目录依据或明确的待核验项'],
     acceptance: ['候选与已确认供货状态必须区分', '关键额定值应覆盖需求并说明余量', '不把无来源的器件参数写成已验证事实'],
-    tools: ['ask_user', 'lcsc_catalog', 'lcsc_', 'research'],
+    tools: ['ask_user', 'lcsc_catalog', 'lcsc_', 'research', 'pdf'],
     maxToolCalls: 16,
   },
   schematic: {
     dependencies: ['components'],
     output: ['功能分块和连接关系', '关键引脚/网络及保护连接', '实际写入时的工具回执和核验状态'],
-    acceptance: ['必须与需求和选定器件一致', '不可声称未执行的原理图写入已完成', '写入仅允许使用 Boardx 提供的原理图工具'],
-    tools: ['ask_user', 'schematic_operations', 'schematic_write', 'research'],
+    acceptance: ['必须与需求和选定器件一致', '不可声称未执行的原理图写入已完成', '写入仅允许使用 Boardx 提供的原理图工具', '实际绘图须分别报告最终网表和原生图审查证据，覆盖功能分区、横纵间距、文字避让和重复标注。缺少图片时明确视觉审查未完成，不得凭几何或保存回执判定视觉通过'],
+    tools: ['ask_user', 'schematic_operations', 'schematic_sdk_run', 'schematic_write', 'schematic_review', 'research', 'pdf'],
     maxToolCalls: 24,
   },
   simulation: {
     dependencies: ['schematic'],
     output: ['仿真是否必要及其依据', '测试边界、实际结果和限制', '对失败/跳过的明确说明'],
     acceptance: ['没有真实工具回执时不得声称仿真通过', '仿真候选与原设计区分', '修改写回必须有用户确认'],
-    tools: ['ask_user', 'schematic_operations', 'ngspice_simulate', 'research'],
+    tools: ['ask_user', 'schematic_operations', 'ngspice_simulate', 'research', 'pdf'],
     maxToolCalls: 16,
   },
   pcb: {
     dependencies: ['simulation'],
     output: ['板层与关键器件布局原则', '回流/布线约束和制造检查项', '实际写入、回读核验及保存回执'],
-    acceptance: ['计划必须与原理图和实际验证结果一致', '不得将目录读取或计划描述成已完成 PCB', '实际 PCB 写入仅使用 pcb_operations 并如实报告回执'],
-    tools: ['ask_user', 'schematic_operations', 'pcb_operations', 'research'],
+    acceptance: ['计划必须与原理图和实际验证结果一致', 'pcb_sdk_run 及 trial 只提供规划或隔离副本结果，不能称作用户 PCB 已修改', '实际 PCB 写入仅使用 pcb_operations 并如实报告回执', '超时或状态未知先用 pcb_history 核对，不能改用其他入口重发'],
+    tools: ['ask_user', 'schematic_operations', 'pcb_inspect', 'pcb_sdk_run', 'pcb_history', 'pcb_operations', 'research', 'pdf'],
     maxToolCalls: 24,
   },
   review: {
@@ -132,7 +137,7 @@ export function createDesignWorkItem(id: string, stage: DesignStageId | 'plannin
 export function selectDesignTools(workItem: DesignWorkItem, availableToolNames: string[], readOnly = false) {
   return availableToolNames.filter((name) => {
     if (!workItem.allowedTools.some((allowed) => allowed.endsWith('_') ? name.startsWith(allowed) : name === allowed)) return false
-    if (readOnly && ['schematic_write', 'pcb_operations', 'ngspice_simulate'].includes(name)) return false
+    if (readOnly && ['schematic_write', 'schematic_review', 'pcb_operations', 'ngspice_simulate'].includes(name)) return false
     return true
   })
 }
@@ -152,6 +157,7 @@ export function buildDesignWorkItemPrompt(workItem: DesignWorkItem, feedback?: s
     `验收条件：\n${workItem.acceptanceCriteria.map((item) => `- ${item}`).join('\n')}`,
     `最大重试次数：${workItem.maxRetries}`,
   ]
+  if (workItem.stage === 'schematic') sections.push(schematicDrawingGuide)
   if (feedback) sections.push(`质量模型要求修订：\n${feedback}`)
   if (recoveryReceipts?.length) {
     sections.push([
@@ -169,9 +175,13 @@ export function buildDesignWorkItemPrompt(workItem: DesignWorkItem, feedback?: s
 }
 
 export function buildDesignQualityGatePrompt(workItem: DesignWorkItem, artifact: string, recoveryReceipts?: unknown[]) {
+  const qualityInspection = workItem.stage === 'schematic' && workItem.allowedTools.includes('schematic_operations')
+    ? '按写入回执中的 target 用只读 schematic_operations 的 read_image 读取本次图页，分别检查电气连接、拓扑和图面布局。若本质量模型不支持图片或截图读取失败，明确视觉审查未完成，可继续核对网表。'
+    : workItem.stage === 'schematic' ? '仅核对已有证据。实际绘图缺少原生图时明确视觉审查未完成。' : ''
   return [
-    '你是本阶段独立质量把关模型。只核对输入、工作项验收条件、产物和提供的工具回执。',
+    '你是本阶段独立质量把关模型。核对输入、工作项验收条件、产物和工具回执。',
     '对器件选型、关键额定值、电气拓扑、安全边界及布局取舍作独立判断；必要时明确选择或否决候选并说明依据。若出现关键规格错误、依据不足、目标副作用未核验或产物违反验收条件，第一行输出 `REVISE:`，并给出具体纠正决定及必须补齐的证据。否则第一行输出 `PASS`，随后简述依据。不要因为措辞或格式偏好拒绝。',
+    qualityInspection,
     `工作项：\n${JSON.stringify(workItem, null, 2)}`,
     `阶段产物：\n${artifact}`,
     `工具回执：\n${JSON.stringify(recoveryReceipts ?? [], null, 2)}`,
@@ -257,8 +267,16 @@ export async function runDesignWorkItem(
       return { artifact, metrics, retryCount: attempt, passed: false, verification: { status: 'failed', method: 'quality_model_review', result: reason, escalation } }
     }
 
-    const gate = await runner(buildDesignQualityGatePrompt(boundedWorkItem, artifact, options.recoveryReceipts), onEvent, 'quality', [], 0)
+    const hasDrawing = options.recoveryReceipts?.some(item => {
+      const receipt = item as { toolName?: string; isError?: boolean; target?: { projectUuid?: string; sheetId?: string }; saved?: boolean; verified?: boolean }
+      return receipt?.toolName === 'schematic_write' && !receipt.isError && receipt.saved === true && receipt.verified === true && receipt.target?.projectUuid && receipt.target.sheetId
+    })
+    const gateBudget = hasDrawing && workItem.stage === 'schematic' && tools.includes('schematic_operations') ? Math.min(2, remainingToolCalls) : 0
+    const gateTools = gateBudget ? ['schematic_operations'] : []
+    const gateItem = { ...boundedWorkItem, allowedTools: gateTools, maxToolCalls: gateBudget }
+    const gate = await runner(buildDesignQualityGatePrompt(gateItem, artifact, options.recoveryReceipts), onEvent, 'quality', gateTools, gateBudget)
     metrics.push(gate.metrics)
+    remainingToolCalls = Math.max(0, remainingToolCalls - Math.max(0, Math.floor(gate.metrics.toolCalls)))
     if (!gate.error && /^\s*PASS\b/i.test(gate.text)) {
       return { artifact, metrics, retryCount: attempt, passed: true, verification: { status: 'passed', method: 'quality_model_gate', result: gate.text.trim() } }
     }
@@ -299,7 +317,8 @@ export function buildHardwareDesignGraph(runAgent: AgentPromptRunner) {
     .addNode('schematic_agent', async (state, config) => ({
       schematic: await runAgent([
         '你是原理图工程师。基于已选器件整理电路分块、关键连接、引脚分配和保护网络。EDA 操作仅使用 Boardx 提供的嘉立创 EDA 接口，不连接其他 EDA，也不用自绘图片代替真实原理图成果。',
-        '默认用文字或标准连接清单描述候选电路，不执行命令、不检索外部资料、不调用工具。用户明确要求实际改图时，使用 schematic_write 直接写入、核验并保存，无需 Review 审批；能力不可用时说明限制，不得改用其他工具绕过。',
+        '默认用文字或标准连接清单描述候选电路，不执行命令、不检索外部资料、不调用工具。只有工作项和本次用户任务均明确要求实际改图时，才可使用 schematic_write；不因进入原理图阶段而自动写图。',
+        schematicDrawingGuide,
         `需求分析：\n${state.requirements}`,
         `器件选型：\n${state.components}`,
       ].join('\n\n'), observeStage(config, '原理图')),
@@ -326,14 +345,14 @@ export function buildHardwareDesignGraph(runAgent: AgentPromptRunner) {
     }))
     .addNode('design_review_agent', async (state, config) => ({
       review: await runAgent([
-        '你是独立设计审查工程师。检查约束、器件额定值、原理图连接、仿真证据和 PCB 风险。列出未解决问题和需要人工批准的决策。不要将计划描述成已完成，也不要声称未执行的仿真通过。',
-        '只检查传入的阶段产物，不执行命令、不检索外部资料、不调用工具。',
+        '你是独立设计审查工程师。检查约束、器件额定值、原理图连接和图面审查证据、仿真证据和 PCB 风险。分别说明电气与视觉检查的覆盖范围，未见原生图不得声称已看图。列出未解决问题和需要人工批准的决策。不要将计划描述成已完成，也不要声称未执行的仿真通过。',
+        '只检查传入的阶段产物和工具回执，不执行命令、不检索外部资料、不写入图纸。若原理图阶段产物缺少本轮原生图审查结果，标记视觉检查未完成。',
         `需求：\n${state.requirements}`,
         `器件：\n${state.components}`,
         `原理图：\n${state.schematic}`,
         `仿真：\n${state.simulation}`,
         `PCB：\n${state.pcb}`,
-      ].join('\n\n'), observeStage(config, '设计审查')),
+      ].join('\n\n'), observeStage(config, '设计审查'), { allowedTools: [], maxToolCalls: 0 }),
     }))
     .addEdge(START, 'requirements_agent')
     .addEdge('requirements_agent', 'component_agent')

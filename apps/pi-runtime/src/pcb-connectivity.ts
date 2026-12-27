@@ -58,15 +58,44 @@ async function capture() {
     const [dx,dy]=turn(nm(slot.offset[0]),nm(slot.offset[1]),rotation);
     return capsule(nm(x)+dx,nm(y)+dy,rotation+slot.rotation,nm(slot.length),nm(slot.width));
   }
+  function polygonContainsDrill(path,x,y,diameter) {
+    if (!Array.isArray(path) || path.length<9 || path.length>129 || path.length%2!==1 || path[2]!=='L' ||
+        path[0]!==path.at(-2) || path[1]!==path.at(-1)) return false;
+    const coordinates=[path[0],path[1],...path.slice(3,-2)];
+    if (!coordinates.every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9)) return false;
+    const points=[];
+    for (let i=0;i<coordinates.length;i+=2) points.push([2n*nm(coordinates[i]),2n*nm(coordinates[i+1])]);
+    if (new Set(points.map(String)).size!==points.length) return false;
+    const edges=points.map((a,i)=>({a,b:points[(i+1)%points.length]}));
+    const center=[2n*nm(x),2n*nm(y)], radius=nm(diameter)+observedError;
+    const min=(a,b)=>a<b?a:b, max=(a,b)=>a>b?a:b;
+    let inside=false;
+    for (const [i,{a,b}] of edges.entries()) {
+      if (a[0]!==b[0] && a[1]!==b[1] || distanceSq(center,{a,b})<=radius**2n) return false;
+      const c=edges[(i+1)%edges.length].b;
+      if (a[0]===b[0] && b[0]===c[0] && (b[1]-a[1])*(c[1]-b[1])<0n ||
+          a[1]===b[1] && b[1]===c[1] && (b[0]-a[0])*(c[0]-b[0])<0n) return false;
+      for (let j=i+2;j<edges.length;j++) {
+        if (i===0 && j===edges.length-1) continue;
+        const {a:c,b:d}=edges[j];
+        if ([0,1].every(axis=>max(min(a[axis],b[axis]),min(c[axis],d[axis]))<=min(max(a[axis],b[axis]),max(c[axis],d[axis])))) return false;
+      }
+      if ((a[1]>center[1])!==(b[1]>center[1]) && a[0]>center[0]) inside=!inside;
+    }
+    return inside;
+  }
   function platedPad(item) {
     const hole=item.getState_Hole?.(), pad=item.getState_Pad?.(), special=item.getState_SpecialPad?.();
     const x=item.getState_X?.(), y=item.getState_Y?.(), rotation=item.getState_Rotation?.();
     if (!twoLayer || item.getState_Layer?.()!==12 || item.getState_Metallization?.()!==true ||
         !Array.isArray(special) || special.length || !Array.isArray(hole) || !Array.isArray(pad) ||
-        !Number.isFinite(rotation) || ![x,y,hole[1],pad[1],pad[2]].every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) ||
-        hole[1]<=0 || Math.min(pad[1],pad[2])<=hole[1]) return null;
+        !Number.isFinite(rotation) || ![x,y,hole[1]].every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) || hole[1]<=0) return null;
     const [shape,width,height,radius]=pad;
     const offset=[item.getState_HoleOffsetX?.(),item.getState_HoleOffsetY?.()];
+    if (shape==='POLYGON' && pad.length===2 && hole.length===2 && hole[0]==='ROUND' && offset.every(value=>value===0)) {
+      return polygonContainsDrill(width,x,y,hole[1]) ? [x,y,rotation,pad,hole] : null;
+    }
+    if (![width,height].every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) || Math.min(width,height)<=hole[1]) return null;
     if (hole[0]==='SLOT' && hole.length===3 && shape==='OVAL' && pad.length===3 && width!==height && rotation%90===0) {
       const angle=item.getState_HoleRotation?.();
       if (!Number.isFinite(angle) || angle%90!==0 || ![hole[2],...offset].every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) ||
@@ -84,7 +113,7 @@ async function capture() {
   function outsideOpening(line, plated) {
     const [x1,y1,x2,y2,width]=line.map(nm);
     const cut=opening(plated);
-    const limit=cut.radius-width+(plated[5]?observedError:0n);
+    const limit=cut.radius-width+(plated[5] || plated[3][0]==='POLYGON' ? observedError : 0n);
     if (limit<=0n) return true;
     return [[2n*x1,2n*y1],[2n*x2,2n*y2]].some(p=>distanceSq(p,cut)>=limit**2n);
   }
@@ -97,7 +126,7 @@ async function capture() {
     const start=x1===cx && y1===cy, end=x2===cx && y2===cy;
     if (start===end) return false;
     const cut=opening(plated), at=[2n*cx,2n*cy];
-    if (!slot && nm(Math.min(shape[1],shape[2]))<=cut.radius+observedError) return false;
+    if (!slot && shape[0]!=='POLYGON' && nm(Math.min(shape[1],shape[2]))<=cut.radius+observedError) return false;
     if (cut.radius<=observedError || distanceSq(at,cut)>=(cut.radius-observedError)**2n) return false;
     return distanceSq(start ? [2n*x2,2n*y2] : [2n*x1,2n*y1],cut)>(cut.radius+observedError)**2n;
   }

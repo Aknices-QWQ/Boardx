@@ -104,6 +104,7 @@ test('native connectivity requires supported contacts and a continuous same-net 
   let omitPadFromLine = false
   let pinOwnerMatches = true
   let useSlot = false
+  let usePolygon = false
   const header = 'f8d13093542ed775', headerPin = `${header}e10`
   let viaType = 0
   let copperLayers = [1, 2]
@@ -123,7 +124,8 @@ test('native connectivity requires supported contacts and a continuous same-net 
     getState_Layer: () => 12, getState_Hole: () => useSlot ? ['SLOT', 12, 24] : ['ROUND', 12], getState_Metallization: () => plated,
     getState_HoleOffsetX: () => useSlot ? -0.5 : 0, getState_HoleOffsetY: () => 0, getState_HoleRotation: () => useSlot ? 90 : 0,
     getState_SpecialPad: () => [], getState_X: () => 10, getState_Y: () => 0, getState_Rotation: () => 0,
-    getState_Pad: () => useSlot ? ['OVAL', 20, 32] : ['ELLIPSE', 20, 20],
+    getState_Pad: () => usePolygon ? ['POLYGON', [0, -10, 'L', 20, -10, 20, 10, 0, 10, 0, -10]] :
+      useSlot ? ['OVAL', 20, 32] : ['ELLIPSE', 20, 20],
     getConnectedPrimitives: async () => [left, right] }
   const eda = {
     dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: target.projectUuid }) },
@@ -179,6 +181,12 @@ test('native connectivity requires supported contacts and a continuous same-net 
   assert.equal((await run()).status, 'unknown')
   insideDrill = false
   assert.deepEqual((await run()).throughPadIds, [headerPin])
+  useSlot = false
+  usePolygon = true
+  assert.deepEqual((await run()).throughPadIds, [headerPin])
+  insideDrill = true
+  assert.equal((await run()).status, 'unknown')
+  insideDrill = false
   plated = false
   assert.equal((await run()).status, 'unknown')
 })

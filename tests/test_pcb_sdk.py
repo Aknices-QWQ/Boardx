@@ -364,6 +364,38 @@ class ThroughViaTests(unittest.TestCase):
 
 
 class PlatedPadTests(unittest.TestCase):
+    def test_round_drilled_polygon_uses_its_real_contour_and_two_layers(self):
+        data = native_fixture()
+        c = data['objects']['components']['value'][0]
+        outline = [180, 80, 'L', 216, 80, 216, 140, 180, 140, 180, 80]
+        c['pads'][1].update(Layer=12, Metallization=True, Hole=['ROUND', 14], HoleOffsetX=0, HoleOffsetY=0,
+                            Pad=['POLYGON', outline], X=200, Y=110, Rotation=90)
+        snapshot = project_observation(data)
+        self.assertEqual(len(project_observation(data, include_polygons=False).parts[0].pads), 1)
+        rules = Rules('fixture', mil(5), mil(6), 0)
+        scope = Scope('polygon', snapshot.outline.outer, (), {'VDD', 'GND'}, {'Top', 'Bottom'})
+        snapshot = replace(snapshot, rules=rules, tracks=(*snapshot.tracks,
+            Track('unrelated', 'GND', 'Bottom', mil(4), (point(mil(270), mil(100)), point(mil(270), mil(110))))))
+        board = Board(BoardSnapshot.from_dict(snapshot.to_dict()), scope)
+        pad = board.part('C1').pad('2')
+        self.assertEqual(pad.drill_diameter, mil(14))
+        q = lambda x, y: point(mil(x), mil(y))
+        for start, end, expected in ((q(140, 110), pad.center, set()),
+                                     (q(198, 110), q(202, 110), {'COPPER_INSIDE_PAD_DRILL', 'CONNECTION_OPEN'})):
+            draft = board.fork('contact')
+            draft.trace(net='VDD', layer='Top', width=mil(5), points=[start, end])
+            draft.require_connection('c.1', 'c.2')
+            self.assertEqual({issue.code for issue in draft.check().issues if issue.status == 'fail'}, expected)
+        for x, violates in ((223, True), (227, False)):
+            draft = board.fork('clearance')
+            draft.trace(net='GND', layer='Bottom', width=mil(5), points=[q(x, 107), q(x, 113)])
+            self.assertEqual('COPPER_CLEARANCE' in codes(draft.check()), violates)
+        c['pads'][1]['Layer'] = 1
+        self.assertEqual(len(project_observation(data).parts[0].pads), 1)
+        c['pads'][1]['Layer'] = 12
+        c['pads'][1]['Pad'][1] = outline[:-2]
+        self.assertEqual(len(project_observation(data).parts[0].pads), 1)
+
     def test_offset_slot_keeps_its_opening_and_direction_on_both_layers(self):
         data = native_fixture()
         c = data["objects"]["components"]["value"][0]

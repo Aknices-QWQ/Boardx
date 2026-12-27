@@ -154,6 +154,26 @@ test('compares saved plated slot axes and signed offsets after a quarter-turn', 
   }
 })
 
+test('verifies a round drilled polygon by its rotated contour and rejects a changed edge', async t => {
+  const { compare, pcbPath, source, observation } = await fixture(t)
+  const footprint = line('PAD', { layerId: 12, num: '1', padType: 'NORMAL', centerX: -100, centerY: 0, padAngle: 0,
+    plated: true, hole: { holeType: 'ROUND', width: 14, height: 14 }, padOffsetX: 0, padOffsetY: 0,
+    defaultPad: { padType: 'POLYGON', path: [-120, -10, 'L', -80, -10, -80, 10, -120, 10, -120, -10] }, specialPad: [] }, 'pin')
+  const attr = line('ATTR', { parentId: 'c1', key: 'Footprint', value: 'library' })
+  const saved = source.replace(line('COMPONENT', { x: 900 }, 'c1'), footprint).replace(
+    line('ATTR', { parentId: 'c1', key: 'Designator', value: 'C1' }), `${attr}|\r\n${line('ATTR', { parentId: 'c1', key: 'Designator', value: 'C1' })}`)
+  await writeFile(pcbPath, saved)
+  const land = [20, -87.6, 'L', 20, -47.6, 40, -47.6, 40, -87.6, 20, -87.6]
+  const live = { Layer: 12, Metallization: true, Hole: ['ROUND', 14], HoleOffsetX: 0, HoleOffsetY: 0, SpecialPad: [],
+    Pad: ['POLYGON', land], X: 30, Y: -67.6, Rotation: 270 }
+  Object.assign(observation.objects.components.value[0]!.pads[0]!, live)
+  Object.assign(observation.objects.pads.value[0]!, live)
+  assert.equal((await compare()).parity, 'matched')
+  assert.deepEqual((await compare()).checked.throughPads, { saved: 1, canvas: 1 })
+  land[3] = 21
+  assert.deepEqual((await compare()).differences, [{ category: 'throughPads', id: 'c1pin', status: 'changed' }])
+})
+
 test('rejects concurrent board or manifest changes and a file with the wrong PCB identity', async t => {
   const { compare, projectPath, pcbPath, source, manifest, observation } = await fixture(t)
   await assert.rejects(compare(async () => {

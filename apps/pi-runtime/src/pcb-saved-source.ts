@@ -89,16 +89,40 @@ function platedSlot(shape: unknown, hole: unknown[], x: unknown, y: unknown, rot
     width, length, slotRotation % 180_000_000, nm(offsetX), nm(offsetY)]
 }
 
+function polygonThroughPad(path: unknown, drill: unknown, x: unknown, y: unknown, place: (x: number, y: number) => number[]) {
+  if (!Array.isArray(path) || path.length < 9 || path.length > 513 || path.length % 2 !== 1 || path[2] !== 'L' ||
+      path[0] !== path.at(-2) || path[1] !== path.at(-1)) return
+  const hole = nm(drill)
+  if (hole <= 0) return
+  const coordinates = [path[0], path[1], ...path.slice(3, -2)]
+  const points: number[][] = []
+  for (let i = 0; i < coordinates.length; i += 2) {
+    const x = coordinates[i], y = coordinates[i + 1]
+    if (typeof x !== 'number' || typeof y !== 'number') return
+    points.push(place(x, y).map(nm))
+  }
+  // The renderer can reorder the start point and winding of the same footprint contour.
+  if (new Set(points.map(String)).size !== points.length) return
+  const start = points.reduce((best, point, i) => point[0]! < points[best]![0]! ||
+    point[0] === points[best]![0] && point[1]! < points[best]![1]! ? i : best, 0)
+  const ring = [...points.slice(start), ...points.slice(0, start)]
+  const reverse = [ring[0], ...ring.slice(1).reverse()]
+  return ['polygon', units(x, 10), units(y, 10), hole, JSON.stringify(ring) < JSON.stringify(reverse) ? ring : reverse]
+}
+
 function canvasThroughPad(item: Row) {
   if (item.Layer !== 12 || item.Metallization !== true || !Array.isArray(item.Hole) ||
       !Array.isArray(item.SpecialPad) || item.SpecialPad.length !== 0) return
   if (item.Hole[0] === 'SLOT') return platedSlot(item.Pad, item.Hole, item.X, item.Y, item.Rotation, item.HoleRotation, item.HoleOffsetX, item.HoleOffsetY)
   if (item.Hole.length === 2 && item.Hole[0] === 'ROUND' && item.HoleOffsetX === 0 && item.HoleOffsetY === 0) {
+    if (Array.isArray(item.Pad) && item.Pad.length === 2 && item.Pad[0] === 'POLYGON') {
+      return polygonThroughPad(item.Pad[1], item.Hole[1], item.X, item.Y, (x, y) => [x, y])
+    }
     return plainThroughPad(item.Pad, item.Hole[1], item.X, item.Y, item.Rotation)
   }
 }
 
-function savedThroughPad(pad: Row, pose: number[]) {
+function savedThroughPad(pad: Row, pose: number[], component: Row) {
   const hole = pad.hole as Row | null | undefined
   const land = pad.defaultPad as Row | null | undefined
   if (pad.layerId !== 12 || pad.padType !== 'NORMAL' || pad.plated !== true || !hole || !land ||
@@ -116,7 +140,16 @@ function savedThroughPad(pad: Row, pose: number[]) {
       pad.relativeAngle, pad.padOffsetX, pad.padOffsetY)
     if (geometry) return { category: 'platedSlots' as const, geometry }
   } else if (hole.holeType === 'ROUND' && hole.width === hole.height && pad.padOffsetX === 0 && pad.padOffsetY === 0) {
-    const geometry = plainThroughPad(shape, hole.width, ...position)
+    let geometry
+    if (land.padType === 'POLYGON' && angle(pad.padAngle) === 0) {
+      const place = (x: number, y: number) => {
+        const [rx, ry] = [[x, y], [-y, x], [-x, -y], [y, -x]][rotation / 90_000_000]!
+        return [rx! + (component.x as number), ry! + (component.y as number)]
+      }
+      geometry = polygonThroughPad(land.path, hole.width, position[0], position[1], place)
+    } else {
+      geometry = plainThroughPad(shape, hole.width, ...position)
+    }
     if (geometry) return { category: 'throughPads' as const, geometry }
   }
 }
@@ -125,6 +158,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   const board = maps()
   const designators = new Map<string, unknown>()
   const componentFootprints = new Map<string, unknown>()
+  const componentRows = new Map<string, Row>()
   const footprints = new Map<string, Map<string, unknown>>()
   const padLinks: { id: string; owner: string; number: string; pin: string }[] = []
   let docFound = false
@@ -163,6 +197,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
         case 'COMPONENT': {
           const row = body()
           put(board.components, header.id, [integer(row.layerId), nm(row.x), nm(row.y), angle(row.angle)])
+          componentRows.set(text(header.id), row)
           break
         }
         case 'ATTR': {
@@ -207,7 +242,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     const pose = board.components.get(owner) as number[] | undefined
     const pad = typeof footprintId === 'string' ? footprints.get(footprintId)?.get(pin) as Row | undefined : undefined
     if (!pose || !pad || pad.num !== number) continue
-    const geometry = savedThroughPad(pad, pose)
+    const geometry = savedThroughPad(pad, pose, componentRows.get(owner)!)
     if (geometry) put(board[geometry.category], id, geometry.geometry)
   }
   for (const [id, pose] of board.components) board.components.set(id, [designators.get(id) ?? null, pose])

@@ -211,6 +211,8 @@ Boardx 是基于 Tauri、React、Rust 和 Pi Runtime 的自主硬件设计工作
 
 ## 最近更新
 
+2026-12-27 完成 `REQ-077`：GitHub README 加入“正在施工中”二次元横幅，中文默认显示，可切换英文。见 `CHANGE-269`。
+
 2026-12-27 完成 `REQ-076`：创建每日 23:30 的 Windows 计划任务自动推送 `main` 到 GitHub，并创建首次快照 `796015b`。见 `DEC-047`、`CHANGE-264`。
 
 2026-12-27 完成 `REQ-075`：Boardx 自有代码采用 AGPL-3.0-only 和来源保护附加条款。见 `DEC-046`、`CHANGE-261`。

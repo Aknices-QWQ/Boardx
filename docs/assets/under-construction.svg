@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="300" viewBox="0 0 960 300" role="img" aria-labelledby="title description">
+  <title id="title">正在施工中 · Under construction</title>
+  <desc id="description">戴着浅蓝色安全帽的 Q 版工程师在焊电路板。电路还在跑，功能还在焊。</desc>
+  <!-- SPDX-License-Identifier: AGPL-3.0-only. See LICENSE-ADDITIONAL.md at the repository root. -->
+  <defs>
+    <pattern id="dots" width="15" height="15" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.15" fill="#8eb2bc" opacity=".55"/>
+    </pattern>
+    <pattern id="stripes" width="18" height="18" patternUnits="userSpaceOnUse" patternTransform="rotate(40)">
+      <rect width="8" height="18" fill="#edc483"/>
+    </pattern>
+    <clipPath id="frame">
+      <rect x="1" y="1" width="958" height="298" rx="24"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <path fill="#fff8eb" d="M0 0h960v300H0z"/>
+    <path fill="#d5eced" d="M626 0h334v300H478z"/>
+    <path fill="url(#dots)" d="M626 0h334v300H478z"/>
+    <path d="M626 0 478 300" stroke="#a8d1d6" stroke-width="2"/>
+    <path fill="#fbe0ad" d="M0 279h960v21H0z"/>
+    <path fill="url(#stripes)" d="M0 279h960v21H0z"/>
+    <path d="M0 279h960" stroke="#273b47" stroke-width="2.5"/>
+
+    <g fill="none" stroke="#7caab1" stroke-width="2" stroke-linecap="round">
+      <path d="M808 22h48l19 19h53m-93 206h39l23-23h63M538 227h30l24-24h15"/>
+      <circle cx="928" cy="41" r="4" fill="#d5eced"/>
+      <circle cx="538" cy="227" r="4" fill="#d5eced"/>
+    </g>
+    <circle cx="751" cy="154" r="108" fill="#e9f5f2" stroke="#b6dade" stroke-width="2"/>
+
+    <g font-family="ui-monospace, Consolas, monospace" font-weight="700">
+      <rect x="49" y="42" width="209" height="30" rx="15" fill="#263a46"/>
+      <circle cx="66" cy="57" r="3.5" fill="#ffd08a"/>
+      <text x="78" y="61" fill="#fff8eb" font-size="12" letter-spacing="1.5">BOARDX / DEV LOG</text>
+      <text x="50" y="228" fill="#476472" font-size="12" letter-spacing="2">UNDER CONSTRUCTION</text>
+    </g>
+    <g font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'WenQuanYi Zen Hei', sans-serif" fill="#263a46">
+      <text x="45" y="142" font-size="58" font-weight="800" letter-spacing="2">正在施工中</text>
+      <text x="51" y="193" font-size="21" font-weight="600" letter-spacing="1">电路还在跑，功能还在焊。</text>
+    </g>
+    <path d="M50 156h267" stroke="#e8b364" stroke-width="4" stroke-linecap="round"/>
+
+    <!-- Original chibi technician and workbench. -->
+    <g stroke="#263a46" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+      <path fill="#40576a" d="M691 96c-21 7-35 33-31 63 2 17 10 29 5 41l35-5 80 1 43-2c-12-9-5-26-6-40 1-28-14-50-38-58z"/>
+      <path fill="#8fbfc6" d="M692 208c9-17 25-23 45-22 26-3 50 6 57 29l8 34H680z"/>
+      <path fill="#ffdfc8" d="M725 181h26v16l-13 9-13-9z"/>
+      <path fill="#fff5de" d="m704 197 16-6 18 15-15 9zm47-6 17 6-14 18-16-9z"/>
+      <path fill="#f9cb83" d="M703 202h13v47h-16zm58 0h13l5 47h-16z"/>
+      <path fill="#ffdfc8" d="M680 139c-12-4-17 12-9 22l13 6c5 17 23 23 52 24 27 1 47-8 54-23l10-7c7-8 5-23-8-22l-5-18-22-20-62 6z"/>
+      <path fill="#40576a" d="M676 146c-3-15 1-27 13-38 15-16 40-23 60-21 23 2 44 14 48 43l-4 18c-12-4-20-16-25-30-10 15-24 22-43 25l9-15c-10 11-27 17-44 17l-2 12z"/>
+      <path d="M703 154q8-10 17-2m39-1q8-8 16 0" fill="none"/>
+      <ellipse cx="713" cy="159" rx="4.2" ry="6.4" fill="#263a46" stroke="none"/>
+      <ellipse cx="766" cy="158" rx="4.2" ry="6.4" fill="#263a46" stroke="none"/>
+      <path d="M733 170q6 7 12 0" stroke-width="2.5" fill="none"/>
+      <path d="M696 167h6m74 0h6" stroke="#e9978e" stroke-width="3.3"/>
+
+      <path fill="#9ccfd5" d="M666 113c0-41 28-68 70-68 40 0 69 26 72 66l-20 8-102 5z"/>
+      <path fill="#c7e9eb" d="M713 104c0-26 8-50 17-61h16c11 12 19 36 19 58"/>
+      <path fill="#c7e9eb" d="M658 119c-2-6 5-11 13-12l126-6c8 0 19 5 19 11 0 8-10 11-21 12l-123 10c-9 0-13-6-14-15z"/>
+      <path fill="none" stroke="#517a89" stroke-width="2.5" d="M687 94q4-14 15-22m27 16h9l5-6h10"/>
+      <circle cx="728" cy="88" r="3" fill="#fff8eb" stroke="#517a89" stroke-width="1.8"/>
+
+      <path fill="#8fbfc6" d="M692 210q-19-2-27 15l-6 12 18 9 18-18m91-17q11 13 12 22l-10 14-22-5 12-20"/>
+      <path fill="#ffdfc8" d="M658 235c-9-4-15-2-15 4 0 4 6 7 12 8l19 3 4-9zm107-1c-12-2-18 2-17 8 1 6 11 5 20 4l13-3-4-10z"/>
+
+      <path fill="#f9db9e" d="M595 249h300v12H595z"/>
+      <path fill="#6fa7a3" d="M715 229h-45l-14 16h65l13-10z"/>
+      <path fill="#f8d786" stroke="none" d="M668 237h15v3h-18zm38-5h11v3h-11z"/>
+      <path fill="#364b59" stroke-width="1.7" d="M691 231h14l-4 8h-15z"/>
+      <path fill="#f5b27d" d="m653 216-22-20 7-8 26 21-1 7z"/>
+      <path d="m659 214 19 15" stroke="#496978"/>
+      <path d="M628 190c-9-6-16-7-22-2-8 6-7 12-13 15" fill="none" stroke-width="2.4"/>
+    </g>
+
+    <g fill="#f4cc83" stroke="#a37035" stroke-width="1.7" stroke-linejoin="round">
+      <path d="M834 105q1 14 12 16-11 2-12 15-2-13-13-15 11-2 13-16z"/>
+      <path d="M608 130q2 10 10 11-8 2-10 11-2-9-10-11 8-1 10-11z"/>
+      <path d="M680 215v-6m7 9 5-4m-19 5-5-4" fill="none" stroke-linecap="round"/>
+    </g>
+  </g>
+  <rect x="1" y="1" width="958" height="298" rx="24" fill="none" stroke="#263a46" stroke-width="2"/>
+</svg>

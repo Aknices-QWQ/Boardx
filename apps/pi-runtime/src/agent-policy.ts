@@ -66,7 +66,7 @@ export function boardxAgentPolicy(workspace: string, mode: DrawingMode = 'normal
 const optionalToolArguments: ExtensionFactory = pi => {
   pi.on('before_provider_request', ({ payload }, ctx) => {
     if (ctx.model?.api !== 'openai-responses' || !payload || typeof payload !== 'object' || !('tools' in payload) || !Array.isArray(payload.tools)) return
-    const tools = payload.tools.map(tool => tool?.type === 'function' && ['schematic_operations', 'schematic_review', 'schematic_sdk_run', 'pdf'].includes(tool.name)
+    const tools = payload.tools.map(tool => tool?.type === 'function' && ['schematic_operations', 'schematic_review', 'schematic_sdk_run', 'pdf', 'project_context'].includes(tool.name)
       ? { ...tool, strict: false } : tool)
     return { ...payload, tools }
   })
@@ -74,11 +74,11 @@ const optionalToolArguments: ExtensionFactory = pi => {
 
 export const foregroundDesignInstruction = '每轮先判断任务范围。用户要求从头完成整板或跨选型、原理图、仿真、PCB 的多阶段硬件设计时，留在当前聊天会话前台持续完成，不要转交后台长程流程或其他会话。按用户要求正常使用工具推进检索、选型、EDA 操作、仿真与核验，直到任务完成或确实受阻；EDA、写入、仿真和安全约束仍按现有规则执行。只询问会阻止安全或正确完成的关键问题，不要一次列出所有细节；过程中用简短自然的中文说明当前在做什么，不要预先输出详尽计划，也不要重复汇报阶段进度。只依据工具回执和实际核验结果报告结论，不把计划、候选或未完成步骤说成已完成。多阶段硬件设计在关键决策、可能改变设计的关键写入前以及最终交付前使用 design_checkpoint 做独立复核，普通工具调用、局部操作和一般咨询不要调用；只在同一前台对话中正常调用，不另开会话、不输出独立报告，保持聊天连续性。没有 design_checkpoint 或核验回执支持时不得声称复核通过。普通咨询、仅讨论方案和局部操作同样留在聊天中。'
 
-export function createBoardxResourceLoader(workspace: string, mode: DrawingMode = 'normal', routeDesign = false, promptSkills?: ExtensionFactory, toolNames?: readonly string[]) {
+export function createBoardxResourceLoader(workspace: string, mode: DrawingMode = 'normal', routeDesign = false, promptSkills?: ExtensionFactory, toolNames?: readonly string[], projectContext?: ExtensionFactory) {
   return new DefaultResourceLoader({
     cwd: workspace,
     agentDir: getAgentDir(),
-    extensionFactories: [toonToolResults, optionalToolArguments, ...(promptSkills ? [promptSkills] : [])],
+    extensionFactories: [toonToolResults, optionalToolArguments, ...(promptSkills ? [promptSkills] : []), ...(projectContext ? [projectContext] : [])],
     // Keep Pi's existing resources and tools; append the product policy on every
     // session creation/reload, including sessions restored from chat history.
     appendSystemPromptOverride: (existing) => [...existing, boardxAgentPolicy(workspace, mode, toolNames), ...(routeDesign ? [

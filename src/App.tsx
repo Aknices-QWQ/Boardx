@@ -958,7 +958,7 @@ function App() {
           signal: reply.controller.signal,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            prompt: reply.prompt, workspacePath, edaProjectUuid: project.edaProjectUuid, conversationId: session.id, replyId: reply.id,
+            prompt: reply.prompt, workspacePath, projectId: project.id, edaProjectUuid: project.edaProjectUuid, conversationId: session.id, replyId: reply.id,
             previousConversation: previousConversationText(session.runs), drawingMode: message.drawingMode, edaOffline,
           }),
         })
@@ -2134,6 +2134,7 @@ function previousConversationText(runs: Run[]) {
   const sections: string[] = []
   let length = 0
   for (const run of runs) {
+    if (/^\/memory(?:\s|$)/.test(run.prompt.trim())) continue
     const lines = [run.sourceReplyId ? `长程设计：${run.status}` : `用户：${run.prompt}`]
     if (run.timeline?.length) {
       for (const item of run.timeline) {

@@ -3,6 +3,7 @@
 ## 架构与 SDK
 
 - [系统架构](architecture.md)
+- [Agent Runtime 上下文、工程记忆与 Benchmark](agent-context-memory.md)
 - [原理图多人协作需求](schematic-collaboration-requirements.md)
 - [原理图相对布局 SDK](schematic-layout-sdk.md)
 - [SCH Agent 开发阶段持续改进系统](sch-agent-dev-improvement.md)

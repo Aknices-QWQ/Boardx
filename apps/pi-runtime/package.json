@@ -5,6 +5,8 @@
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
+    "test:context": "node --import tsx --test src/project-context.test.ts ../../tests/project-context-runtime.test.mjs",
+    "bench:context:live": "tsx src/project-context-live.ts",
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
     "pcb_sdk_run": "tsx src/pcb-sdk.ts",

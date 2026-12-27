@@ -409,6 +409,10 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
     throw new Error('已核验的覆铜证据与当前保存版不一致，请重新采集。')
   }
   const pours = pouredCopper?.islands.length ? baseline.pouredContours ?? [] : []
+  const slots = baseline.nonPlatedSlots ?? []
+  if (patch.operations.some(op => op.type === 'move' && slots.some(slot => slot.ownerId === op.partId))) {
+    throw new Error('试验不能移动包含固定非镀槽孔的器件。')
+  }
   if (pours.length) {
     const verifiedIds = new Set(pouredCopper!.islands.map(island => island.id))
     if (pours.length !== baseline.checked.poured?.saved || verifiedIds.size !== pours.length ||
@@ -432,7 +436,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
     if (copied.manifestRevision !== baseline.manifestRevision || copied.boardRevision !== baseline.boardRevision) {
       throw new Error('复制前后源工程的保存版本不同，不运行试验。')
     }
-    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, pours, baseline.nonPlatedSlots ?? [],
+    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, pours, slots,
       () => { trialWriteAttempted = true }, signal)
     await assertSourceUnchanged()
     const evidence = { planId, candidateId: candidate.candidateId, sourceTarget: target, trialTarget, trialManifest: dest,
@@ -462,8 +466,8 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     if (!baselineDrc || baselineDrc.status === 'unknown') throw new Error('试验副本未取得完整原生 DRC 基线。')
     const trackConstraints = await readTrackConstraints(trialTarget, patch.operations)
     const viaConstraints = vias.length ? await readViaConstraints(trialTarget, vias) : undefined
-    if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm, new Set(topPolygons.map(pad => pad.id)), slots)
     const slotArtwork = slots.length ? await verifySlotArtwork(trialTarget, before, slots, signal) : undefined
+    if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm, new Set(topPolygons.map(pad => pad.id)), slots)
     signal?.throwIfAborted()
     onWrite()
     const groupId = await trialGroup(trialTarget, 'begin')

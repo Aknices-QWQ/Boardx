@@ -10,7 +10,7 @@ type Target = { projectUuid: string; pcbUuid: string }
 type Row = Record<string, unknown>
 export type PlacementIdentityTarget = { deviceUuid: string; libraryUuid: string; x: number; y: number; rotation?: number; layer: number }
 export type PouredContour = { id: string; ownerId: string; net: string; layer: number; contourNm: number[][]; edgeWidthNm: number }
-export type NonPlatedSlot = { id: string; startNm: number[]; endNm: number[]; widthNm: number }
+export type NonPlatedSlot = { id: string; startNm: number[]; endNm: number[]; widthNm: number; ownerId?: string }
 type SlotRecord = Omit<NonPlatedSlot, 'id'> & { number: string; landNm: number; locked: boolean }
 const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'] as const
 const optionalGeometry = new Set<string>(['throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'])
@@ -96,15 +96,17 @@ function savedNonPlatedHole(row: Row) {
     row.padAngle, row.relativeAngle, row.num, row.locked)
 }
 
-function canvasNonPlatedHole(row: Row) {
+function canvasNonPlatedHole(row: Row, ownerId?: string) {
   const { Hole: hole, Pad: land } = row
-  if (row.ParentComponentPrimitiveId !== null || row.Layer !== 12 || row.Metallization !== false || row.Net !== '' ||
+  if (row.Layer !== 12 || row.Metallization !== false || row.Net !== '' ||
       row.HoleOffsetX !== 0 || row.HoleOffsetY !== 0 || !Array.isArray(row.SpecialPad) || row.SpecialPad.length ||
       !Array.isArray(hole) ||
       !Array.isArray(land) || land.length !== 3 || land[0] !== 'ELLIPSE' || land[1] !== land[2]) return
-  if (hole[0] === 'ROUND' && hole.length === 2) return roundNonPlatedHole(row.X, row.Y, hole[1], land[1], row.PadNumber, row.PrimitiveLock)
-  if (hole[0] === 'SLOT' && hole.length === 3) return slottedNonPlatedHole(row.X, row.Y, hole[1], hole[2], land[1],
-    row.Rotation, row.HoleRotation, row.PadNumber, row.PrimitiveLock)
+  if (!ownerId && hole[0] === 'ROUND' && hole.length === 2) return roundNonPlatedHole(row.X, row.Y, hole[1], land[1], row.PadNumber, row.PrimitiveLock)
+  if (hole[0] === 'SLOT' && hole.length === 3) {
+    const slot = slottedNonPlatedHole(row.X, row.Y, hole[1], hole[2], land[1], row.Rotation, row.HoleRotation, row.PadNumber, row.PrimitiveLock)
+    if (slot) return { ...slot, ...(ownerId ? { ownerId } : {}) }
+  }
 }
 
 function plainThroughPad(shape: unknown, drill: unknown, x: unknown, y: unknown, rotation: unknown) {
@@ -329,6 +331,30 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     }
   }
   if (!docFound || !metaFound) throw new Error('保存文件缺少目标 PCB 文档或板归属。')
+  for (const [owner, component] of componentRows) {
+    const footprintId = componentFootprints.get(owner)
+    const footprint = typeof footprintId === 'string' ? footprints.get(footprintId) : undefined
+    if (!footprint) continue
+    const rotation = angle(component.angle)
+    for (const [pin, value] of footprint) {
+      const pad = record(value)
+      if (pad.layerId !== 12 || pad.plated !== false) continue
+      if (component.layerId !== 1 || rotation % 90_000_000 || (pad.hole as Row | undefined)?.holeType !== 'SLOT') {
+        unsupportedNpth = true
+        continue
+      }
+      const [x, y] = placeContour(component, rotation)(nm(pad.centerX) / 25_400, nm(pad.centerY) / 25_400)
+      const geometry = savedNonPlatedHole({ ...pad, centerX: x, centerY: y, padAngle: (angle(pad.padAngle) + rotation) / 1_000_000 })
+      const id = owner + pin
+      const binding = board.pads.get(id)
+      const expected = [owner, text(pad.num), '']
+      if (!geometry || Array.isArray(geometry) || JSON.stringify(binding) !== JSON.stringify(expected)) {
+        unsupportedNpth = true
+        continue
+      }
+      put(board.nonPlatedHoles, id, { ...geometry, ownerId: owner })
+    }
+  }
   for (const { id, owner, number, pin } of padLinks) {
     const footprintId = componentFootprints.get(owner)
     const pose = board.components.get(owner) as number[] | undefined
@@ -516,7 +542,7 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   }
   for (const row of padRows) {
     const pad = owned.get(text(row.PrimitiveId))
-    if (!pad) {
+    if (!pad && row.ParentComponentPrimitiveId === null) {
       const hole = canvasNonPlatedHole(row)
       if (hole) {
         put(actual.nonPlatedHoles, row.PrimitiveId, hole)
@@ -529,6 +555,13 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
       continue
     }
     put(actual.pads, row.PrimitiveId, [pad.ParentComponentPrimitiveId, text(row.PadNumber), net(row.Net)])
+    if ([pad, row].some(item => item.Layer === 12 && item.Metallization === false) || saved.nonPlatedHoles.has(text(row.PrimitiveId))) {
+      const owner = text(pad.ParentComponentPrimitiveId)
+      const local = topOwners.has(owner) ? canvasNonPlatedHole(pad, owner) : undefined
+      const global = row.ParentComponentPrimitiveId === null || row.ParentComponentPrimitiveId === owner ? canvasNonPlatedHole(row, owner) : undefined
+      if (local && JSON.stringify(local) === JSON.stringify(global)) put(actual.nonPlatedHoles, row.PrimitiveId, local)
+      else if (!saved.nonPlatedHoles.has(text(row.PrimitiveId)) && !unobserved.includes('nonPlatedHoles')) unobserved.push('nonPlatedHoles')
+    }
     if (checkTopPolygons && solidTopPolygons.has(text(row.PrimitiveId))) {
       const contourNm = solidTopPolygons.get(text(row.PrimitiveId))!
       const canvas = (item: Row) => item.Layer === 1 && Array.isArray(item.SpecialPad) && item.SpecialPad.length === 0 &&
@@ -581,8 +614,8 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   const nonPlatedSlots: NonPlatedSlot[] = []
   for (const [id, value] of saved.nonPlatedHoles) {
     if (Array.isArray(value)) continue // Round openings use the existing tuple representation.
-    const { startNm, endNm, widthNm } = value as SlotRecord
-    nonPlatedSlots.push({ id, startNm, endNm, widthNm })
+    const { startNm, endNm, widthNm, ownerId } = value as SlotRecord
+    nonPlatedSlots.push({ id, startNm, endNm, widthNm, ...(ownerId ? { ownerId } : {}) })
   }
   nonPlatedSlots.sort((a, b) => a.id.localeCompare(b.id))
   signal?.throwIfAborted()

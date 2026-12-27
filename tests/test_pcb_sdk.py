@@ -395,6 +395,15 @@ class ThroughViaTests(unittest.TestCase):
             draft.through_via(net='VDD', at=at(x, 12), drill=mm('.3'), diameter=mm('.6'))
             self.assertEqual(codes(draft.check()), expected)
 
+    def test_a_footprint_with_a_fixed_non_plated_slot_cannot_be_moved(self):
+        hole = NonPlatedHole('slot', Stroke(at('10.6', 12), at('11.4', 12), mm('.6')), owner_id=self.board.part('C1').id)
+        snapshot = replace(self.board.snapshot, non_plated_holes=(hole,))
+        board = Board(BoardSnapshot.from_dict(snapshot.to_dict()), self.board.scope)
+        self.assertEqual(board.snapshot, snapshot)
+        draft = board.fork('move footprint')
+        draft.move(board.part('C1'), anchor=at(13, 11))
+        self.assertIn('NPTH_OWNER_MOVE_UNSUPPORTED', codes(draft.check()))
+
 
 class PouredCopperTests(unittest.TestCase):
     def test_fixed_pour_proves_same_net_contact_but_excludes_the_void(self):
@@ -420,6 +429,28 @@ class PouredCopperTests(unittest.TestCase):
 
 
 class NonPlatedHoleProjectionTests(unittest.TestCase):
+    def test_footprint_slot_uses_both_observations_and_keeps_ownership(self):
+        data = native_fixture()
+        component = data['objects']['components']['value'][0]
+        owner = component['PrimitiveId']
+        slot = {'PrimitiveId': 'slot', 'ParentComponentPrimitiveId': owner, 'PadNumber': 'MS', 'Net': '', 'Layer': 12,
+                'Hole': ['SLOT', 20, 60], 'Pad': ['ELLIPSE', 7, 7], 'SpecialPad': [], 'Metallization': False,
+                'X': 200, 'Y': 110, 'Rotation': 90, 'HoleRotation': 0, 'HoleOffsetX': 0, 'HoleOffsetY': 0, 'PrimitiveLock': False}
+        component['pads'].append(slot)
+        global_pad = {**slot, 'ParentComponentPrimitiveId': None}
+        data['objects']['pads'] = {'status': 'observed', 'value': [global_pad]}
+        projected = project_observation(data)
+        self.assertEqual(projected.non_plated_holes[0].owner_id, owner)
+        self.assertNotIn('slot', [pad.id for pad in projected.parts[0].pads])
+        prior = project_observation(data, include_owned_npth=False)
+        request = {'target': projected.target.to_dict(), 'snapshotKind': 'easyeda-observation', 'snapshot': data,
+                   'scope': {'id': 'slot', 'areaNm': [[0, 0], [10000000, 0], [10000000, 7000000], [0, 7000000]],
+                             'movableParts': [], 'nets': ['VDD'], 'layers': ['Top', 'Bottom']}}
+        self.assertEqual(_board(request, replay_snapshot_id=prior.id)[0].snapshot, prior)
+        self.assertTrue(_board(request, replay_snapshot_id=prior.id)[1])
+        global_pad['Rotation'] = 0
+        self.assertEqual(project_observation(data).non_plated_holes, ())
+
     def test_native_slot_projects_width_major_axis_and_only_an_opening(self):
         data = native_fixture()
         row = {'PrimitiveId': 'slot', 'ParentComponentPrimitiveId': None, 'PadNumber': 'MS', 'Net': '', 'Layer': 12,

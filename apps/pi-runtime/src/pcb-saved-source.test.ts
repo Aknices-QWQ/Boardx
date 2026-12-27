@@ -198,6 +198,33 @@ test('reconciles a standalone non-plated slot with the native dimensional and ro
   assert.deepEqual((await compare()).differences, [{ category: 'nonPlatedHoles', id: 'slot', status: 'savedOnly' }])
 })
 
+test('reconciles a footprint NPTH slot through the saved owner and both canvas pad inventories', async t => {
+  const { compare, pcbPath, source, observation } = await fixture(t)
+  const pad = line('PAD', { layerId: 12, padType: 'NORMAL', plated: false, num: 'MS', netName: '', centerX: -10, centerY: 20,
+    padAngle: 0, relativeAngle: 0, hole: { holeType: 'SLOT', width: 60, height: 20 },
+    defaultPad: { padType: 'ELLIPSE', width: 7, height: 7 }, padOffsetX: 0, padOffsetY: 0,
+    locked: false, unusedInnerLayers: [], specialPad: [] }, 'slot')
+  const link = line('PAD_NET', { padNet: '' }, JSON.stringify(['PAD_NET', 'c1', 'MS', 'slot']))
+  const saved = [source.replace(line('COMPONENT', { x: 900 }, 'c1'), pad),
+    line('ATTR', { parentId: 'c1', key: 'Footprint', value: 'library' }), link].join('|\r\n')
+  await writeFile(pcbPath, saved)
+  const owned = { PrimitiveId: 'c1slot', ParentComponentPrimitiveId: 'c1', PadNumber: 'MS', Net: '', Rotation: 270, HoleRotation: 0,
+    Layer: 12, Metallization: false, X: 50, Y: -157.6, Hole: ['SLOT', 20, 60], Pad: ['ELLIPSE', 7, 7],
+    HoleOffsetX: 0, HoleOffsetY: 0, SpecialPad: [], PrimitiveLock: false }
+  observation.objects.components.value[0]!.pads.push(owned)
+  const global = { ...owned, ParentComponentPrimitiveId: null }
+  observation.objects.pads.value.push(global)
+  const matched = await compare()
+  assert.equal(matched.parity, 'matched')
+  assert.deepEqual(matched.nonPlatedSlots, [{ id: 'c1slot', ownerId: 'c1', startNm: [1_270_000, -4_511_040],
+    endNm: [1_270_000, -3_495_040], widthNm: 508_000 }])
+  Object.assign(global, { ParentComponentPrimitiveId: 'another-part' })
+  assert.equal((await compare()).parity, 'different')
+  global.ParentComponentPrimitiveId = null
+  await writeFile(pcbPath, saved.replace(link, ''))
+  assert.ok((await compare()).unobserved.includes('nonPlatedHoles'))
+})
+
 test('compares materialized pour islands, independent of ring order and template outline', async t => {
   const { projectPath, pcbPath, source, observation } = await fixture(t)
   const path = [10, -10, 'L', 20, -10, 20, -20, 10, -20, 10, -10]

@@ -47,7 +47,7 @@ async function fixture(t: TestContext) {
       return [{ getState_PrimitiveId: () => 'line', getState_StartX: () => state.changeGeometry ? read : 1 }]
     } },
     pcb_PrimitivePoured: { getAll: async () => [{
-      getState_PrimitiveId: () => 'poured', getState_PourFills: () => [{ fill: true, lineWidth: 0, path: { getSource: () => ['R', 0, 0, 10, 10, 0, 0] } }],
+      getState_PrimitiveId: () => 'poured', getState_PourFills: () => [{ id: 'island', fill: true, lineWidth: 0, path: { getSource: () => ['R', 0, 0, 10, 10, 0, 0] } }],
     }] },
     pcb_Layer: { getStackup: async () => ({ layers: [{ layerId: 1 }] }) },
     pcb_Net: { getNetlist: async () => JSON.stringify({ components: {} }) },
@@ -221,7 +221,7 @@ test('active PCB snapshot records actual copper observations and preserves an un
   assert.equal(createHash('sha256').update(content).digest('hex'), details.snapshotId)
   const raw = JSON.parse(content)
   assert.deepEqual(raw.objects.components.value[0].pads[0].Pad, ['RECT', 10, 12, 0])
-  assert.deepEqual(raw.objects.poured.value[0].paths[0], { fill: true, lineWidth: 0, path: ['R', 0, 0, 10, 10, 0, 0] })
+  assert.deepEqual(raw.objects.poured.value[0].paths[0], { id: 'island', fill: true, lineWidth: 0, path: ['R', 0, 0, 10, 10, 0, 0] })
   assert.equal(state.lineReads, 2)
   assert.deepEqual((await run()).details, result.details)
   assert.deepEqual(await readdir(join(root, '.boardx', 'pcb', 'snapshots')), [`${details.snapshotId}.json`])

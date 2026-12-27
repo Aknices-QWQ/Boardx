@@ -150,6 +150,26 @@ test('reconciles a standalone round NPTH independently of electrical pad invento
   assert.deepEqual((await compare()).differences, [{ category: 'nonPlatedHoles', id: 'mount', status: 'savedOnly' }])
 })
 
+test('compares materialized pour islands, independent of ring order and template outline', async t => {
+  const { projectPath, pcbPath, source, observation } = await fixture(t)
+  const path = [10, -10, 'L', 20, -10, 20, -20, 10, -20, 10, -10]
+  const definition = line('POUR', { layerId: 1, netName: 'GND', pourType: { pourType: 'SOLID', fineness: 8 } }, 'pour')
+  const fill = line('POURED', { pourFill: [{ id: 'island', fill: true, strokeWidth: 0, path: [path] }] }, JSON.stringify(['POURED', 'pour']))
+  await writeFile(pcbPath, [source, definition, fill].join('|\r\n'))
+  const parent = { PrimitiveId: 'pour', Layer: 1, Net: 'GND', PourFillMethod: 'solid' }
+  const native = [20, -20, 'L', 20, -10, 10, -10, 10, -20, 20, -20]
+  const canvas = { ...observation, objects: { ...observation.objects, pours: observed([parent]),
+    poured: observed([{ PourPrimitiveId: 'pour', Layer: 1, Net: 'GND', paths: [{ id: 'island', fill: true, lineWidth: 0, path: native }] }]) } }
+  const compare = () => compareSavedPcb(projectPath, observation.target, async () => canvas, undefined, false, true)
+  const parity = await compare()
+  assert.equal(parity.parity, 'matched')
+  assert.deepEqual(parity.checked.poured, { saved: 1, canvas: 1 })
+  assert.equal(parity.pouredContours?.[0]?.edgeWidthNm, 203_200)
+  assert.deepEqual(parity.pouredContours?.[0]?.contourNm[0], [2_540_000, -5_080_000])
+  native[3] = 19
+  assert.deepEqual((await compare()).differences, [{ category: 'poured', id: 'island', status: 'changed' }])
+})
+
 test('compares saved plated slot axes and signed offsets after a quarter-turn', async t => {
   const { compare, pcbPath, source, observation } = await fixture(t)
   const footprint = line('PAD', { layerId: 12, num: '1', padType: 'NORMAL', centerX: -100, centerY: 0, padAngle: 0, relativeAngle: 90,

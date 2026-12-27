@@ -359,11 +359,17 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
   const observed = await readPcbObservation(workspace, target, plan.snapshotId, signal)
   const source = await realpath(sourcePath)
   const topPolygons = observed.topPolygonEvidence
-  const baseline = await compareSavedPcb(source, target, async () => observed, signal, !!topPolygons)
+  const pouredCopper = observed.pouredCopperEvidence
+  const baseline = await compareSavedPcb(source, target, async () => observed, signal, !!topPolygons, !!pouredCopper)
   if (baseline.parity !== 'matched') throw new Error('源工程磁盘版本和候选快照不同。')
   if (topPolygons && (topPolygons.boardRevision !== baseline.boardRevision || topPolygons.manifestRevision !== baseline.manifestRevision ||
       topPolygons.padIds.some(id => !baseline.topPolygonContours?.some(pad => pad.id === id)))) {
     throw new Error('已核验的顶层多边形焊盘证据与当前保存版不一致，请重新采集。')
+  }
+  if (pouredCopper && (pouredCopper.boardRevision !== baseline.boardRevision || pouredCopper.manifestRevision !== baseline.manifestRevision ||
+      pouredCopper.islands.some(island => !baseline.pouredContours?.some(contour =>
+        contour.id === island.id && contour.edgeWidthNm === island.edgeWidthNm)))) {
+    throw new Error('已核验的覆铜证据与当前保存版不一致，请重新采集。')
   }
   const parent = join(tmpdir(), 'opencode')
   await mkdir(parent, { recursive: true })

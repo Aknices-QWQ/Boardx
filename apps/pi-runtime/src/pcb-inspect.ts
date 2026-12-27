@@ -13,7 +13,8 @@ import { edaDocumentTabStateScript } from './easyeda-document-state.js'
 import { compareSavedPcb } from './pcb-saved-source.js'
 import { inspectPcbSchematicParity } from './pcb-netlist-parity.js'
 import { inspectPcbConnection } from './pcb-connectivity.js'
-import { confirmSolidTopPolygons, exportPcbManufacturingArchive, type TopPolygonEvidence } from './pcb-top-polygon.js'
+import { confirmPouredCopper, confirmSolidTopPolygons, exportPcbManufacturingArchive,
+  type PouredCopperEvidence, type TopPolygonEvidence } from './pcb-top-polygon.js'
 
 const targetSchema = Type.Object({ projectUuid: Type.String({ pattern: '\\S', maxLength: 128 }), pcbUuid: Type.String({ pattern: '\\S', maxLength: 128 }) }, { additionalProperties: false })
 const endpoint = Type.Object({ partId: Type.String({ pattern: '\\S', maxLength: 128 }), padNumber: Type.String({ pattern: '\\S', maxLength: 128 }) }, { additionalProperties: false })
@@ -22,6 +23,7 @@ const schema = Type.Object({
   snapshotId: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$' })),
   compareSaved: Type.Optional(Type.Boolean({ description: '对照当前活动画布和本地文件夹工程保存版；不可与 snapshotId 同传。' })),
   verifyTopPolygons: Type.Optional(Type.Boolean({ description: '从活动两层文件夹工程导出本地制造证据，核验无孔单层多边形焊盘。' })),
+  verifyPouredCopper: Type.Optional(Type.Boolean({ description: '从活动两层文件夹工程核验实心覆铜岛的填充轮廓与圆形描边。' })),
   compareSchematic: Type.Optional(Type.Boolean({ description: '用绑定 PCB 的活动原理图实时网表核对指定 PCB 快照。' })),
   checkDrc: Type.Optional(Type.Boolean({ description: '在两次采集之间运行原生详细 DRC；仅用于活动 PCB。' })),
   compareDrcTo: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$', description: '可选的、含有原生 DRC 的旧快照 ID。' })),
@@ -39,12 +41,20 @@ type NativeBoard = {
   stackup: Observation; netlist: Observation; rules: Observation
   nativeDrc?: Observation
   topPolygonEvidence?: TopPolygonEvidence
+  pouredCopperEvidence?: PouredCopperEvidence
   limits: string[]
 }
 
-const topPolygonEvidenceSchema = Type.Object({
+const manufacturingRevisions = {
   boardRevision: Type.String({ pattern: '^[a-f0-9]{64}$' }), manifestRevision: Type.String({ pattern: '^[a-f0-9]{64}$' }),
-  exportDigest: Type.String({ pattern: '^[a-f0-9]{64}$' }), padIds: Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { maxItems: 1000, uniqueItems: true }),
+  exportDigest: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+}
+const topPolygonEvidenceSchema = Type.Object({ ...manufacturingRevisions,
+  padIds: Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { maxItems: 1000, uniqueItems: true }),
+}, { additionalProperties: false })
+const pouredCopperEvidenceSchema = Type.Object({ ...manufacturingRevisions,
+  islands: Type.Array(Type.Object({ id: Type.String({ minLength: 1, maxLength: 128 }),
+    edgeWidthNm: Type.Integer({ minimum: 1, maximum: 1_000_000_000 }) }, { additionalProperties: false }), { maxItems: 256 }),
 }, { additionalProperties: false })
 
 function inspectionScript(target: PcbInspectTarget, checkDrc: boolean) {
@@ -93,7 +103,7 @@ const readers = {
   fills: () => all('PCB_PrimitiveFill',item=>polygonFields(item,'PrimitiveId Layer Net FillMode LineWidth PrimitiveLock')),
   pours: () => all('PCB_PrimitivePour',item=>polygonFields(item,'PrimitiveId Layer Net PourFillMethod PourName PourPriority LineWidth PrimitiveLock')),
   poured: () => all('PCB_PrimitivePoured',item=>({...fields(item,'PrimitiveId PourPrimitiveId Layer Net'),
-    paths:item.getState_PourFills?.()?.map(fill=>({path:fill?.path?.getSource?.() ?? null,
+      paths:item.getState_PourFills?.()?.map(fill=>({id:fill?.id ?? null,path:fill?.path?.getSource?.() ?? null,
       fill:fill?.fill ?? null,lineWidth:fill?.lineWidth ?? null})) ?? null})),
 };
 async function all(kind, mapper) {
@@ -191,7 +201,8 @@ function checkObservation(data: NativeBoard, target: PcbInspectTarget) {
         const row = data.objects?.[kind]
         return isObservation(row) && (row.status !== 'observed' || Array.isArray(row.value))
        }) || ![data.stackup, data.netlist, data.rules].every(isObservation) || data.nativeDrc !== undefined && !isObservation(data.nativeDrc) ||
-       data.topPolygonEvidence !== undefined && !Value.Check(topPolygonEvidenceSchema, data.topPolygonEvidence)) {
+       data.topPolygonEvidence !== undefined && !Value.Check(topPolygonEvidenceSchema, data.topPolygonEvidence) ||
+       data.pouredCopperEvidence !== undefined && !Value.Check(pouredCopperEvidenceSchema, data.pouredCopperEvidence)) {
     throw new Error('EDA 未返回可核对的目标 PCB 快照。')
   }
   return data
@@ -205,8 +216,8 @@ export function topPolygonTerminals(data: NativeBoard) {
     center: [pad.X, pad.Y], rotation: pad.Rotation, shape: pad.Pad }))
 }
 
-async function inspectTopPolygonEvidence(target: PcbInspectTarget, signal: AbortSignal | undefined, invoke: typeof invokeEasyedaCli,
-  withFolder: typeof withEasyedaPcbFolder) {
+async function inspectManufacturingEvidence(target: PcbInspectTarget, signal: AbortSignal | undefined, invoke: typeof invokeEasyedaCli,
+  withFolder: typeof withEasyedaPcbFolder, topPolygons: boolean, pouredCopper: boolean) {
   return withFolder(target, async path => {
     let data: NativeBoard | undefined
     let archive: Buffer | undefined
@@ -215,16 +226,19 @@ async function inspectTopPolygonEvidence(target: PcbInspectTarget, signal: Abort
       const layers = data.stackup.status === 'observed' ? (data.stackup.value as { layers?: { kind: string; layerId: number }[] }).layers : undefined
       if (!Array.isArray(layers) || JSON.stringify(layers.filter(layer => layer.kind === 'copper').map(layer => layer.layerId)) !== '[1,2]' ||
           !['clean', 'unmarked'].includes(data.draftState)) throw new Error('制造几何核验要求活动两层文件夹 PCB，并且无已知未保存草稿。')
-      if (data.topPolygonEvidence) throw new Error('活动画布不能自行提供制造核验证据。')
+      if (data.topPolygonEvidence || data.pouredCopperEvidence) throw new Error('活动画布不能自行提供制造核验证据。')
       archive = await exportPcbManufacturingArchive(target, invoke)
       if (JSON.stringify(data) !== JSON.stringify(await inspectEasyedaPcb(target, signal, invoke))) {
         throw new Error('活动 PCB 在制造导出期间发生变化。')
       }
       return data
-    }, signal, true)
+    }, signal, topPolygons, pouredCopper)
     if (!data || !archive || saved.parity !== 'matched') throw new Error('制造几何核验未取得一致的活动 PCB 与保存版。')
-    const evidence = confirmSolidTopPolygons(archive, saved.topPolygonContours ?? [])
-    return checkObservation({ ...data, topPolygonEvidence: { ...evidence, boardRevision: saved.boardRevision, manifestRevision: saved.manifestRevision } }, target)
+    const revisions = { boardRevision: saved.boardRevision, manifestRevision: saved.manifestRevision }
+    return checkObservation({ ...data,
+      ...(topPolygons ? { topPolygonEvidence: { ...confirmSolidTopPolygons(archive, saved.topPolygonContours ?? []), ...revisions } } : {}),
+      ...(pouredCopper ? { pouredCopperEvidence: { ...confirmPouredCopper(archive, saved.pouredContours ?? []), ...revisions } } : {}),
+    }, target)
   })
 }
 
@@ -358,13 +372,16 @@ export function createPcbInspectTool(workspace: string, projectUuid: string, inv
         }
         signal?.throwIfAborted()
         const checkDrc = !!input.checkDrc || !!input.compareDrcTo
-        if (input.verifyTopPolygons && (input.snapshotId || input.compareSaved || input.compareSchematic || checkDrc)) {
+        const verifyManufacturing = input.verifyTopPolygons || input.verifyPouredCopper
+        if (input.verifyTopPolygons && input.verifyPouredCopper) throw new Error('请分别核验实心多边形焊盘和覆铜。')
+        if (verifyManufacturing && (input.snapshotId || input.compareSaved || input.compareSchematic || checkDrc ||
+            input.verifyPouredCopper && input.connection)) {
           throw new Error('制造几何证据只能随新采集的活动 PCB 或单独的连通核对获取。')
         }
         if (input.connection) {
           if (checkDrc || input.snapshotId || input.compareSaved || input.compareSchematic) throw new Error('连通核对只能单独用于活动 PCB。')
           if (!input.verifyTopPolygons) return respond(await inspectPcbConnection(input.target, input.connection, signal, invoke))
-          const verified = await inspectTopPolygonEvidence(input.target, signal, invoke, withFolder)
+          const verified = await inspectManufacturingEvidence(input.target, signal, invoke, withFolder, true, false)
           return respond(await inspectPcbConnection(input.target, input.connection, signal, invoke, topPolygonTerminals(verified)))
         }
         if (checkDrc && (input.snapshotId || input.compareSaved || input.compareSchematic)) {
@@ -385,7 +402,7 @@ export function createPcbInspectTool(workspace: string, projectUuid: string, inv
         const cached = input.snapshotId !== undefined
         const baseline = input.compareDrcTo ? await readPcbObservation(workspace, input.target, input.compareDrcTo, signal) : undefined
         const data = input.snapshotId ? await readPcbObservation(workspace, input.target, input.snapshotId, signal)
-          : input.verifyTopPolygons ? await inspectTopPolygonEvidence(input.target, signal, invoke, withFolder)
+          : verifyManufacturing ? await inspectManufacturingEvidence(input.target, signal, invoke, withFolder, !!input.verifyTopPolygons, !!input.verifyPouredCopper)
             : await inspectEasyedaPcb(input.target, signal, invoke, checkDrc)
         const snapshotId = input.snapshotId ?? await storeSnapshot(workspace, data, signal)
         const summarize = (r: Observation) => r.status === 'observed' && Array.isArray(r.value) ? { status: r.status, count: r.value.length }
@@ -394,7 +411,8 @@ export function createPcbInspectTool(workspace: string, projectUuid: string, inv
           editorVersion: data.editorVersion, units: data.units, draftState: data.draftState,
           counts: Object.fromEntries(inventories.map(kind => [kind, summarize(data.objects[kind])])),
           stackup: data.stackup.status, netlist: data.netlist.status, rules: data.rules.status, limits: data.limits,
-          nativeDrc: summarizeDrc(data, baseline, input.compareDrcTo), topPolygonEvidence: data.topPolygonEvidence, readyForWrite: false })
+          nativeDrc: summarizeDrc(data, baseline, input.compareDrcTo), topPolygonEvidence: data.topPolygonEvidence,
+          pouredCopperEvidence: data.pouredCopperEvidence, readyForWrite: false })
       } catch (error) {
         signal?.throwIfAborted()
         return respond({ error: error instanceof Error ? error.message : String(error) }, true)

@@ -21,6 +21,7 @@ def run(project, pcb):
 - 已建模的镀铜槽孔同样返回 `pad.through`；`pad.slot_width` 是孔宽（纳米），`pad.slot_endpoints` 是槽孔中心线的两个板坐标。槽孔外铜与开孔分别参与核对，不以包围圆替代槽轴。
 - 缺少实心单层多边形焊盘时，对当前两层文件夹工程调用 `pcb_inspect {target, verifyTopPolygons:true}` 并使用新 `snapshotId`。只有保存零孔径与本地制造导出一致的焊盘进入顶层投影；不能从画布孔字段推断实际钻孔或底层连通。
 - 两层板的独立圆形 NPTH 有开孔且没有导电孔壁；即使顶底都有铜环，也不能用于跨层。需要换层时放置普通过孔，并与 NPTH 保持钻孔边缘间距。
+- 需要检查固定覆铜时，先用 `pcb_inspect {target, verifyPouredCopper:true}`，再用新的 `snapshotId`。只将保存版、重开画布与 Gerber 一致的实心铜岛计入候选；同一覆铜边框下隔着避空的铜岛不连通，候选检查不会重新铺铜。
 - `verified_on_copy` 结果中的 `artifactId` 可用 `pcb_sdk_run {target, planId, publish:{artifactId,directory}}` 发布到工作区的全新目录，已有目录不覆盖。回执为 `published_copy` 才报告已发布。回执丢失时用同一请求加 `checkOnly:true`，或传 `{target,publicationId}` 只读核对。副本发布不提交原板。
 
 - `pcb_inspect` 的 `compareSchematic: true` 与 PCB 快照 `snapshotId` 一起使用。需要对应原理图页处于活动状态，用其实时网表比对 PCB 缓存的焊盘网络。

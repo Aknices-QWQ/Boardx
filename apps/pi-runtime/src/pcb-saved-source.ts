@@ -8,12 +8,13 @@ import { dirname, join } from 'node:path'
 
 type Target = { projectUuid: string; pcbUuid: string }
 type Row = Record<string, unknown>
-const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots', 'nonPlatedHoles'] as const
-const optionalGeometry = new Set<string>(['throughPads', 'platedSlots', 'nonPlatedHoles'])
+export type PouredContour = { id: string; layer: number; contourNm: number[][]; edgeWidthNm: number }
+const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'] as const
+const optionalGeometry = new Set<string>(['throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'])
 type Category = typeof observedKeys[number]
 type Comparable = Record<Category, Map<string, unknown>>
 const maps = (): Comparable => ({ components: new Map(), pads: new Map(), lines: new Map(), polylines: new Map(), vias: new Map(),
-  throughPads: new Map(), platedSlots: new Map(), nonPlatedHoles: new Map() })
+  throughPads: new Map(), platedSlots: new Map(), nonPlatedHoles: new Map(), poured: new Map() })
 
 function record(value: unknown): Row {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('PCB 记录结构无法核验。')
@@ -115,15 +116,15 @@ function platedSlot(shape: unknown, hole: unknown[], x: unknown, y: unknown, rot
 }
 
 function polygonContour(path: unknown, place: (x: number, y: number) => number[]) {
-  if (!Array.isArray(path) || path.length < 9 || path.length > 513 || path.length % 2 !== 1 || path[2] !== 'L' ||
-      path[0] !== path.at(-2) || path[1] !== path.at(-1)) return
-  const coordinates = [path[0], path[1], ...path.slice(3, -2)]
+  if (!Array.isArray(path) || path.length < 9 || path.length > 513 || path.length % 2 !== 1 || path[2] !== 'L') return
+  const coordinates = [path[0], path[1], ...path.slice(3)]
   const points: number[][] = []
   for (let i = 0; i < coordinates.length; i += 2) {
     const x = coordinates[i], y = coordinates[i + 1]
     if (typeof x !== 'number' || typeof y !== 'number') return
     points.push(place(x, y).map(nm))
   }
+  if (String(points.pop()) !== String(points[0])) return
   // The renderer can reorder the start point and winding of the same footprint contour.
   if (new Set(points.map(String)).size !== points.length) return
   const start = points.reduce((best, point, i) => point[0]! < points[best]![0]! ||
@@ -137,6 +138,22 @@ function polygonThroughPad(path: unknown, drill: unknown, x: unknown, y: unknown
   const ring = polygonContour(path, place)
   const hole = nm(drill)
   if (ring && hole > 0) return ['polygon', units(x, 10), units(y, 10), hole, ring]
+}
+
+function materializedPour(fills: unknown, ownerId: string, layer: unknown, name: unknown, saved: boolean, into: Comparable['poured']) {
+  if (!Array.isArray(fills) || fills.length > 256 || !ownerId || !Number.isSafeInteger(layer) || typeof name !== 'string' || !name) return false
+  for (const item of fills) {
+    const fill = record(item)
+    if (fill.fill !== true || fill[saved ? 'strokeWidth' : 'lineWidth'] !== 0 || !Array.isArray(fill.path) || !fill.path.length) return false
+    const paths = Array.isArray(fill.path[0]) ? fill.path : [fill.path]
+    if (paths.length > 32) return false
+    // Both saved and reopened POURED contours use ten mils per unit.
+    const rings = paths.map(path => polygonContour(path, (x, y) => [x * 10, y * 10]))
+    if (rings.some(ring => !ring)) return false
+    const [outer, ...holes] = rings.map(ring => JSON.stringify(ring))
+    put(into, fill.id, [ownerId, layer, name, outer, holes.sort()])
+  }
+  return true
 }
 
 function placeContour(component: Row, rotation: number) {
@@ -194,6 +211,8 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   const footprints = new Map<string, Map<string, unknown>>()
   const padLinks: { id: string; owner: string; number: string; pin: string }[] = []
   const solidTopPolygons = new Map<string, number[][]>()
+  const pourOwners = new Map<string, unknown>()
+  const pourResults = new Map<string, unknown>()
   let docFound = false
   let metaFound = false
   let inBoard = false
@@ -274,6 +293,15 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
           put(board.vias, header.id, throughVia(row.netName, row.centerX, row.centerY, row.holeDiameter, row.viaDiameter, row.locked))
           break
         }
+        case 'POUR':
+          put(pourOwners, header.id, body())
+          break
+        case 'POURED': {
+          const [kind, owner] = JSON.parse(text(header.id)) as unknown[]
+          if (kind !== 'POURED') throw new Error('保存版覆铜填充归属无法核验。')
+          put(pourResults, owner, body().pourFill)
+          break
+        }
       }
     }
   }
@@ -295,7 +323,25 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     if (geometry) put(board[geometry.category], id, geometry.geometry)
   }
   for (const [id, pose] of board.components) board.components.set(id, [designators.get(id) ?? null, pose])
-  return { saved: board, unsupportedVias, unsupportedNpth, solidTopPolygons }
+  let unsupportedPoured = false
+  const pouredContours: PouredContour[] = []
+  for (const [ownerId, fills] of pourResults) {
+    const owner = pourOwners.get(ownerId) as Row | undefined
+    const settings = owner?.pourType as Row | undefined
+    const geometry = new Map<string, unknown>()
+    if (!owner || settings?.pourType !== 'SOLID' || !materializedPour(fills, ownerId, owner.layerId, owner.netName, true, geometry)) {
+      unsupportedPoured = true
+      continue
+    }
+    for (const [id, shape] of geometry) {
+      put(board.poured, id, shape)
+      const [, layer, , outer, holes] = shape as [string, number, string, string, string[]]
+      if ([1, 2].includes(layer) && !holes.length && typeof settings.fineness === 'number' && settings.fineness > 0) {
+        pouredContours.push({ id, layer, contourNm: JSON.parse(outer) as number[][], edgeWidthNm: nm(settings.fineness) })
+      }
+    }
+  }
+  return { saved: board, unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours }
 }
 
 async function fileBytes(file: string, limit: number) {
@@ -349,8 +395,10 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
   return { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, ...parsed }
 }
 
-export async function compareSavedPcb(projectPath: string, target: Target, capture: () => Promise<unknown>, signal?: AbortSignal, checkTopPolygons = false) {
-  const { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, saved, unsupportedVias, unsupportedNpth, solidTopPolygons } =
+export async function compareSavedPcb(projectPath: string, target: Target, capture: () => Promise<unknown>, signal?: AbortSignal,
+  checkTopPolygons = false, checkPouredCopper = false) {
+  const { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, saved,
+    unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours } =
     await readSavedPcbBaseline(projectPath, target, capture, checkTopPolygons, signal)
   const live = record(observation)
   const identity = record(live.target)
@@ -426,6 +474,25 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   for (const row of rows('polylines')) {
     if (integer(row.Layer) === 11) put(actual.polylines, row.PrimitiveId, polyline(row.Layer, row.Net, row.LineWidth, row.path))
   }
+  if (saved.poured.size || unsupportedPoured || objects.poured !== undefined) {
+    const parents = new Map<string, unknown>()
+    const definitions = objects.pours as { status?: unknown; value?: unknown } | undefined
+    if (definitions?.status === 'observed' && Array.isArray(definitions.value)) {
+      for (const value of definitions.value) {
+        const parent = record(value)
+        put(parents, parent.PrimitiveId, parent)
+      }
+    }
+    for (const row of rows('poured')) {
+      const parentId = text(row.PourPrimitiveId)
+      const parent = parents.get(parentId) as Row | undefined
+      if (!parent || parent.PourFillMethod !== 'solid' || parent.Layer !== row.Layer || parent.Net !== row.Net ||
+          !materializedPour(row.paths, parentId, row.Layer, row.Net, false, actual.poured)) {
+        if (!unobserved.includes('poured')) unobserved.push('poured')
+      }
+    }
+    if (unsupportedPoured && !unobserved.includes('poured')) unobserved.push('poured')
+  }
   const vias = rows('vias')
   if (unsupportedVias || vias.some(row => row.ViaType !== 0 || (row.DesignRuleBlindViaName !== '' && row.DesignRuleBlindViaName !== null))) {
     if (!unobserved.includes('vias')) unobserved.push('vias')
@@ -447,6 +514,7 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   signal?.throwIfAborted()
   return { target, pcbName: title, boardName, draftState: live.draftState, sourceRevision, manifestRevision, boardRevision,
     ...(checkTopPolygons ? { topPolygonContours } : {}),
+    ...(checkPouredCopper ? { pouredContours } : {}),
     parity: differences.length ? 'different' : unobserved.length ? 'unknown' : 'matched',
     checked: Object.fromEntries(observedKeys.filter(kind => !unobserved.includes(kind) &&
       (!optionalGeometry.has(kind) || saved[kind].size || actual[kind].size)).map(kind => [kind, { saved: saved[kind].size, canvas: actual[kind].size }])),

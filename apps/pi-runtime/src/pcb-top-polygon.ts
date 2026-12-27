@@ -6,6 +6,7 @@ import { inflateRawSync } from 'node:zlib'
 import { digest } from './design-store.js'
 import { invokeEasyedaCli } from './easyeda-cli.js'
 import type { PcbInspectTarget } from './pcb-inspect.js'
+import type { PouredContour } from './pcb-saved-source.js'
 
 const maxArchive = 2 * 1024 * 1024
 // A flash origin and its macro vertices are each quantized on the 10 nm export grid.
@@ -15,6 +16,8 @@ type Point = number[]
 type Box = [number, number, number, number]
 type Contour = { id: string; contourNm: number[][] }
 export type TopPolygonEvidence = { boardRevision: string; manifestRevision: string; exportDigest: string; padIds: string[] }
+export type PouredCopperEvidence = { boardRevision: string; manifestRevision: string; exportDigest: string;
+  islands: { id: string; edgeWidthNm: number }[] }
 
 export async function exportPcbManufacturingArchive(target: PcbInspectTarget, invoke = invokeEasyedaCli) {
   const encoded = await invoke<string>(`
@@ -170,4 +173,67 @@ export function confirmSolidTopPolygons(archive: Buffer, contours: Contour[]) {
     return !exclude.some(bounds => touches(bounds, outer)) && topCopper.flashes.filter(flash => sameContour(contourNm, flash)).length === 1
   }).map(({ id }) => id).sort()
   return { exportDigest: digest(archive), padIds }
+}
+
+function pouredCopperArtwork(source: string) {
+  const lines = source.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  const start = lines.indexOf('G04 Copper Start*'), end = lines.indexOf('G04 Copper End*')
+  if (start < 0 || end <= start || start !== lines.lastIndexOf('G04 Copper Start*') || end !== lines.lastIndexOf('G04 Copper End*') ||
+      !lines.includes('%FSLAX45Y45*%') || !lines.includes('%MOMM*%') || lines.at(-1) !== 'M02*' ||
+      lines.some(line => /^%(?:LPC|LM|LR|LS|OF|SF|IP|MI|AS|SR)/.test(line))) throw new Error('制造包覆铜输出格式无法核验。')
+  const apertures = new Map<string, number>()
+  for (const line of lines.slice(0, start)) {
+    const circle = /^%ADD(\d+)C,(\d+(?:\.\d+)?)\*%$/.exec(line)
+    if (circle) {
+      if (apertures.has(circle[1]!)) throw new Error('制造包覆铜描边孔径重复。')
+      apertures.set(circle[1]!, roundNm(circle[2]!))
+    }
+  }
+  const solids: Point[][] = [], strokes: { vertices: Point[]; width: number }[] = []
+  let width: number | undefined
+  let region = false
+  let points: Point[] = []
+  const close = () => {
+    if (points.length < 4 || points.length > 256 || String(points.pop()) !== String(points[0])) {
+      throw new Error('制造包覆铜轮廓无法核验。')
+    }
+    if (region) solids.push(points)
+    else if (width && width > 0) strokes.push({ vertices: points, width })
+    else throw new Error('制造包覆铜描边孔径无法核验。')
+    points = []
+  }
+  for (const line of lines.slice(start + 1, end)) {
+    if (line === 'G36*' && !region && !points.length && width === undefined) { region = true; continue }
+    if (line === 'G37*' && region) { close(); region = false; continue }
+    const aperture = /^G54D(\d+)\*$/.exec(line)
+    if (aperture && !region && apertures.has(aperture[1]!)) {
+      if (points.length) close()
+      width = apertures.get(aperture[1]!)
+      continue
+    }
+    const coordinate = /^G01X(-?\d{1,9})Y(-?\d{1,9})D0([12])\*$/.exec(line)
+    if (!coordinate) throw new Error('制造包覆铜含有未支持的指令。')
+    if (coordinate[3] === '2' && points.length && !region) close()
+    if ((coordinate[3] === '2') !== !points.length || (!region && width === undefined)) throw new Error('制造包覆铜路径无法核验。')
+    points.push([Number(coordinate[1]) * 10, Number(coordinate[2]) * 10])
+  }
+  if (region) throw new Error('制造包覆铜区域没有结束标记。')
+  if (points.length) close()
+  return { solids, strokes }
+}
+
+export function confirmPouredCopper(archive: Buffer, contours: PouredContour[]) {
+  const layers = unzipEvidence(archive)
+  const islands: PouredCopperEvidence['islands'] = []
+  for (const layer of [1, 2]) {
+    const expected = contours.filter(item => item.layer === layer)
+    if (!expected.length) continue
+    const { solids, strokes } = pouredCopperArtwork(layers[layer - 1]!)
+    for (const { id, contourNm, edgeWidthNm } of expected) {
+      const region = solids.filter(ring => sameContour(contourNm, ring))
+      const outlines = strokes.filter(outline => sameContour(contourNm, outline.vertices))
+      if (region.length === 1 && outlines.length === 1 && outlines[0]!.width === edgeWidthNm) islands.push({ id, edgeWidthNm })
+    }
+  }
+  return { exportDigest: digest(archive), islands: islands.sort((a, b) => a.id.localeCompare(b.id)) }
 }

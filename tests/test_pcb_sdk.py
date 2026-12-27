@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "src-tauri/resources/python/Lib/site-packages"))
 
 from pcb import (  # noqa: E402
     Board, BoardKey, BoardSnapshot, Candidate, ChangeSet, Coverage, Disk, Keepout,
-    Layers, NonPlatedHole, Outline, Pad, Part, Polygon, Project, Report, Rules, Scope, Stroke, ThroughVia, Track,
+    Layers, NonPlatedHole, Outline, Pad, Part, Polygon, PolygonRegion, PouredCopper, Project, Report, Rules, Scope, Stroke, ThroughVia, Track,
     deg, mil, mm, point,
 )
 from pcb.easyeda import project_observation  # noqa: E402
@@ -381,6 +381,29 @@ class ThroughViaTests(unittest.TestCase):
             draft = board.fork("near the mount")
             draft.through_via(net="VDD", at=at(offset, 12), drill=mm(".3"), diameter=mm(".6"))
             self.assertEqual(codes(draft.check()), expected)
+
+
+class PouredCopperTests(unittest.TestCase):
+    def test_fixed_pour_proves_same_net_contact_but_excludes_the_void(self):
+        base = fixture()
+        island = PouredCopper('poured', 'Top', 'VDD', PolygonRegion(rectangle(8, 8, 16, 16),
+                                                                  (rectangle(12, 13, 14, 15),), mm('.2')))
+        foreign = Track('foreign', 'GND', 'Bottom', mm('.2'), (at(25, 25), at(26, 25)))
+        snapshot = replace(base.snapshot, poured_copper=(island,), tracks=(foreign,))
+        board = Board(BoardSnapshot.from_dict(snapshot.to_dict()), replace(base.scope, nets={'VDD', 'GND'}))
+        self.assertEqual(board.snapshot, snapshot)
+        for destination, connects in ((at('12.6', 14), False), (at('11.8', 14), True)):
+            draft = direct(board, [at(13, 14), destination])
+            draft.require_connection('c1.1', 'u1.1')
+            self.assertEqual(draft.check().passed, connects)
+            self.assertEqual('CONNECTION_OPEN' in codes(draft.check()), not connects)
+        for y, violates in (('13.30', True), ('13.36', False)):
+            draft = board.fork('foreign track in void')
+            draft.trace(net='GND', layer='Top', width=mm('.2'), points=[at('12.4', y), at('13.3', y)])
+            self.assertEqual(codes(draft.check()), {'COPPER_CLEARANCE'} if violates else set())
+        self.assertFalse(board.region(rectangle('12.2', '13.2', '12.3', '13.3'), layer='Top'))
+        self.assertTrue(any(hit.id == island.id for hit in board.region(rectangle(9, 9, '9.1', '9.1'), layer='Top')))
+        self.assertIn('fill-rule="evenodd"', board.render(layer='Top'))
 
 
 class NonPlatedHoleProjectionTests(unittest.TestCase):

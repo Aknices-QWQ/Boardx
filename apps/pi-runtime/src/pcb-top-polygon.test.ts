@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { deflateRawSync } from 'node:zlib'
-import { confirmSolidTopPolygons } from './pcb-top-polygon.js'
+import { confirmPouredCopper, confirmSolidTopPolygons } from './pcb-top-polygon.js'
 
 function archive(files: Record<string, string>) {
   const local = [], directory = []
@@ -55,4 +55,14 @@ test('solid top polygons require a matching dark flash, no bottom copper and no 
   assert.throws(() => confirmSolidTopPolygons(evidence(flash + '%LPC*%\n', ''), paths), /超出可核验范围/)
   assert.throws(() => confirmSolidTopPolygons(evidence(flash, '', 'G00X0Y0\n'), paths), /钻孔制造指令/)
   assert.throws(() => confirmSolidTopPolygons(evidence(flash, '').subarray(0, -1), paths), /ZIP/)
+})
+
+test('independent Gerber pour proof requires both a dark region and the matching round stroke', () => {
+  const ring = 'G01X0Y0D02*\nG01X100000Y0D01*\nG01X100000Y100000D01*\nG01X0Y100000D01*\nG01X0Y0D01*\n'
+  const pour = (stroke: string) => '%ADD10C,0.2032*%\nG04 Copper Start*\nG36*\n' + ring + 'G37*\n' + stroke + 'G04 Copper End*\n'
+  const expected = [{ ...paths[0]!, layer: 1, edgeWidthNm: 203_200 }]
+  assert.deepEqual(confirmPouredCopper(evidence(pour('G54D10*\n' + ring), ''), expected).islands, [{ id: 'p', edgeWidthNm: 203_200 }])
+  assert.deepEqual(confirmPouredCopper(evidence(pour(''), ''), expected).islands, [])
+  assert.deepEqual(confirmPouredCopper(evidence(pour('G54D10*\n' + ring).replace('0.2032', '0.1524'), ''), expected).islands, [])
+  assert.throws(() => confirmPouredCopper(evidence(pour('G54D10*\n' + ring).replace('G36*', '%LPC*%\nG36*'), ''), expected), /覆铜输出格式/)
 })

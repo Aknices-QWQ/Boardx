@@ -30,6 +30,7 @@ export function observeContextRuntime(runtime: ModelRuntime) {
     const request = randomUUID()
     const started = performance.now()
     let sent: number | undefined
+    let firstTokenMs: number | undefined
     let firstTextMs: number | undefined
     let providerUsage = false
     let statuses: number[] = []
@@ -41,7 +42,8 @@ export function observeContextRuntime(runtime: ModelRuntime) {
         const before = performance.now()
         try {
           const profile = profileContextPayload(amended ?? payload, { sdk: sections?.boardxSkills ?? '', projectMemory: sections?.boardxProjectMemory ?? '' })
-          sink('model.request', { request, api: actualModel.api, model: actualModel.id, profile, profilingMs: Math.round(performance.now() - before) })
+          sink('model.request', { request, api: actualModel.api, model: actualModel.id, contextWindow: actualModel.contextWindow,
+            profile, profilingMs: Math.round(performance.now() - before) })
         } catch { sink('model.profile_unavailable', { request }) }
         sent ??= performance.now()
         return amended
@@ -53,15 +55,27 @@ export function observeContextRuntime(runtime: ModelRuntime) {
       onProviderStreamEvent: async (event, actualModel) => {
         const item = fields(event)
         if (item.usage || fields(item.response).usage) providerUsage = true
-        const text = item.type === 'response.output_text.delta' ? item.delta : Array.isArray(item.choices)
-          ? fields(fields(item.choices[0]).delta).content : undefined
-        if (sent !== undefined && firstTextMs === undefined && typeof text === 'string' && text.length) firstTextMs = Math.round(performance.now() - sent)
+        if (sent !== undefined && firstTextMs === undefined) {
+          const delta = Array.isArray(item.choices) ? fields(fields(item.choices[0]).delta) : {}
+          const text = item.type === 'response.output_text.delta' ? item.delta : delta.content
+          const elapsed = Math.round(performance.now() - sent)
+          if (typeof text === 'string' && text.length) firstTextMs = elapsed
+          if (firstTokenMs === undefined) {
+            const streamingDelta = typeof item.type === 'string' && /^response\.(?:output_text|function_call_arguments|reasoning_text|reasoning_summary_text)\.delta$/.test(item.type)
+              && typeof item.delta === 'string' && item.delta.length > 0
+            const toolDelta = Array.isArray(delta.tool_calls) && delta.tool_calls.some(call => {
+              const tool = fields(fields(call).function)
+              return Boolean(tool.name || tool.arguments)
+            })
+            if (firstTextMs !== undefined || streamingDelta || toolDelta || delta.reasoning_content) firstTokenMs = elapsed
+          }
+        }
         await options?.onProviderStreamEvent?.(event, actualModel)
       },
     })
     void response.result().then(result => {
       const { input, output, cacheRead, cacheWrite, totalTokens, cost } = result.usage
-      sink('model.result', { request, stopReason: result.stopReason, statuses, firstTextMs, wallMs: Math.round(performance.now() - started),
+      sink('model.result', { request, stopReason: result.stopReason, statuses, firstTokenMs, firstTextMs, wallMs: Math.round(performance.now() - started),
         usageSource: providerUsage ? 'provider' : totalTokens ? 'pi' : 'unknown',
         usage: providerUsage || totalTokens ? { input, output, cacheRead, cacheWrite, totalTokens } : null,
         providerCost: cost.totalFromProvider ? cost.total : null })

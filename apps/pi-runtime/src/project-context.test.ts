@@ -13,7 +13,7 @@ import { createAgentSession, ModelRuntime, SessionManager, SettingsManager } fro
 import { Type } from '@sinclair/typebox'
 import { createCanvas } from '@napi-rs/canvas'
 import { createBoardxResourceLoader } from './agent-policy.js'
-import { profileContextPayload } from './context-profile.js'
+import { observeContextRuntime, profileContextPayload, withContextProfile } from './context-profile.js'
 import { archiveOldObservations, createProjectContext } from './project-context.js'
 import { ProjectContextStore } from './project-context-store.js'
 
@@ -181,6 +181,7 @@ function response(...messages: object[]) {
 function toolReply(id: string, name: string, args: object) {
   const item = { type: 'function_call', id: `fc_${id}`, call_id: `call_${id}`, name, arguments: JSON.stringify(args) }
   return response({ type: 'response.output_item.added', output_index: 0, item: { ...item, arguments: '' } },
+    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: item.id, delta: item.arguments },
     { type: 'response.output_item.done', output_index: 0, item },
     { type: 'response.completed', response: { id: `r_${id}`, status: 'completed', output: [item] } })
 }
@@ -242,6 +243,15 @@ test('Pi retains tool pairs, reopens the transcript, reads archived evidence and
     }
     return textReply()
   } })
+  observeContextRuntime(runtime)
+  const metrics: Record<string, unknown>[] = []
+  await withContextProfile((kind, data) => { if (kind === 'model.result') metrics.push(data) },
+    () => runtime.streamSimple(model, { messages: [{ role: 'user', content: 'Panel fixture', timestamp: 0 }] }).result())
+  assert.equal(metrics[0]?.stopReason, 'toolUse')
+  assert.equal(typeof metrics[0]?.firstTokenMs, 'number')
+  assert.equal(metrics[0]?.firstTextMs, undefined)
+  payloads.length = 0
+  turn = 0
 
   const history = join(cwd, 'session.jsonl')
   async function create(active: boolean, existing = history, conversation = 'first', selected = model) {

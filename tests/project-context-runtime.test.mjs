@@ -83,7 +83,8 @@ test('project chat memory commands are local, persist across Runtime restart and
     await stop()
 
     chat = await start()
-    assert.equal((await chat(project, second, 'What should the fixture supply be?')).text, 'fixture answer')
+    const resumed = await chat(project, second, 'What should the fixture supply be?')
+    assert.equal(resumed.text, 'fixture answer', JSON.stringify(resumed))
     assert.match(JSON.stringify(requests.at(-1)), /fixture supply 1\.80 V/)
     const mismatched = await chat(otherProject, second, 'Continue the fixture design.')
     assert.equal(mismatched.type, 'error')
@@ -99,6 +100,7 @@ test('project chat memory commands are local, persist across Runtime restart and
     const report = await chat(project, second, '/memory profile')
     assert.match(report.text, /model\.request/)
     assert.match(report.text, /payloadBytes/)
+    assert.match(report.text, /firstTokenMs/)
     assert.match(report.text, /firstTextMs/)
     assert.doesNotMatch(report.text, /fixture supply|sk-fixture-local/)
   } finally {

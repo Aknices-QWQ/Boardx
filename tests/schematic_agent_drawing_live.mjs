@@ -179,8 +179,9 @@ return targets;`, 45_000)
   async function task(prompt, label) {
     const events = []
     const replyId = randomUUID()
+    const projectId = process.env.BOARDX_CONTEXT_PROFILE === '1' || process.env.BOARDX_CONTEXT_POLICY ? conversationId : undefined
     const response = await fetch(`http://127.0.0.1:${port}/api/tasks/stream`, { method: 'POST', headers: {'content-type':'application/json'},
-      signal: AbortSignal.timeout(1_200_000), body: JSON.stringify({ prompt, conversationId, replyId, workspacePath: agentWorkspace, edaProjectUuid: fixture.p, edaOffline: false }) })
+      signal: AbortSignal.timeout(1_200_000), body: JSON.stringify({ prompt, projectId, conversationId, replyId, workspacePath: agentWorkspace, edaProjectUuid: fixture.p, edaOffline: false }) })
     assert.ok(response.ok, `Local chat HTTP ${response.status}`)
     const processLine = line => {
       if (!line.trim()) return

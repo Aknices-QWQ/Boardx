@@ -363,7 +363,74 @@ class ThroughViaTests(unittest.TestCase):
         self.assertIn("COPPER_INSIDE_VIA_DRILL", codes(draft.check()))
 
 
+class PlatedPadTests(unittest.TestCase):
+    def test_annular_land_connects_both_layers_without_filling_the_drill(self):
+        base = fixture()
+        local = at(0, 0)
+        terminal = Pad("h.1", "1", "VDD", local, rectangle("-.6", "-.5", ".6", ".5"), drill=mm(".6"))
+        header = Part("h", "H1", at(11, 12), rectangle(-1, -1, 1, 1), (terminal,), rotation=deg(90))
+        upper, lower = base.snapshot.parts
+        snapshot = replace(base.snapshot, parts=(upper, replace(lower, side="bottom"), header),
+                           rules=replace(base.snapshot.rules, min_via_drill=mm(".2"), min_via_ring=mm(".1"), via_drill_clearance=mm(".25")))
+        board = Board(BoardSnapshot.from_dict(snapshot.to_dict()), base.scope)
+        self.assertTrue(board.part("H1").pad("1").through)
+        draft = board.fork("top to bottom through H1")
+        for ref in ("C1", "U1"):
+            pad = board.part(ref).pad("1")
+            draft.trace(net="VDD", layer=pad.layer, width=mm(".25"), points=[pad.center, header.anchor])
+        draft.require_connection("c1.1", "u1.1")
+        self.assertTrue(draft.check().passed)
+        hit = board.region(rectangle("11.34", "11.98", "11.36", "12.02"), layer="Bottom")[0]
+        self.assertEqual((hit.kind, hit.id, hit.drill.diameter), ("pad", "h.1", mm(".6")))
+        self.assertFalse(board.region(rectangle("10.95", "11.95", "11.05", "12.05"), layer="Bottom"))
+        svg_pad = ET.fromstring(board.render(layer="Bottom")).find(".//*[@data-id='h.1']")
+        self.assertEqual(svg_pad.attrib["fill-rule"], "evenodd")
+
+        broken = direct(board, [at("10.98", 12), at("11.02", 12)], layer="Bottom")
+        broken.require_connection("h.1", "u1.1")
+        self.assertTrue({"CONNECTION_OPEN", "COPPER_INSIDE_PAD_DRILL"} <= codes(broken.check()))
+
+        # The rotated rectangle ends at x=11.5; a .20 mm line at x=11.74 has .14 mm clearance.
+        nearby = Track("neighbor", "GND", "Top", mm(".2"), (at(16, 16), at(17, 16)))
+        board = Board(replace(snapshot, tracks=(nearby,)), replace(board.scope, nets={"GND", "VDD"}))
+        for x, expected in (("11.58", "COPPER_SHORT"), ("11.74", "COPPER_CLEARANCE"), ("11.75", None)):
+            with self.subTest(x=x):
+                draft = board.fork("opposite net on bottom")
+                draft.trace(net="GND", layer="Bottom", width=mm(".2"), points=[at(x, "11.9"), at(x, "12.1")])
+                issues = {issue.code for issue in draft.check().issues if "h.1" in issue.objects}
+                self.assertEqual(issues, {expected} if expected else set())
+
+        # .15 mm via radius plus .30 mm pad drill radius leaves .24 mm at a .69 mm center distance.
+        for x, violates in (("11.69", True), ("11.70", False)):
+            draft = board.fork("pad-to-via drill clearance")
+            draft.through_via(net="VDD", at=at(x, 12), drill=mm(".30"), diameter=mm(".6"))
+            self.assertEqual("PAD_DRILL_SPACING" in codes(draft.check()), violates)
+
+
 class EasyedaProjectionTests(unittest.TestCase):
+    def test_native_plated_projection_keeps_legacy_replay_and_omits_unsupported_drills(self):
+        data = native_fixture()
+        pads = data["objects"]["components"]["value"][0]["pads"]
+        pads[1].update(Layer=12, Metallization=True, HoleOffsetX=0, HoleOffsetY=0,
+                       Hole=["ROUND", 5], Pad=["RECT", 20, 10, 0], X=200, Y=110)
+        newest = project_observation(data)
+        self.assertEqual(newest.parts[0].pads[1].drill, mil(5))
+        self.assertFalse(newest.coverage.copper)
+        legacy = project_observation(data, include_plated_pads=False)
+        request = {"snapshot": data, "snapshotKind": "easyeda-observation", "target": data["target"],
+                   "scope": {"id": "legacy", "areaNm": [[0, 0], [1, 0], [0, 1]],
+                             "movableParts": [], "nets": [], "layers": ["Top"]}}
+        board, outdated = _board(request, replay_snapshot_id=legacy.id)
+        self.assertEqual(board.snapshot.id, legacy.id)
+        self.assertTrue(outdated)
+        for override in ({"Metallization": False}, {"HoleOffsetX": 1}, {"Hole": ["SLOT", 4, 5]},
+                         {"SpecialPad": [[2, "ELLIPSE", 9, 9]]}):
+            with self.subTest(override=override):
+                original = pads[1]
+                pads[1] = {**original, **override}
+                self.assertEqual(len(project_observation(data).parts[0].pads), 1)
+                pads[1] = original
+
     def test_native_projection_preserves_known_geometry_and_blocks_write_validation(self):
         data = native_fixture()
         snapshot = project_observation(data)

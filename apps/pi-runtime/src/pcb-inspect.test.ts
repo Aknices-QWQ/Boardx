@@ -98,22 +98,40 @@ test('native connectivity requires supported contacts and a continuous same-net 
   let mutual = true
   let rightLayer = 1
   let bridge = false
+  let usePad = false
+  let plated = true
+  let insideDrill = false
+  let omitPadFromLine = false
+  let pinOwnerMatches = true
+  const header = 'f8d13093542ed775', headerPin = `${header}e10`
   let viaType = 0
   let copperLayers = [1, 2]
   const objects = (key: string, x: number, layer: () => number) => ({ getState_PrimitiveId: () => key, getState_Net: () => 'VDD', getState_Layer: layer,
     getState_StartX: () => x, getState_EndX: () => x + 10, getState_StartY: () => 0, getState_EndY: () => 0,
     getState_LineWidth: () => 8, getState_PrimitiveType: () => 'Line' })
-  const left = { ...objects('l1', 0, () => 1), getAdjacentPrimitives: async (): Promise<unknown[]> => [bridge ? via : right] }
-  const right = { ...objects('l2', 10, () => rightLayer), getAdjacentPrimitives: async (): Promise<unknown[]> => mutual ? [bridge ? via : left] : [] }
+  const through = () => usePad ? pad : via
+  const left = { ...objects('l1', 0, () => 1), getState_StartX: () => insideDrill ? 9 : 0,
+    getAdjacentPrimitives: async (): Promise<unknown[]> => omitPadFromLine ? [] : [bridge ? through() : right] }
+  const right = { ...objects('l2', 10, () => rightLayer),
+    getAdjacentPrimitives: async (): Promise<unknown[]> => mutual && !omitPadFromLine ? [bridge ? through() : left] : [] }
   const via = { getState_PrimitiveId: () => 'via', getState_PrimitiveType: () => 'Via', getState_Net: () => 'VDD',
     getState_ViaType: () => viaType, getState_DesignRuleBlindViaName: () => '', getState_X: () => 10, getState_Y: () => 0,
     getState_HoleDiameter: () => 6, getState_Diameter: () => 10, getAdjacentPrimitives: async () => [left, right] }
+  const pad = { getState_PrimitiveId: () => headerPin, getState_PrimitiveType: () => 'ComponentPad', getState_Net: () => 'VDD',
+    getState_ParentComponentPrimitiveId: () => pinOwnerMatches ? header : 'another-component',
+    getState_Layer: () => 12, getState_Hole: () => ['ROUND', 12], getState_Metallization: () => plated,
+    getState_HoleOffsetX: () => 0, getState_HoleOffsetY: () => 0, getState_SpecialPad: () => [],
+    getState_X: () => 10, getState_Y: () => 0, getState_Rotation: () => 0, getState_Pad: () => ['ELLIPSE', 20, 20],
+    getConnectedPrimitives: async () => [left, right] }
   const eda = {
     dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: target.projectUuid }) },
     dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: target.pcbUuid, parentProjectUuid: target.projectUuid }) },
     dmt_Pcb: { getPcbInfo: async () => ({ uuid: target.pcbUuid, parentProjectUuid: target.projectUuid }) },
     pcb_Layer: { getStackup: async () => ({ layers: copperLayers.map(layerId => ({ layerId, kind: 'copper' })) }) },
-    pcb_PrimitiveComponent: { getAllPinsByPrimitiveId: async (id: string) => [{ getState_PadNumber: () => '1',
+    pcb_PrimitivePad: { getAll: async () => usePad ? [{ ...pad, getState_PrimitiveType: () => 'Pad',
+      getState_ParentComponentPrimitiveId: () => null, getConnectedPrimitives: undefined }] : [] },
+    pcb_PrimitiveComponent: { getAll: async () => [{ getState_PrimitiveId: () => header }],
+      getAllPinsByPrimitiveId: async (id: string) => id === header ? [pad] : [{ getState_PadNumber: () => '1',
       getState_ParentComponentPrimitiveId: () => id, getState_PrimitiveId: () => `${id}.1`, getState_Hole: () => null,
       getState_Net: () => 'VDD', getState_Layer: () => id === 'c1' ? 1 : rightLayer, getState_X: () => 0, getState_Y: () => 0, getState_Rotation: () => 0,
       getState_Pad: () => ['ELLIPSE', 10, 10], getConnectedPrimitives: async () => id === 'c1' ? [left] : [right] }] },
@@ -122,7 +140,7 @@ test('native connectivity requires supported contacts and a continuous same-net 
   const run = async () => {
     const result = await tool.execute('read', { target, connection }, undefined, undefined, undefined as never)
     assert.equal(result.isError, false)
-    return result.details as { status: string; path?: unknown; lineIds?: string[]; viaIds?: string[] }
+    return result.details as { status: string; path?: unknown; lineIds?: string[]; viaIds?: string[]; throughPadIds?: string[] }
   }
   assert.deepEqual((await run()).lineIds, ['l1', 'l2'])
   mutual = false
@@ -144,6 +162,19 @@ test('native connectivity requires supported contacts and a continuous same-net 
   assert.equal((await run()).status, 'unknown')
   viaType = 0
   copperLayers = [1, 3, 2]
+  assert.equal((await run()).status, 'unknown')
+  copperLayers = [1, 2]
+  usePad = true
+  assert.deepEqual((await run()).throughPadIds, [headerPin])
+  omitPadFromLine = true
+  assert.deepEqual((await run()).throughPadIds, [headerPin])
+  pinOwnerMatches = false
+  assert.equal((await run()).status, 'unknown')
+  pinOwnerMatches = true
+  insideDrill = true
+  assert.equal((await run()).status, 'unknown')
+  insideDrill = false
+  plated = false
   assert.equal((await run()).status, 'unknown')
 })
 

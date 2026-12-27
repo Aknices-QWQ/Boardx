@@ -79,6 +79,34 @@ test('does not claim parity when live pad identities cannot be reconciled', asyn
   assert.equal(result.checked.pads, undefined)
 })
 
+test('resolves a plated pad through the saved footprint and detects hole, land and plating changes', async t => {
+  const { compare, pcbPath, source, observation } = await fixture(t)
+  const footprint = line('PAD', { layerId: 12, num: '1', padType: 'NORMAL', centerX: -100, centerY: 0, padAngle: 0,
+    plated: true, hole: { holeType: 'ROUND', width: 43.308, height: 43.308 }, padOffsetX: 0, padOffsetY: 0,
+    defaultPad: { padType: 'RECT', width: 62, height: 62.992, radius: 0 }, specialPad: [] }, 'pin')
+  const attr = line('ATTR', { parentId: 'c1', key: 'Footprint', value: 'library' })
+  const saved = source.replace(line('COMPONENT', { x: 900 }, 'c1'), footprint).replace(
+    line('ATTR', { parentId: 'c1', key: 'Designator', value: 'C1' }), `${attr}|\r\n${line('ATTR', { parentId: 'c1', key: 'Designator', value: 'C1' })}`)
+  await writeFile(pcbPath, saved)
+  const [component] = observation.objects.components.value
+  const [pad] = component!.pads
+  const native = { Layer: 12, Metallization: true, Hole: ['ROUND', 43.308], HoleOffsetX: 0, HoleOffsetY: 0, SpecialPad: [],
+    Pad: ['RECT', 62, 63, 0], X: 30, Y: -67.6, Rotation: 270 }
+  Object.assign(pad!, native)
+  Object.assign(observation.objects.pads.value[0]!, native)
+  assert.deepEqual((await compare()).checked.throughPads, { saved: 1, canvas: 1 })
+  Object.assign(observation.objects.pads.value[0]!, { Hole: ['ROUND', 41] })
+  assert.deepEqual((await compare()).unobserved, ['throughPads'])
+  Object.assign(pad!, { Hole: ['ROUND', 41] })
+  assert.deepEqual((await compare()).differences, [{ category: 'throughPads', id: 'c1pin', status: 'changed' }])
+  Object.assign(pad!, native)
+  Object.assign(observation.objects.pads.value[0]!, native)
+  await writeFile(pcbPath, saved.replace('62.992', '61.992'))
+  assert.deepEqual((await compare()).differences, [{ category: 'throughPads', id: 'c1pin', status: 'changed' }])
+  await writeFile(pcbPath, saved.replace('"plated":true', '"plated":false'))
+  assert.deepEqual((await compare()).differences, [{ category: 'throughPads', id: 'c1pin', status: 'canvasOnly' }])
+})
+
 test('reports changes to a plain through via and leaves unsupported via records unverified', async t => {
   const { compare, pcbPath, source, observation } = await fixture(t)
   const [via] = observation.objects.vias.value

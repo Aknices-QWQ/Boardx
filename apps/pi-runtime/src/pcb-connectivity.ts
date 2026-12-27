@@ -6,8 +6,8 @@ import { invokeEasyedaCli } from './easyeda-cli.js'
 import type { PcbInspectTarget } from './pcb-inspect.js'
 
 type Connection = { partId: string; padNumber: string }
-type Terminal = { id: string; net: string; layer: number; foundLines: string[] }
-type Copper = { id: string; kind: 'line'; layer: number } | { id: string; kind: 'throughVia' }
+type Terminal = { id: string; net: string; layer: number; foundLines: string[]; drillDiameter?: number }
+type Copper = { id: string; kind: 'line'; layer: number } | { id: string; kind: 'throughVia' | 'throughPad' }
 type Node = Copper & { neighbors: string[] }
 type Capture = { terminals: [Terminal, Terminal]; nodes: Node[]; reasons: string[] }
 
@@ -36,6 +36,93 @@ async function capture() {
     copperLayers=stackup?.layers?.filter(layer=>layer.kind==='copper').map(layer=>layer.layerId);
   } catch { /* Missing stackup is allowed for same-layer line evidence. */ }
   const twoLayer=copperLayers?.length===2 && copperLayers[0]===1 && copperLayers[1]===2;
+  const nm=value=>BigInt(Math.sign(value)*Math.round(Math.abs(value)*25400));
+  const lineGeometry=item=>[item.getState_StartX(),item.getState_StartY(),item.getState_EndX(),item.getState_EndY(),item.getState_LineWidth()];
+  const validLine=g=>g.every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) && g[4]>0 && (g[0]!==g[2] || g[1]!==g[3]);
+  function platedPad(item) {
+    const hole=item.getState_Hole?.(), pad=item.getState_Pad?.(), special=item.getState_SpecialPad?.();
+    const x=item.getState_X?.(), y=item.getState_Y?.(), rotation=item.getState_Rotation?.();
+    if (!twoLayer || item.getState_Layer?.()!==12 || item.getState_Metallization?.()!==true ||
+        item.getState_HoleOffsetX?.()!==0 || item.getState_HoleOffsetY?.()!==0 || !Array.isArray(special) || special.length ||
+        !Array.isArray(hole) || hole.length!==2 || hole[0]!=='ROUND' || !Array.isArray(pad) ||
+        !Number.isFinite(rotation) || ![x,y,hole[1],pad[1],pad[2]].every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) ||
+        hole[1]<=0 || Math.min(pad[1],pad[2])<=hole[1]) return null;
+    const [shape,width,height,radius]=pad;
+    if (!(shape==='ELLIPSE' && pad.length===3 && width===height ||
+          shape==='RECT' && pad.length===4 && radius===0 && rotation%90===0)) return null;
+    return [x,y,rotation,pad,hole];
+  }
+  function outsideOpening(line, plated) {
+    const [x,y,,,hole]=plated;
+    const [x1,y1,x2,y2,width]=line.map(nm);
+    const limit=nm(hole[1])-width;
+    if (limit<=0n) return true;
+    return [[x1,y1],[x2,y2]].some(([px,py])=>4n*((px-nm(x))**2n+(py-nm(y))**2n)>=limit**2n);
+  }
+  // The renderer does not always return pad adjacency for a drawn line.
+  // A line from the center to outside the opening must cross a complete annulus.
+  function crossesCenteredAnnulus(line, plated) {
+    const [x,y,,shape,hole]=plated;
+    if (!validLine(line)) return false;
+    const cx=nm(x), cy=nm(y), [x1,y1,x2,y2]=line.map(nm);
+    const start=x1===cx && y1===cy, end=x2===cx && y2===cy;
+    if (start===end) return false;
+    // Allow for the native tenth-mil pad center and copper quantization.
+    const observedError=nm(0.3);
+    const holeLimit=nm(hole[1])+observedError;
+    if (nm(Math.min(shape[1],shape[2]))<=holeLimit) return false;
+    const dx=(start ? x2 : x1)-cx, dy=(start ? y2 : y1)-cy;
+    return 4n*(dx*dx+dy*dy)>holeLimit**2n;
+  }
+  const barrelPins=new Map();
+  let barrelPads;
+  async function knownBarrels() {
+    if (barrelPads) return barrelPads;
+    let inventory;
+    try { if (twoLayer) inventory=await eda.pcb_PrimitivePad?.getAll?.(); }
+    catch { reasons.add('platedPadInventoryUnavailable'); }
+    if (Array.isArray(inventory) && inventory.length>4096) reasons.add('platedPadInventoryLimit');
+    barrelPads=new Map();
+    const standalone=Array.isArray(inventory) && inventory.length<=4096 ? inventory : [];
+    const candidates=standalone.filter(item=>platedPad(item));
+    const needsOwner=item=>typeof item.getConnectedPrimitives!=='function';
+    // Global pad objects can expose geometry only; the owning pin supplies
+    // contact evidence. A prefix narrows the lookup, never proves ownership.
+    let components;
+    try {
+      if (candidates.some(needsOwner)) components=await eda.pcb_PrimitiveComponent.getAll?.();
+    } catch { reasons.add('platedPadOwnersUnavailable'); }
+    const owners=new Set(Array.isArray(components) && components.length<=4096
+      ? components.map(item=>item.getState_PrimitiveId()) : []);
+    for (const item of candidates) {
+      const plated=platedPad(item);
+      const id=item.getState_PrimitiveId?.();
+      if (typeof id!=='string' || !id) continue;
+      if (needsOwner(item)) {
+        const owner=item.getState_ParentComponentPrimitiveId?.() || /^([a-f0-9]{16})e[0-9]+$/.exec(id)?.[1];
+        if (!owners.has(owner)) continue;
+        if (!barrelPins.has(owner)) {
+          try { barrelPins.set(owner,await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(owner)); }
+          catch { barrelPins.set(owner,null); reasons.add('platedPadOwnersUnavailable'); }
+        }
+        const pins=barrelPins.get(owner);
+        const matching=Array.isArray(pins) ? pins.filter(pin=>pin.getState_PrimitiveId()===id && pin.getState_ParentComponentPrimitiveId()===owner) : [];
+        if (matching.length!==1 || matching[0].getState_Net()!==item.getState_Net() ||
+            JSON.stringify(platedPad(matching[0]))!==JSON.stringify(plated)) continue;
+        addBarrel(matching[0],plated);
+      } else {
+        addBarrel(item,plated);
+      }
+    }
+    return barrelPads;
+    function addBarrel(item,plated) {
+      if (typeof item.getConnectedPrimitives!=='function') return;
+      const key=centerKey(plated[0],plated[1]);
+      if (!barrelPads.has(key)) barrelPads.set(key,[]);
+      barrelPads.get(key).push({item,plated});
+    }
+  }
+  const centerKey=(x,y)=>nm(x)+','+nm(y);
   function identify(item, net, contact) {
     const id=item?.getState_PrimitiveId?.();
     const type=item?.getState_PrimitiveType?.();
@@ -46,9 +133,10 @@ async function capture() {
     let node, geometry;
     if (type==='Line') {
       const layer=item.getState_Layer();
-      geometry=[item.getState_StartX(),item.getState_StartY(),item.getState_EndX(),item.getState_EndY(),item.getState_LineWidth()];
-      if ([1,2].includes(layer) && (contact.kind==='throughVia' || layer===contact.layer) &&
-          geometry.every(Number.isFinite) && geometry[4]>0 && (geometry[0]!==geometry[2] || geometry[1]!==geometry[3])) {
+      geometry=lineGeometry(item);
+      if ([1,2].includes(layer) && (contact.kind==='throughVia' || contact.kind==='throughPad' || layer===contact.layer) &&
+          validLine(geometry) &&
+          (contact.kind!=='throughPad' || outsideOpening(geometry,contact.plated))) {
         node={id,kind:'line',layer};
       }
     } else if (type==='Via' && contact.kind==='line') {
@@ -58,6 +146,9 @@ async function capture() {
           geometry.every(Number.isFinite) && geometry[2]>0 && geometry[3]>geometry[2]) {
         node={id,kind:'throughVia'};
       }
+    } else if ((type==='ComponentPad' || type==='Pad') && contact.kind==='line') {
+      geometry=platedPad(item);
+      if (geometry && typeof item.getConnectedPrimitives==='function') node={id,kind:'throughPad'};
     }
     if (!node) {
       reasons.add('unsupportedOrDifferentNetAdjacency');
@@ -87,17 +178,33 @@ async function capture() {
     const pin=matches[0];
     const p={id:pin.getState_PrimitiveId(),net:pin.getState_Net(),layer:pin.getState_Layer(),
       center:[pin.getState_X(),pin.getState_Y()],shape:pin.getState_Pad(),rotation:pin.getState_Rotation()};
-    if (typeof p.id!=='string' || typeof p.net!=='string' || !p.net || ![1,2].includes(p.layer) || pin.getState_Hole() != null) {
-      throw Error('首版连通核对要求有网名的单层贴片焊盘。');
+    const plated=platedPad(pin);
+    if (typeof p.id!=='string' || typeof p.net!=='string' || !p.net ||
+        !plated && (![1,2].includes(p.layer) || pin.getState_Hole()!=null)) {
+      throw Error('连通核对要求有网名的单层贴片焊盘或受支持的圆形镀通孔焊盘。');
     }
-    padData.push({...p,foundLines:[...new Set((await pin.getConnectedPrimitives(false)).map(item=>identify(item,p.net,p)).filter(Boolean))].sort()});
+    const contact=plated ? {...p,kind:'throughPad',plated} : p;
+    const adjacent=[...await pin.getConnectedPrimitives(false)];
+    padData.push({...p,...(plated ? {drillDiameter:plated[4][1]} : {}),
+      foundLines:[...new Set(adjacent.map(item=>identify(item,p.net,contact)).filter(Boolean))].sort()});
   }
   if (padData[0].id === padData[1].id) throw Error('两个端点对应同一个焊盘。');
   if (padData[0].net===padData[1].net) {
     for (const {item,node,net} of queue) {
       await guard();
-      const adjacent=await item.getAdjacentPrimitives();
-      node.neighbors=[...new Set(adjacent.map(next=>identify(next,net,node)).filter(next=>next && next!==node.id))].sort();
+      const adjacent=[...(node.kind==='throughPad' ? await item.getConnectedPrimitives(false) : await item.getAdjacentPrimitives())];
+      const plated=node.kind==='throughPad' ? platedPad(item) : undefined;
+      if (plated===null) throw Error('PCB 镀通孔焊盘在读取时发生变化。');
+      const contact=plated ? {...node,plated} : node;
+      if (node.kind==='line') {
+        const geometry=lineGeometry(item);
+        const barrels=await knownBarrels();
+        const atEnds=[...(barrels.get(centerKey(geometry[0],geometry[1])) ?? []),...(barrels.get(centerKey(geometry[2],geometry[3])) ?? [])];
+        for (const barrel of atEnds) {
+          if (barrel.item.getState_Net()===net && crossesCenteredAnnulus(geometry,barrel.plated)) adjacent.push(barrel.item);
+        }
+      }
+      node.neighbors=[...new Set(adjacent.map(next=>identify(next,net,contact)).filter(next=>next && next!==node.id))].sort();
     }
   }
   await guard();
@@ -113,7 +220,7 @@ return second;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }
     throw new Error('EDA 未返回可核对的连通证据。')
   }
   const [from, to] = captured.terminals
-  const limits = ['straightTracesAndPlainThroughViasOnly', 'throughViasOnTwoLayerBoardsOnly', 'noWholeBoardConnectivityClaim', 'noCopperPours']
+  const limits = ['straightTracesAndPlainPlatedThroughGeometryOnly', 'platedThroughGeometryOnTwoLayerBoardsOnly', 'noWholeBoardConnectivityClaim', 'noCopperPours']
   if (from.net !== to.net) return { target, status: 'different_nets', terminals: captured.terminals, limits }
   const nodes = new Map(captured.nodes.map(node => [node.id, node]))
   if (nodes.size !== captured.nodes.length) throw new Error('连通检查发现重复的铜图元 ID。')
@@ -130,7 +237,8 @@ return second;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }
       path.reverse()
       return { target, status: 'connected', terminals: captured.terminals, path,
         lineIds: path.filter(node => node.kind === 'line').map(node => node.id),
-        viaIds: path.filter(node => node.kind === 'throughVia').map(node => node.id), reasons: captured.reasons, limits }
+        viaIds: path.filter(node => node.kind === 'throughVia').map(node => node.id),
+        throughPadIds: path.filter(node => node.kind === 'throughPad').map(node => node.id), reasons: captured.reasons, limits }
     }
     for (const next of nodes.get(id)?.neighbors ?? []) {
       if (parents.has(next) || !nodes.get(next)?.neighbors.includes(id)) continue

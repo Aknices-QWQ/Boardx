@@ -499,7 +499,9 @@ async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observati
     const a = endpoints.get(left), b = endpoints.get(right)
     if (!a || !b) throw new Error('试验连通端点不能在实际焊盘中唯一定位。')
     const proof = await inspectPcbConnection(trialTarget, [a, b], signal)
-    if (proof.status !== 'connected') throw new Error('试验副本未取得实际铜线连通证据。')
+    if (proof.status !== 'connected') {
+      throw new Error(`试验副本未取得实际铜线连通证据：${JSON.stringify({ endpoints: [a, b], status: proof.status, reasons: proof.reasons })}。`)
+    }
     proof.path?.forEach((node, index, path) => {
       const left = path[index - 1], right = path[index + 1]
       if (node.kind === 'throughVia' && left?.kind === 'line' && right?.kind === 'line' && left.layer !== right.layer) {

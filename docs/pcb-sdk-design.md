@@ -335,6 +335,8 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 **矩形区域与精确网络对的冲突优先级：**在 GND 底层走线与 C2.1（`+3V3`）贴片焊盘的同一铜对上交换阈值：区域 1350000 nm／网络对 1150001 nm、区域 1150001 nm／网络对 1350000 nm，原生 DRC 和 `pcb_sdk_run {trial:true}` 均选择矩形区域 `BX_Copper_Region` 的 `BX_Region_Spacing`。产品两组均因铜距 1060351 nm 小于区域阈值写前拒绝（`trialWriteAttempted: false`）；拒绝副本各 5 个文件的 SHA-256 与试验源一致。区域降至 850001 nm、网络对仍为 1350000 nm 时，原生 DRC 无该铜对的安全间距违规。产品仅在一个已核验正交区域完整包含走线线段和焊盘实铜的包围盒、一个精确 `net / net` 网络对命中且没有单网或网络类覆盖时采用区域优先；相交、贴边、重叠或其他组合保守取较严阈值。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-region-pair-native.json` 和 `sdk-region-pair-product-verified.json`。
 
+**矩形线宽区域：**嘉立创原生回读 `BX_Track_Region` 绑定 `BX_Regional_Track`，最小线宽为 8 mil。原生 `Track Error` 命中完全在区域内的 5 mil 探针；区域内 10 mil、区域外 5 mil 及本次跨边界 5 mil 探针均未报告线宽违规。产品核对原生区域 ID、名称、底层、正交轮廓和规则字段，仅接入只绑定 `Track` 的约束区域；对走线实铜包围盒相交的线段同时检查网络和区域宽度范围，边界相交保守检查。5 mil 产品负例返回 `widthViolation`（127000 nm < 203200 nm、区域 ID 和可能相交的线段），`trialWriteAttempted: false`，拒绝副本 5 个文件的 SHA-256 与试验源一致。10 mil 候选通过写前检查；产品调用超时并保留 `trial_incomplete`，关闭后从副本板文件读出全部五个线段和一枚通孔。该区域没有间距、通孔尺寸或孔距绑定，继续使用相应已核验的默认或网络规则。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-track-region-native.json` 及 `sdk-track-region-product-evidence.json`。
+
 **固定实心覆铜与避空：**在两层本地副本上用嘉立创建立一个 GND 覆铜边框和一条只禁覆铜的区域。重铺后 `PCB/POURED` 和重开画布按子岛 ID 匹配 **2/2**。两者的覆铜结果坐标单位都是 10 mil；边框和区域定义仍用 mil。顶层 Gerber 有两条独立 `G36/G37` 填充轮廓，并各自使用 **8 mil（0.2032 mm）** 的圆孔径描边；底层没有对应覆铜。计入描边后两岛之间的净避空为 **80.2 mil**。SDK 按填充结果和真实描边建模，每个岛是单独的铜图元。
 
 `pcb_inspect {target, verifyPouredCopper:true}` 将三方证据绑定到板与清单版本；普通快照不会据覆铜边框推定铜。用 `pcb_sdk_run` 复验 `C1.2 → C2.2 / GND`：两段走线经同岛接触，候选无硬违规；终点落在避空或另一同网岛均只报告 `CONNECTION_OPEN`。对照移除制造证据后，正例也报告开路。按夹具 `Track → Copper/Plane Zone` **0.254 mm** 规则检查：顶层 **6 mil** 报告 `COPPER_CLEARANCE`，**12 mil** 通过；同一位置的底层线不与该覆铜比较。证据见本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/` 下 `sdk-pour-channel-evidence.json`、`sdk-pour-candidates.json` 和 `sdk-pour-clearance.json`。此范围只覆盖制造核验的简单直线实心铜岛；圆角的封闭避空、网格铜、复杂 Gerber 和重铺后的原生路径验收仍未覆盖。
@@ -364,7 +366,7 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 **实机试验：**本地命令和 Agent 工具（使用独立核验的夹具路径）均用第 8 节工程副本移动 C1 1 mil，并添加 C3.2→C2.2 的 GND 直线。保存对照核验 9 个器件、50 个焊盘网络、5 段直线和 2 条板框路径，重开后保存修订一致；原生邻接证实新线连接两个 GND 焊盘，DRC 从 42 项降到 41 项且无新增。源 `.eprj3`、`.epcb2` 文件哈希和用户会话均未变，临时会话均已关闭。启动与激活可重试读回探测，不重发原生修改。`trialWriteAttempted` 标记副本是否已进入写入步骤，失败时保留副本和回执。
 
-**命令组和规则：**写前按原生网络规则和铜层读取线宽上下限；存在区域覆盖或规则无法唯一解析时拒绝试验走线。嘉立创详细 DRC 在夹具上没有报告 1 mil 走线的宽度问题，独立规则检查依照 `copperThickness1oz` 的 5–100 mil 范围在写入前拒绝；10 mil 走线通过前置检查。副本使用原生命令组，先独立核对草稿和 DRC，再提交、保存，提交后重新核对 DRC 和几何。故意新增一条导致原生 `No Connection` 的走线，检查失败后撤回；画布恢复、保存版语义一致、`.epcb2` SHA-256 与基线一致。写入或提交没有可信返回时不重发，也不自动撤回尚可能运行的原生调用。回执以 `nativeCommandGroup.status` 和 `rollbackVerified` 区分提交和经核实的撤回。
+**命令组和规则：**首轮试验写前按原生网络规则和铜层读取线宽上下限；当时尚未核验区域覆盖。嘉立创详细 DRC 在夹具上没有报告 1 mil 走线的宽度问题，独立规则检查依照 `copperThickness1oz` 的 5–100 mil 范围在写入前拒绝；10 mil 走线通过前置检查。副本使用原生命令组，先独立核对草稿和 DRC，再提交、保存，提交后重新核对 DRC 和几何。故意新增一条导致原生 `No Connection` 的走线，检查失败后撤回；画布恢复、保存版语义一致、`.epcb2` SHA-256 与基线一致。写入或提交没有可信返回时不重发，也不自动撤回尚可能运行的原生调用。回执以 `nativeCommandGroup.status` 和 `rollbackVerified` 区分提交和经核实的撤回。
 
 直接图元写入在原生调用内检查目标板已活动、草稿为 `clean` 或已识别版本的 `unmarked`；模拟用例验证有草稿、不活动或检查后切走目标板时，不主动切页、不改对象或保存。**生产提交的隔离缺口已复现：**试验副本中，客户端 A 开启命令组并移动 C1，独立 CLI 客户端 B 在同一 EDA 会话另行移动 R1；A 撤回时两次移动均被撤回。现有命令组按活动文档收集操作，不能作为 Boardx 独占的提交事务。需要可证明的独占编辑边界，才能用命令组对用户活动板回滚。部分写入和 EDA 会话丢失后的自动恢复也仍待验收。当前嘉立创投影不能宣告完整铜形、规则或可提交基线；`pcb_apply` 仍不注册。
 

@@ -34,6 +34,43 @@ function regionBounds(shape: RuleRow): Bounds {
   return [Math.floor(x * milNm), Math.floor((y - height) * milNm), Math.ceil((x + width) * milNm), Math.ceil(y * milNm)]
 }
 
+const regionRuleFields = ['Safe Spacing', 'Copper Safe Spacing', 'Plane Safe Spacing', 'Other Spacing', 'Track',
+  'Differential Pair', 'Via Size', 'Plane Zone', 'Copper Zone', 'Creepage Distance', 'Height']
+
+function trackOnlyRegion(row: RuleRow) {
+  return row.type === 'region' && explicit(row.Track) && regionRuleFields.every(field =>
+    field === 'Track' || row[field] === null) &&
+    Object.keys(row).every(field => ['type', 'name', 'constraintName'].includes(field) || regionRuleFields.includes(field))
+}
+
+function bottomRegionGeometry(regions: RuleRow[], shapes: RuleRow[]) {
+  const constraints = shapes.filter(shape => Array.isArray(shape.RuleType) && shape.RuleType.includes(9))
+  if (constraints.length !== regions.length) throw new Error('底层约束区域图元与规则绑定不对应。')
+  return regions.map(row => {
+    const id = row.name, name = row.constraintName
+    const matches = constraints.filter(shape => shape.PrimitiveId === id)
+    const shape = matches[0]
+    if (typeof id !== 'string' || !id || regions.filter(r => r.name === id).length !== 1 ||
+        typeof name !== 'string' || !name || matches.length !== 1 || !shape || shape.RegionName !== name || shape.Layer !== 2 ||
+        (shape.RuleType as unknown[]).length !== 1) throw new Error('底层约束区域的身份、名称、图层或类型无法核验。')
+    return { row, id, name, box: regionBounds(shape) }
+  })
+}
+
+export function bottomTrackWidthRegions(assignments: unknown, regionShapes: unknown) {
+  const regions = rows(assignments), shapes = rows(regionShapes)
+  if (!regions || !shapes || !regions.every(trackOnlyRegion)) throw new Error('无法核验走线的区域覆盖规则。')
+  const bounds = bottomRegionGeometry(regions, shapes)
+  return (track: { layer: string; widthNm: number; pointsNm: number[][] }) => {
+    if (track.layer !== 'Bottom') return []
+    return bounds.flatMap(region => {
+      const segmentIndices = track.pointsNm.slice(1).flatMap((end, i) =>
+        intersects(boundsOf([track.pointsNm[i]!, end], track.widthNm / 2), region.box) ? [i] : [])
+      return segmentIndices.length ? [{ rule: region.row.Track as string, regionId: region.id, name: region.name, segmentIndices }] : []
+    })
+  }
+}
+
 export function bottomPadSpacingRules(configuration: unknown, assignments: unknown, regionShapes: unknown) {
   const rules = record(record(record(configuration)?.Spacing)?.[safeSpacing])
   const binding = record(assignments)
@@ -113,21 +150,12 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
       selectors: [first.selector, second.selector],
     }) }]
   })
-  const regionRules = regions.map(row => {
-    const regionId = row.name
-    const name = row.constraintName, setting = row[safeSpacing]
-    const matches = shapes.filter(shape => shape.PrimitiveId === regionId)
-    const shape = matches[0]
-    if (typeof regionId !== 'string' || !regionId || regions.filter(r => r.name === regionId).length !== 1 ||
-        typeof name !== 'string' || !name || matches.length !== 1 || !shape || shape.RegionName !== name || shape.Layer !== 2 ||
-        !Array.isArray(shape.RuleType) || shape.RuleType.length !== 1 || shape.RuleType[0] !== 9 || !explicit(setting)) {
-      throw new Error('底层安全间距区域的身份、名称、图层、绑定或类型无法核验。')
-    }
-    return { box: regionBounds(shape), spacing: constraint(setting, 'region', { name, regionId }) }
+  const regionRules = bottomRegionGeometry(regions, shapes).flatMap(({ row, id, name, box }) => {
+    if (trackOnlyRegion(row)) return []
+    const setting = row[safeSpacing]
+    if (!explicit(setting)) throw new Error('底层区域安全间距绑定无法核验。')
+    return [{ box, spacing: constraint(setting, 'region', { name, regionId: id }) }]
   })
-  if (shapes.filter(shape => Array.isArray(shape.RuleType) && shape.RuleType.includes(9)).length !== regions.length) {
-    throw new Error('安全间距区域图元与规则绑定不对应。')
-  }
   const synchronizedClass = (options: ReturnType<typeof named>) => options.length === 2 &&
     options[0]?.source === 'netClass' && options[1]?.source === 'net' && options[0].rule === options[1].rule
 

@@ -16,7 +16,7 @@ import { compareSavedPcb, matchRepouredContours, rectangleBounds, type BottomSmd
 import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
 import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
-import { bottomPadSpacingRules } from './pcb-spacing.js'
+import { bottomPadSpacingRules, bottomTrackWidthRegions } from './pcb-spacing.js'
 
 const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
 const id = Type.String({ pattern: '\\S', maxLength: 256 })
@@ -77,9 +77,15 @@ async function copyFixture(source: string, output: string, signal?: AbortSignal)
 type Observation = Awaited<ReturnType<typeof inspectEasyedaPcb>>
 type Operations = typeof patchSchema.static.operations
 type ThroughVia = Extract<Operations[number], { type: 'placeThroughVia' }>
+const readRegionShapes = `Array.isArray(regions) && regions.length
+  ? (await eda.pcb_PrimitiveRegion?.getAll?.())?.map?.(shape=>({PrimitiveId:shape.getState_PrimitiveId(),
+      RegionName:shape.getState_RegionName(), Layer:shape.getState_Layer(), RuleType:shape.getState_RuleType(),
+      path:shape.getState_ComplexPolygon()?.getSource()}))
+  : []`
 
 export async function readViaConstraints(target: PcbInspectTarget, vias: ThroughVia[], invoke = invokeEasyedaCli) {
-  return invoke<{ holeSpacingNm: number; sizes: { id: string; rule: string; drillNm: [number, number]; diameterNm: [number, number] }[] }>(`
+  const { holeSpacingNm, sizes, regions, shapes } = await invoke<{ holeSpacingNm: number;
+    sizes: { id: string; rule: string; drillNm: [number, number]; diameterNm: [number, number] }[]; regions: unknown; shapes: unknown }>(`
 const target=${JSON.stringify(target)};
 const vias=${JSON.stringify(vias)};
 async function guard() {
@@ -91,9 +97,10 @@ const layers=(await eda.pcb_Layer.getStackup())?.layers?.filter(layer=>layer.kin
 const api=eda.pcb_Drc;
 const config=(await api.getCurrentRuleConfiguration())?.config;
 const networks=await api.getNetRules(), regions=await api.getRegionRules();
+const shapes=${readRegionShapes};
 await guard();
-if (JSON.stringify(layers)!=='[1,2]' || !Array.isArray(networks) || !Array.isArray(regions) || regions.length) {
-  throw Error('通孔试验需要已核验的两层板、网络规则和无区域规则覆盖。');
+if (JSON.stringify(layers)!=='[1,2]' || !Array.isArray(networks) || !Array.isArray(regions)) {
+  throw Error('通孔试验需要已核验的两层板、网络和区域规则。');
 }
 function select(category, name) {
   const rows=Object.entries(category??{}).filter(([key,row])=>name===null || name==='default' ? row?.isSetDefault===true : key===name);
@@ -126,7 +133,11 @@ const sizes=vias.map(via=>{
   }
   return {id:via.id,rule,drillNm,diameterNm};
 });
-return {holeSpacingNm,sizes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
+return {holeSpacingNm,sizes,regions,shapes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
+  // A verified Track-only region has no via-size or hole-spacing assignment.
+  try { bottomTrackWidthRegions(regions, shapes) }
+  catch (cause) { throw new Error('通孔试验无法核验区域规则覆盖。', { cause }) }
+  return { holeSpacingNm, sizes }
 }
 
 function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: number, solidTopPolygons: Set<string>, slots: NonPlatedSlot[]) {
@@ -198,9 +209,11 @@ function unchangedObjects(data: Observation) {
 export async function readTrackConstraints(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, invoke = invokeEasyedaCli) {
   const tracks = operations.filter(operation => operation.type === 'drawTrace')
   if (!tracks.length) return []
-  return invoke<{ net: string; layer: string; rule: string; widthNm: number; minNm: number; maxNm: number }[]>(`
+  type WidthRule = { unit?: string; form?: { status?: number; data?: Record<string, { minValue: number; maxValue: number }> } }
+  const { rules, networkSelections, regions, shapes } = await invoke<{ rules: Record<string, WidthRule>;
+    networkSelections: string[]; regions: unknown; shapes: unknown }>(`
 const target=${JSON.stringify(target)};
-const tracks=${JSON.stringify(tracks.map(({ net, layer, widthNm }) => ({ net, layer, widthNm })))};
+const networksToCheck=${JSON.stringify(tracks.map(({ net }) => net))};
 async function guard() {
   const doc=await eda.dmt_SelectControl.getCurrentDocumentInfo();
   if (doc?.uuid!==target.pcbUuid || doc.parentProjectUuid!==target.projectUuid) throw Error('试验 PCB 已失去活动目标。');
@@ -210,11 +223,12 @@ const api=eda.pcb_Drc;
 const rules=(await api.getCurrentRuleConfiguration())?.config?.Physics?.Track;
 const networkRules=await api.getNetRules();
 const regions=await api.getRegionRules();
+const shapes=${readRegionShapes};
 await guard();
-if (!rules || typeof rules!=='object' || !Array.isArray(networkRules) || !Array.isArray(regions) || regions.length) {
+if (!rules || typeof rules!=='object' || !Array.isArray(networkRules) || !Array.isArray(regions)) {
   throw Error('无法确认试验走线的网络线宽规则，或存在区域覆盖规则。');
 }
-return tracks.map(({net,layer,widthNm})=>{
+const networkSelections=networksToCheck.map(net=>{
   const bindings=networkRules.flatMap(row=>Array.isArray(row?.sub)?row.sub.map(member=>({member,parent:row})):[{member:row}])
     .filter(row=>row.member?.name===net);
   if (bindings.length!==1) throw Error('无法唯一核对走线网络规则：'+net);
@@ -224,19 +238,32 @@ return tracks.map(({net,layer,widthNm})=>{
   const selected=setting===null || setting==='default' ? Object.entries(rules).filter(([,value])=>value?.isSetDefault===true)
     : Object.entries(rules).filter(([name])=>name===setting);
   if (selected.length!==1) throw Error('无法唯一解析走线规则：'+net);
-  const [rule,config]=selected[0];
-  const tables=config?.form?.data;
-  // EasyEDA uses layer 1 as the reference table when a layer has no override.
-  const key=layer==='Top'?'1':'2';
-  const entry=Object.hasOwn(tables??{},key)?tables[key]:tables?.['1'];
-  const scale=config?.unit==='mm'?1000000:config?.unit==='mil'?25400:0;
-  if (!scale || !Number.isFinite(entry?.minValue) || !Number.isFinite(entry?.maxValue) || entry.minValue<=0 || entry.maxValue<entry.minValue) {
-    throw Error('无法核对所选铜层的线宽上下限：'+net+'/'+layer);
-  }
-  const minNm=Math.round(entry.minValue*scale),maxNm=Math.round(entry.maxValue*scale);
-  if (widthNm<minNm || widthNm>maxNm) throw Error('走线宽度超出原生规则 '+rule+'：'+net+'/'+layer+'，'+widthNm+' nm，范围 '+minNm+'–'+maxNm+' nm。');
-  return {net,layer,rule,widthNm,minNm,maxNm};
-});`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
+  return selected[0][0];
+});
+return {rules,networkSelections,regions,shapes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
+  const regionalRules = bottomTrackWidthRegions(regions, shapes)
+  return tracks.flatMap((track, i) => {
+    const { net, layer, widthNm } = track
+    const assignments = [{ rule: networkSelections[i]!, regionId: undefined, name: undefined, segmentIndices: undefined }, ...regionalRules(track)]
+    return assignments.map(({ rule, regionId, name, segmentIndices }) => {
+      const config = Object.hasOwn(rules, rule) ? rules[rule] : undefined
+      const tables = config?.form?.data
+      // EasyEDA uses layer 1 as the reference table when a layer has no override.
+      const key = layer === 'Top' ? '1' : '2'
+      const entry = Object.hasOwn(tables ?? {}, key) ? tables?.[key] : tables?.['1']
+      const scale = config?.unit === 'mm' ? 1_000_000 : config?.unit === 'mil' ? 25_400 : 0
+      if (!scale || !entry || (regionId && config?.form?.status !== 1) || !Number.isFinite(entry.minValue) ||
+          !Number.isFinite(entry.maxValue) || entry.minValue <= 0 || entry.maxValue < entry.minValue ||
+          entry.maxValue * scale > 1e9) throw new Error(`无法核对所选铜层的线宽上下限：${net}/${layer}，${rule}。`)
+      const minNm = Math.round(entry.minValue * scale), maxNm = Math.round(entry.maxValue * scale)
+      const constraint = { net, layer, rule, widthNm, minNm, maxNm, ...(regionId ? { regionId, name, segmentIndices } : {}) }
+      if (widthNm < minNm || widthNm > maxNm) {
+        const message = `走线宽度超出原生规则 ${rule}：${net}/${layer}，${widthNm} nm，范围 ${minNm}–${maxNm} nm。`
+        throw Object.assign(new Error(message), { widthViolation: { ...constraint, trackId: track.id } })
+      }
+      return constraint
+    })
+  })
 }
 
 function segmentRectDistance(a: number[], b: number[], center: number[], size: number[]) {
@@ -625,6 +652,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
     const failure = { planId, trialTarget, trialManifest: dest, status: 'trial_incomplete', sourceUnchanged, trialWriteAttempted,
       rollbackVerified: error instanceof Error && 'rollbackVerified' in error && error.rollbackVerified === true,
       ...(error instanceof Error && 'spacingViolation' in error ? { spacingViolation: error.spacingViolation } : {}),
+      ...(error instanceof Error && 'widthViolation' in error ? { widthViolation: error.widthViolation } : {}),
       error: error instanceof Error ? error.message : String(error) }
     await writeFile(join(cloneDir, 'trial-failure.json'), JSON.stringify(failure, null, 2), { flag: 'wx' }).catch(() => undefined)
     throw Object.assign(new Error(`${failure.error} 试验记录：${cloneDir}`), { trialFailure: failure })

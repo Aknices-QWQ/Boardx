@@ -160,34 +160,51 @@ test('verified PCB copy publication binds file contents and recovers a lost move
   assert.equal(moves, 1)
 })
 
-test('trial checks explicit network and layer width bounds even when native DRC does not list a width violation', async () => {
-  const state = { region: false, rule: 'default' }
+const widthRegion = { type: 'region', name: 'width-region', constraintName: 'narrow-area', Track: 'wide',
+  'Safe Spacing': null, 'Copper Safe Spacing': null, 'Plane Safe Spacing': null, 'Other Spacing': null,
+  'Differential Pair': null, 'Via Size': null, 'Plane Zone': null, 'Copper Zone': null, 'Creepage Distance': null, Height: null }
+const widthRegionShape = { getState_PrimitiveId: () => widthRegion.name, getState_RegionName: () => widthRegion.constraintName,
+  getState_Layer: () => 2, getState_RuleType: () => [9], getState_ComplexPolygon: () => ({ getSource: () => ['R', 20, 40, 40, 60, 0, 0] }) }
+
+test('trial checks network, layer and intersecting regional width bounds', async () => {
+  const state = { regions: [] as Record<string, unknown>[], rule: 'default' }
   const named = (minValue: number, isSetDefault: boolean) => ({ isSetDefault, unit: 'mm', form: { data: { '1': { minValue, maxValue: 2.54 } } } })
+  const regional = named(0.2032, false)
   const eda = {
     dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: target.pcbUuid, parentProjectUuid: target.projectUuid }) },
+    pcb_PrimitiveRegion: { getAll: async () => [widthRegionShape] },
     pcb_Drc: {
-      getCurrentRuleConfiguration: async () => ({ config: { Physics: { Track: { defaultWidth: named(0.127, true), wide: named(0.25, false) } } } }),
+      getCurrentRuleConfiguration: async () => ({ config: { Physics: { Track: { defaultWidth: named(0.127, true),
+        wide: { ...regional, form: { ...regional.form, status: 1 } } } } } }),
       getNetRules: async () => [{ type: 'net', name: 'GND', Track: state.rule }],
-      getRegionRules: async () => state.region ? [{ rule: 'unknown-override' }] : [],
+      getRegionRules: async () => state.regions,
     },
   }
-  const read = (widthNm: number, layer: 'Top' | 'Bottom' = 'Top') => readTrackConstraints(target, [
-    { type: 'drawTrace', id: 'preview', net: 'GND', layer, widthNm, pointsNm: [[0, 0], [10_000_000, 0]] },
+  const read = (widthNm: number, layer: 'Top' | 'Bottom' = 'Top', pointsNm: [number, number][] = [[0, 0], [10_000_000, 0]]) => readTrackConstraints(target, [
+    { type: 'drawTrace', id: 'preview', net: 'GND', layer, widthNm, pointsNm },
   ], async code => new Function('eda', `return (async()=>{${code}})()`)(eda))
   assert.deepEqual(await read(127_000), [{ net: 'GND', layer: 'Top', rule: 'defaultWidth', widthNm: 127_000, minNm: 127_000, maxNm: 2_540_000 }])
   assert.equal((await read(127_000, 'Bottom'))[0]?.minNm, 127_000)
   await assert.rejects(read(25_400), /超出原生规则/)
   state.rule = 'wide'
   await assert.rejects(read(127_000), /超出原生规则 wide/)
-  state.region = true
-  await assert.rejects(read(250_000), /区域覆盖规则/)
+  state.rule = 'default'
+  state.regions = [widthRegion]
+  await assert.rejects(read(127_000, 'Bottom'), { widthViolation: { net: 'GND', layer: 'Bottom', rule: 'wide', widthNm: 127_000,
+    minNm: 203_200, maxNm: 2_540_000, trackId: 'preview', regionId: widthRegion.name, name: widthRegion.constraintName, segmentIndices: [0] } })
+  assert.deepEqual((await read(254_000, 'Bottom')).map(row => row.rule), ['defaultWidth', 'wide'])
+  assert.deepEqual((await read(127_000, 'Bottom', [[0, 2_000_000], [10_000_000, 2_000_000]])).map(row => row.rule), ['defaultWidth'])
+  assert.deepEqual((await read(127_000)).map(row => row.rule), ['defaultWidth'])
+  state.regions = [{ ...widthRegion, 'Other Spacing': 'unknown-override' }]
+  await assert.rejects(read(254_000), /区域覆盖规则/)
 })
 
 test('native through-via trial resolves network limits and rejects ambiguous or out-of-range rules', async () => {
-  const state = { region: false, member: 'default', group: 'default', layers: [1, 2] }
+  const state = { regions: [] as Record<string, unknown>[], member: 'default', group: 'default', layers: [1, 2] }
   const eda = {
     dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: target.pcbUuid, parentProjectUuid: target.projectUuid }) },
     pcb_Layer: { getStackup: async () => ({ layers: state.layers.map(layerId => ({ layerId, kind: 'copper' })) }) },
+    pcb_PrimitiveRegion: { getAll: async () => [widthRegionShape] },
     pcb_Drc: {
       getCurrentRuleConfiguration: async () => ({ config: {
         Physics: { 'Via Size': { standard: { isSetDefault: true, unit: 'mm', form: {
@@ -196,7 +213,7 @@ test('native through-via trial resolves network limits and rejects ambiguous or 
         Spacing: { 'Other Spacing': { standard: { isSetDefault: true, unit: 'mil', form: { hole2Hole: 10 } } } },
       } }),
       getNetRules: async () => [{ 'Via Size': state.group, sub: [{ name: 'GND', 'Via Size': state.member }] }],
-      getRegionRules: async () => state.region ? [{}] : [],
+      getRegionRules: async () => state.regions,
     },
   }
   const read = (drillNm: number) => readViaConstraints(target, [{ type: 'placeThroughVia', id: 'via', net: 'GND', atNm: [0, 0],
@@ -207,9 +224,11 @@ test('native through-via trial resolves network limits and rejects ambiguous or 
   state.member = 'standard'
   await assert.rejects(read(300_000), /分组尺寸规则不一致/)
   state.group = 'standard'
-  state.region = true
+  state.regions = [widthRegion]
+  assert.equal((await read(300_000)).sizes[0]?.rule, 'standard')
+  state.regions = [{ ...widthRegion, 'Via Size': 'custom' }]
   await assert.rejects(read(300_000), /区域规则覆盖/)
-  state.region = false
+  state.regions = []
   state.layers = [1, 3, 2]
   await assert.rejects(read(300_000), /两层板/)
 })

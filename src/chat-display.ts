@@ -66,14 +66,17 @@ const actionLabels: Record<string, string> = {
 }
 
 export function toolLabel(call: ToolActivity) {
-  const args = call.args as { action?: unknown; page?: unknown } | null
+  const args = call.args as { action?: unknown; page?: unknown; query?: unknown; product_code?: unknown } | null
   const action = typeof args?.action === 'string' ? args.action : ''
   const label = Object.hasOwn(actionLabels, action) ? actionLabels[action] : action
-  if (call.name === 'Schematic operations' && label) return label
+  if (call.name === 'Schematic operations' && label) {
+    if (action === 'search_devices' && typeof args?.query === 'string') return `${label} · ${args.query}`
+    return label
+  }
   if (call.name === 'PDF 查阅' && label) return `${label} PDF${typeof args?.page === 'number' ? ` 第 ${args.page} 页` : ''}`
   if (call.name === 'load_skills') return '加载技能'
   if (call.name === 'read') return '读取文件'
   if (call.name === '立创商城：match_components') return '立创商城 · 匹配器件'
-  if (call.name === '立创商城：get_datasheet_info') return '立创商城 · 查询手册'
+  if (call.name === '立创商城：get_datasheet_info') return `立创商城 · 查询手册${typeof args?.product_code === 'string' ? ` · ${args.product_code}` : ''}`
   return call.kind === 'command' ? `命令 · ${call.name}` : call.name
 }

@@ -6,6 +6,8 @@ Boardx 是基于 Tauri、React、Rust 和 Pi Runtime 的自主硬件设计工作
 
 ## 当前阶段
 
+`BUG-015` 已修复聊天工具调用跳动和图片加载后丢失底部跟随。工具按开始顺序归组，详情、失败和写入回执留在对应位置，工具与图片标题不显示编号。8 项测试及四种宽度的隔离回放通过，见 `CHANGE-266`。
+
 `REQ-076` 已完成：通过 `scripts/daily-github-push.ps1` 和 Windows 计划任务 `Boardx-DailyGitHubPush` 每日 23:30 检查并推送本地 `main` 到 GitHub `origin/main`；仅推送已提交内容，没有系统代理时停止，失败写入 `.boardx/daily-github-push.log`。见 `DEC-047`、`CHANGE-264`。
 
 `REQ-075` 已完成：Boardx 第一方代码和自有 `schematic` SDK 随附副本采用 AGPL-3.0-only 及第 7 条来源署名和衍生版本标识条款，Tauri 构建包含两份许可文件。见 `DEC-046`、`CHANGE-263`。

@@ -1856,7 +1856,13 @@ function App() {
             <div className="chat-viewport">
             <div className="chat-messages" ref={chatMessagesRef} aria-live="polite" onClickCapture={event => {
               // Inspecting details is intentional reading, not automatic stream growth.
-              if ((event.target as Element).closest('summary, .tool-batch-toggle, .chat-tool-view-switch')) followLatest.current = false
+              if ((event.target as Element).closest('summary, .tool-batch-toggle, .chat-tool-view-switch')) {
+                const messages = event.currentTarget
+                followLatest.current = false
+                requestAnimationFrame(() => {
+                  if (messages === chatMessagesRef.current && messages.scrollHeight - messages.clientHeight - messages.scrollTop <= 2) showLatestMessage()
+                })
+              }
             }} onScroll={({ currentTarget }) => {
               const remaining = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight
               // A queued scroll from our own last write may arrive after an image has grown.
@@ -2194,26 +2200,35 @@ type ToolContext = {
 
 function ToolActivityList({ activities, live, receipts, renderSheet }: ToolContext & { activities: ToolActivity[] }) {
   const [expanded, setExpanded] = useState(false)
+  const [inspecting, setInspecting] = useState<string[]>([])
   const running = activities.filter(call => call.status === 'running')
   const failed = activities.filter(call => call.status === 'failed').length
-  const latest = running.at(-1) ?? activities[activities.length - 1]
-  const timed = !running.length && activities.every(call => call.durationMs !== undefined)
+  const single = activities.length === 1
+  const alwaysVisible = (call: ToolActivity) => Boolean(call.status === 'failed' || call.pcbNotice || call.sheetError || call.sheetReceipt || call.sheetReview)
+  const collapsible = activities.some(call => !alwaysVisible(call))
+  const timed = activities.length > 1 && !running.length && activities.every(call => call.durationMs !== undefined)
   const total = activities.reduce((sum, call) => sum + (call.durationMs ?? 0), 0)
+  function inspect(id: string, open: boolean) {
+    setInspecting(ids => open ? [...ids, id] : ids.filter(value => value !== id))
+  }
   return <section className="tool-batch" aria-label="工具调用记录">
-    <button className="tool-batch-toggle" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+    <button className="tool-batch-toggle" type="button" disabled={!collapsible} aria-expanded={collapsible ? expanded : undefined} onClick={() => {
+      if (expanded) setInspecting([])
+      setExpanded(!expanded)
+    }}>
       {running.length ? <span className="chat-tool-status running" /> : failed ? <CircleAlert className="batch-warning" size={15} /> : <Check size={15} />}
-      <strong>工具调用 · {activities.length}</strong>
+      <strong>{single && collapsible && !running.length && !expanded ? toolLabel(activities[0]) : `工具调用 · ${activities.length}`}</strong>
       {running.length > 0 && <span className="batch-active">{running.length} 项{toolStatusLabel('running', live)}</span>}
       {failed > 0 && <span className="batch-warning">{failed} 项失败</span>}
       {timed && <span className="batch-duration" title="各次工具耗时之和">累计 {formatDuration(total)}</span>}
-      <ChevronDown size={14} />
+      {collapsible && <ChevronDown size={14} />}
     </button>
     <div className="chat-tool-list">
       {activities.map(activity => {
-        const important = activity.status === 'failed' || activity.pcbNotice || activity.sheetError || activity.sheetReceipt || activity.sheetReview
-        if (!expanded && !important && activity !== latest && activity.status !== 'running') return null
+        const important = alwaysVisible(activity)
+        if (!expanded && !important && activity.status !== 'running' && !inspecting.includes(activity.id)) return null
         return <div key={activity.id} className="tool-entry">
-          <ToolActivityCard activity={activity} live={live} />
+          <ToolActivityCard activity={activity} live={live} onInspect={inspect} />
           {important && renderSheet(activity, receipts)}
         </div>
       })}
@@ -2281,14 +2296,17 @@ function ChatImagePreview({ imageId, source }: { imageId?: string; source?: stri
   </figure>
 }
 
-function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: boolean }) {
+function ToolActivityCard({ activity, live, onInspect }: { activity: ToolActivity; live: boolean; onInspect: (id: string, open: boolean) => void }) {
   const [expanded, setExpanded] = useState(false)
   const [selectedView, setSelectedView] = useState<'model' | 'raw'>()
   const hasModelResult = activity.modelResult !== undefined
   const view = selectedView ?? (hasModelResult ? 'model' : 'raw')
   const result = view === 'model' && hasModelResult ? activity.modelResult : activity.result
   const lcscResult = expanded && view === 'raw' ? parseLcscCatalogResult(activity.result) : null
-  const call = <details className={`chat-tool-call tool-${activity.status}`} onToggle={event => setExpanded(event.currentTarget.open)}>
+  const call = <details className={`chat-tool-call tool-${activity.status}`} onToggle={event => {
+    setExpanded(event.currentTarget.open)
+    onInspect(activity.id, event.currentTarget.open)
+  }}>
     <summary>
       <strong title={activity.name}>{toolLabel(activity)}</strong>
       {activity.durationMs !== undefined && <span className="chat-tool-duration">{formatDuration(activity.durationMs)}</span>}
@@ -2307,15 +2325,14 @@ function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: bo
       {result && !lcscResult && <div><span>{view === 'model' ? '模型输入' : activity.status === 'running' ? '当前输出' : '原始输出'}</span><pre>{result}</pre></div>}
     </div>}
   </details>
-  if (!activity.pcbNotice) return call
   const failed = activity.status === 'failed'
-  return <div className="pcb-write-receipt">
+  return <>
     {call}
-    <div className={`pcb-write-notice ${activity.status}`} role={failed ? 'alert' : 'status'}>
+    {activity.pcbNotice && <div className={`pcb-write-notice ${activity.status}`} role={failed ? 'alert' : 'status'}>
       <strong>{failed ? 'PCB 写入异常' : 'PCB 写入结果'}</strong>
       <div>{activity.pcbNotice}</div>
-    </div>
-  </div>
+    </div>}
+  </>
 }
 
 type LcscComponent = {

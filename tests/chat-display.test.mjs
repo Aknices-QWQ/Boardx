@@ -70,6 +70,18 @@ test('whitespace and repeated references do not split the group; unreferenced re
 
 test('tool labels describe the action without replaying stale running commentary', () => {
   assert.equal(toolLabel({name: 'Schematic operations', args: { action: 'query_graph' }}), '查询电路连接')
+  assert.equal(toolLabel({name: 'Schematic operations', args: { action: 'search_devices', query: 'CH340' }}), '搜索器件 · CH340')
   assert.equal(toolLabel({name: 'PDF 查阅', args: { action: 'view', page: 12 }}), '查看 PDF 第 12 页')
   assert.equal(toolLabel({name: 'unknown', summary: '正在调用unknown'}), 'unknown')
+})
+
+test('out-of-order completion keeps the group key and all earlier rows in place', () => {
+  const events = ['a', 'b', 'c'].map(ref)
+  const calls = ['a', 'b', 'c'].map(id => ({ id, status: 'running' }))
+  for (const i of [1, 2, 0]) {
+    calls[i] = { ...calls[i], status: i === 1 ? 'failed' : 'completed' }
+    const items = displayTimeline(events, calls)
+    assert.equal(items.length, 1)
+    assert.deepEqual(items[0].calls.map(c => c.id), ['a', 'b', 'c'])
+  }
 })

@@ -1,0 +1,24 @@
+{
+  "method": "openems_through_via",
+  "model": {
+    "source": "Synthetic PCB transition benchmark using ideal PEC and a homogeneous, lossless dielectric",
+    "landDiameterM": 0.0008,
+    "barrelOuterDiameterM": 0.0004,
+    "referencePlaneOffsetM": 0.0024,
+    "er": 4.2,
+    "referenceOhm": 50,
+    "bandHz": [3000000000, 15000000000],
+    "absoluteSTolerance": 0.08,
+    "separateReferences": {
+      "source": "Synthetic asymmetric launches and two via stitches between the inner copper planes; no manufacturing data",
+      "dielectricHeightsM": [0.00055, 0.0004],
+      "traceWidthsM": [0.00095, 0.0008],
+      "antipadSidesM": [0.0014, 0.00125],
+      "planeGapM": 0.0003,
+      "stitches": [
+        {"xyM": [0, -0.00104], "diameterM": 0.00025},
+        {"xyM": [0, 0.00104], "diameterM": 0.00025}
+      ]
+    }
+  }
+}

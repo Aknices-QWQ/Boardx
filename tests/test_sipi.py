@@ -54,6 +54,21 @@ class SignalIntegrity(unittest.TestCase):
                 run("openems_through_via", {**model, "boardEvidence": evidence}, fullwave_directory=output)
             self.assertFalse(output.exists())
 
+    def test_separate_reference_via_rejects_missing_or_intersecting_stitches(self):
+        fixture = Path(__file__).resolve().parents[1] / 'docs' / 'examples' / 'sipi' / 'openems_separate_references.json'
+        model = json.loads(fixture.read_text(encoding="utf-8"))["model"]
+        reference = model["separateReferences"]
+        with TemporaryDirectory() as root:
+            output = Path(root) / 'solver'
+            with self.assertRaisesRegex(ValueError, 'explicit return stitches'):
+                run("openems_through_via", {**model, "separateReferences": {**reference, "stitches": []}}, fullwave_directory=output)
+            shorted = {"xyM": [0., 0.], "diameterM": .00025}
+            with self.assertRaisesRegex(ValueError, 'intersects a signal antipad'):
+                run("openems_through_via", {**model, "separateReferences": {**reference, "stitches": [shorted]}}, fullwave_directory=output)
+            with self.assertRaisesRegex(ValueError, 'board audit'):
+                run("openems_through_via", {**model, "boardEvidence": {}}, fullwave_directory=output)
+            self.assertFalse(output.exists())
+
     def test_hammerstad_air_and_cross_library_value(self):
         self.assertEqual(microstrip(.001, .001, 0, 1)["effectiveEr"], 1)
         result = microstrip(.00038, .0002, 35e-6, 4.2)

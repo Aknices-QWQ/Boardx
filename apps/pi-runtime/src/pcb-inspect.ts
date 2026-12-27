@@ -151,10 +151,10 @@ async function capture() {
     const nets = await api.getNetRules?.();
     const regions = await api.getRegionRules?.();
     const pairs = (await api.getNetByNetRules?.())?.['Safe Spacing'];
-    const overridden = row => (row?.['Safe Spacing'] != null && row['Safe Spacing'] !== 'default') || row.sub?.some?.(overridden);
-    const hasOverrides = nets?.some?.(overridden) || regions?.length || pairs?.length;
-    if (hasOverrides && (!Array.isArray(nets) || !Array.isArray(regions) || !Array.isArray(pairs))) throw Error('Incomplete rule assignments');
-    return hasOverrides ? {...value, spacingAssignments:{nets,regions,pairs}} : value;
+    const overridden = row => row?.type !== 'net' || (row['Safe Spacing'] != null && row['Safe Spacing'] !== 'default');
+    const hasBindings = nets?.some?.(overridden) || regions?.length || pairs?.length;
+    if (hasBindings && (!Array.isArray(nets) || !Array.isArray(regions) || !Array.isArray(pairs))) throw Error('Incomplete rule assignments');
+    return hasBindings ? {...value, spacingAssignments:{nets,regions,pairs}} : value;
   });
   const tab = await edaDocumentTabState({projectUuid:target.projectUuid,documentId:target.pcbUuid});
   await guard();

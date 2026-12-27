@@ -310,7 +310,9 @@ async function checkBottomPadClearance(target: PcbInspectTarget, operations: typ
       const rule = resolved ?? { ...fallback!, source: 'default' as const }
       if (gap > rule.clearanceNm + 1) continue
       const spacingViolation = { ...rule, trackId: track.id, segmentIndex: i, padId: pad.id, nets: [track.net, pad.net], gapNm: Math.floor(gap) }
-      const binding = rule.source === 'region' ? `，区域 ${rule.name}` : rule.source === 'net' ? `，网络 ${rule.name}` : ''
+      const label = { net: '网络', netClass: '网络类', netPair: '网络对', region: '区域', default: '' }[rule.source]
+      const name = 'selectors' in rule ? rule.selectors?.map(selector => selector.name).join(' / ') : rule.name
+      const binding = name ? `，${label} ${name}` : ''
       throw Object.assign(new Error(`底层走线与跨网焊盘间距不足：${track.net} / ${pad.net || '无网络'}，${pad.id}，${spacingViolation.gapNm} nm < ${rule.clearanceNm} nm（${rule.rule}${binding}）。`),
         { spacingViolation })
     }

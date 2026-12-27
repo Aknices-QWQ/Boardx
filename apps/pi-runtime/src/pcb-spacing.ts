@@ -6,6 +6,9 @@ import type { BottomSmdPad } from './pcb-saved-source.js'
 
 type Bounds = [number, number, number, number]
 type RuleRow = Record<string, unknown>
+type NetSelector = { type: 'net' | 'netClass'; name: string }
+type RuleSource = 'default' | 'net' | 'netClass' | 'netPair' | 'region'
+type RuleBinding = { name?: string; regionId?: string; selectors?: [NetSelector, NetSelector] }
 const safeSpacing = 'Safe Spacing'
 const milNm = 25_400
 
@@ -33,11 +36,12 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
   const binding = record(assignments)
   const networks = rows(binding?.nets), regions = rows(binding?.regions), pairs = rows(binding?.pairs)
   const shapes = rows(regionShapes)
-  if (!rules || !networks || !regions || !pairs || !shapes || pairs.length) {
-    throw new Error('无法核验网络或区域安全间距；当前不支持网络对间距矩阵。')
+  if (!rules || !networks || !regions || !pairs || !shapes) {
+    throw new Error('无法核验网络、网络类、网络对或区域的安全间距绑定。')
   }
-  function constraint(rule: string, source: 'default' | 'net' | 'region', name?: string, regionId?: string) {
-    const value = record(rules![rule]), tables = record(value?.tables)
+  function constraint(rule: string, source: RuleSource, metadata?: RuleBinding) {
+    const value = Object.hasOwn(rules!, rule) ? record(rules![rule]) : undefined
+    const tables = record(value?.tables)
     const table = record(tables?.['2'] ?? tables?.['1'])
     const row = Array.isArray(value?.row) ? value.row.indexOf('SMD Pad') : -1
     const col = Array.isArray(value?.column) ? value.column.indexOf('Track') : -1
@@ -46,21 +50,65 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
     if (row < 0 || col < 0 || !scale || table?.status !== 1 || typeof gap !== 'number' || !Number.isFinite(gap) || gap < 0 || gap * scale > 1e9) {
       throw new Error(`无法确认底层 Track / SMD Pad 安全间距：${rule}。`)
     }
-    return { rule, source, ...(name === undefined ? {} : { name }), ...(regionId === undefined ? {} : { regionId }), clearanceNm: Math.ceil(gap * scale) }
+    return { rule, source, ...metadata, clearanceNm: Math.ceil(gap * scale) }
   }
   const defaults = Object.entries(rules).filter(([, rule]) => record(rule)?.isSetDefault === true)
   if (defaults.length !== 1) throw new Error('默认安全间距规则不唯一。')
   const fallback = constraint(defaults[0]![0], 'default')
-  const named = (net: string) => {
-    const matches = networks.filter(row => row.name === net || rows(row.sub)?.some(item => item.name === net))
-    if (matches.length !== 1 || matches[0]?.type !== 'net') throw new Error(`无法确认独立网络的安全间距规则：${net}。`)
-    const setting = matches[0][safeSpacing]
-    if (!explicit(setting)) {
-      if (setting === 'default' || setting === null) return fallback
-      throw new Error(`网络安全间距绑定无效：${net}。`)
+  const groups = new Map<string, RuleRow[]>()
+  const members = new Map<string, { row: RuleRow; parent?: RuleRow }[]>()
+  for (const row of networks) {
+    const name = row.name
+    if (typeof name !== 'string' || !name) throw new Error('网络规则绑定缺少名称。')
+    const entries = row.type === 'net' ? [row] : rows(row.sub)
+    if (!entries) throw new Error(`无法核对分组网络成员：${name}。`)
+    if (row.type === 'netClass') {
+      if (groups.has(name)) throw new Error(`网络类不唯一：${name}。`)
+      groups.set(name, entries)
     }
-    return constraint(setting, 'net', net)
+    for (const member of entries) {
+      if (member.type !== 'net' || typeof member.name !== 'string' || !member.name) throw new Error(`无效的网络成员：${name}。`)
+      const refs = members.get(member.name) ?? []
+      refs.push({ row: member, ...(row === member ? {} : { parent: row }) })
+      members.set(member.name, refs)
+    }
   }
+  function setting(row: RuleRow, source: 'net' | 'netClass') {
+    const rule = row[safeSpacing]
+    if (rule === 'default' || rule === null) return []
+    if (!explicit(rule)) throw new Error(`网络安全间距绑定无效：${row.name}。`)
+    return [constraint(rule, source, { name: row.name as string })]
+  }
+  const named = (net: string) => {
+    const refs = members.get(net)
+    const ref = refs?.[0]
+    if (refs?.length !== 1 || !ref || ref.parent && ref.parent.type !== 'netClass') {
+      throw new Error(`无法唯一核对网络或网络类的安全间距规则：${net}。`)
+    }
+    // The class and its member store independent fields. A differing field never lowers the bound.
+    return [...(ref.parent ? setting(ref.parent, 'netClass') : []), ...setting(ref.row, 'net')]
+  }
+  function selector(value: unknown): { selector: NetSelector; nets: Set<string> } {
+    const { type, name } = record(value) ?? {}
+    if (typeof name !== 'string' || !name || type !== 'net' && type !== 'netClass') {
+      throw new Error('无法核验网络对间距矩阵的选择器。')
+    }
+    const entries = type === 'netClass' ? groups.get(name)?.map(row => row.name as string) : [name]
+    if (!entries || entries.some(net => members.get(net)?.length !== 1)) {
+      throw new Error(`网络对间距矩阵的选择器不存在或不唯一：${name}。`)
+    }
+    return { selector: { type, name }, nets: new Set(entries) }
+  }
+  const pairRules = pairs.flatMap(row => {
+    const { rule } = row
+    // Plane-only matrix entries do not constrain Track / SMD Pad spacing.
+    if (rule === null || rule === 'default') return []
+    if (!explicit(rule)) throw new Error('网络对间距矩阵缺少有效规则。')
+    const first = selector(row.net1), second = selector(row.net2)
+    return [{ first: first.nets, second: second.nets, spacing: constraint(rule, 'netPair', {
+      selectors: [first.selector, second.selector],
+    }) }]
+  })
   const regionRules = regions.map(row => {
     const regionId = row.name
     const name = row.constraintName, setting = row[safeSpacing]
@@ -71,17 +119,20 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
         !Array.isArray(shape.RuleType) || shape.RuleType.length !== 1 || shape.RuleType[0] !== 9 || !explicit(setting)) {
       throw new Error('底层安全间距区域的身份、名称、图层、绑定或类型无法核验。')
     }
-    return { box: regionBounds(shape), spacing: constraint(setting, 'region', name, regionId) }
+    return { box: regionBounds(shape), spacing: constraint(setting, 'region', { name, regionId }) }
   })
   if (shapes.filter(shape => Array.isArray(shape.RuleType) && shape.RuleType.includes(9)).length !== regions.length) {
     throw new Error('安全间距区域图元与规则绑定不对应。')
   }
 
   return (track: { net: string; widthNm: number }, a: number[], b: number[], pad: BottomSmdPad) => {
-    const options = [fallback, named(track.net), ...(pad.net ? [named(pad.net)] : [])]
+    const options = [fallback, ...named(track.net), ...(pad.net ? named(pad.net) : [])]
+    for (const { first, second, spacing } of pairRules) {
+      if ((first.has(track.net) && second.has(pad.net)) || (first.has(pad.net) && second.has(track.net))) options.push(spacing)
+    }
     const padBox = boundsOf([pad.centerNm], 0).map((v, i) => v + (i < 2 ? -1 : 1) * pad.sizeNm[i % 2]! / 2) as Bounds
     const traceBox = boundsOf([a, b], track.widthNm / 2)
-    // Keep the stricter threshold when a boundary or a different rule source could apply.
+    // Retain the strongest applicable bound, including where a region boundary may apply.
     for (const region of regionRules) {
       if (intersects(traceBox, region.box) || intersects(padBox, region.box)) options.push(region.spacing)
     }

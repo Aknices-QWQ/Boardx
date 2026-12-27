@@ -36,6 +36,39 @@ test('bottom pad clearance keeps the stricter network or intersecting region rul
   assert.throws(() => dangling(trace, [0, 0], [2_000_000, 0], pad), /missing/)
 })
 
+test('bottom pad clearance resolves network classes and unordered typed matrix selectors', () => {
+  const table = (gap: number, isSetDefault = false) => ({ isSetDefault, unit: 'mm', row: ['SMD Pad'], column: ['Track'],
+    tables: { '1': { status: 1, content: [[gap]] } } })
+  const config = { Spacing: { 'Safe Spacing': { standard: table(0.15, true), power: table(0.4), pair: table(0.7) } } }
+  const net = (name: string) => ({ type: 'net', name, 'Safe Spacing': 'default' })
+  const netClass = (name: string, member: string, rule = 'default') => ({ type: 'netClass', name, sub: [net(member)], 'Safe Spacing': rule })
+  const ground = netClass('return', 'GND')
+  const power = netClass('power', '+3V3', 'power')
+  const nets = [ground, power, net('spare'), net('power')]
+  const track = { net: 'GND', widthNm: 127_000 }
+  const pad = { id: 'p', ownerId: 'c', net: '+3V3', centerNm: [0, 0], sizeNm: [400_000, 200_000] }
+  const between = (type: string, name: string) => ({ net1: { type, name }, net2: { type: 'netClass', name: 'return' }, rule: 'pair' })
+  const selected = (pairs: unknown[], obstacle = pad) => bottomPadSpacingRules(config, { nets, regions: [], pairs }, [])(track, [0, 0], [1, 0], obstacle)
+  assert.deepEqual(selected([]), { rule: 'power', source: 'netClass', name: 'power', clearanceNm: 400_000 })
+  for (const pair of [between('netClass', 'power'), between('net', '+3V3')]) {
+    const result = { rule: 'pair', source: 'netPair', selectors: [pair.net1, pair.net2], clearanceNm: 700_000 }
+    assert.deepEqual(selected([pair]), result)
+    assert.equal(selected([pair], { ...pad, net: 'spare' }).rule, 'standard')
+    assert.equal(selected([pair], { ...pad, net: '' }).rule, 'standard')
+  }
+  assert.equal(selected([between('net', 'power')]).rule, 'power')
+  assert.equal(selected([{ ...between('netClass', 'power'), rule: null, copperRuleName: 'plane-only' }]).rule, 'power')
+  assert.equal(selected([{ ...between('netClass', 'power'), rule: 'standard' }]).rule, 'power')
+  assert.throws(() => selected([between('netClass', 'missing')]), /选择器不存在/)
+  assert.throws(() => selected([{ ...between('netClass', 'power'), rule: 'missing' }]), /missing/)
+  const memberRule = { ...net('+3V3'), 'Safe Spacing': 'pair' }
+  const assignments = { regions: [], pairs: [], nets: [ground, { ...power, sub: [memberRule] }] }
+  const overridden = bottomPadSpacingRules(config, assignments, [])(track, [0, 0], [1, 0], pad)
+  assert.deepEqual(overridden, { rule: 'pair', source: 'net', name: '+3V3', clearanceNm: 700_000 })
+  const duplicate = bottomPadSpacingRules(config, { ...assignments, nets: [...assignments.nets, net('+3V3')] }, [])
+  assert.throws(() => duplicate(track, [0, 0], [1, 0], pad), /无法唯一/)
+})
+
 test('verified PCB copy publication binds file contents and recovers a lost move response without overwriting', { skip: process.platform !== 'win32' }, async t => {
   const { root } = await fixture(t, '')
   const folder = join(root, 'trial')

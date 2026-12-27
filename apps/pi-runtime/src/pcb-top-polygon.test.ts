@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { deflateRawSync } from 'node:zlib'
-import { confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons } from './pcb-top-polygon.js'
+import { confirmBottomRectPads, confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons } from './pcb-top-polygon.js'
 
 function archive(files: Record<string, string>) {
   const local = [], directory = []
@@ -79,4 +79,14 @@ test('non-plated slot proof requires one matching routed cut and no overlapping 
   assert.throws(() => confirmNonPlatedSlots(proof(cut + cut), [slot]), /槽孔/)
   assert.throws(() => confirmNonPlatedSlots(proof(cut, 'X1.5Y2.0\n'), [slot]), /槽孔/)
   assert.throws(() => confirmNonPlatedSlots(proof(cut), [{ ...slot, widthNm: 400_000 }]), /槽孔/)
+})
+
+test('bottom SMD copper requires an exact unique rectangular flash on the correct layer', () => {
+  const pad = { id: 'p', ownerId: 'c', net: 'GND', centerNm: [1_000_000, 2_000_000], sizeNm: [900_000, 800_000] }
+  const flash = '%ADD11R,0.9X0.8*%\nG54D11*\nG01X100000Y200000D03*\n'
+  assert.deepEqual(confirmBottomRectPads(evidence('', flash), [pad]).pads, [pad])
+  assert.throws(() => confirmBottomRectPads(evidence(flash, ''), [pad]), /矩形焊盘/)
+  assert.throws(() => confirmBottomRectPads(evidence('', flash.replace('0.9X0.8', '0.8X0.9')), [pad]), /矩形焊盘/)
+  assert.throws(() => confirmBottomRectPads(evidence('', `${flash}G01X100000Y200000D03*\n`), [pad]), /矩形焊盘/)
+  assert.throws(() => confirmBottomRectPads(evidence('', flash, 'X1.0Y2.0\n'), [pad]), /矩形焊盘/)
 })

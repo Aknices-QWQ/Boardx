@@ -235,6 +235,26 @@ test('reconciles a footprint NPTH slot through the saved owner and both canvas p
     endNm: [254_000, -3_495_040], widthNm: 508_000 }])
 })
 
+test('checks a bottom rectangle against mirrored saved geometry and both pad observations', async t => {
+  const { compare, pcbPath, source, observation } = await fixture(t)
+  const pad = line('PAD', { layerId: 1, padType: 'NORMAL', num: '1', centerX: -10, centerY: 20, padAngle: 0, hole: null,
+    defaultPad: { padType: 'RECT', width: 30.02, height: 40.03, radius: 0 }, specialPad: [] }, 'pin')
+  const saved = [source.replace(line('COMPONENT', { x: 900 }, 'c1'), pad).replace('"layerId":1,"x":30', '"layerId":2,"x":30'),
+    line('ATTR', { parentId: 'c1', key: 'Footprint', value: 'library' })].join('|\r\n')
+  await writeFile(pcbPath, saved)
+  const comp = observation.objects.components.value[0]!
+  comp.Layer = 2
+  const geometry = { Layer: 2, X: 10, Y: -157.6, Rotation: 270, Hole: null, Pad: ['RECT', 30, 40, 0], SpecialPad: [] }
+  Object.assign(comp.pads[0]!, geometry)
+  Object.assign(observation.objects.pads.value[0]!, geometry)
+  const matched = await compare()
+  assert.equal(matched.parity, 'matched')
+  assert.deepEqual(matched.bottomRectPads, [{ id: 'c1pin', ownerId: 'c1', net: 'GND', centerNm: [254_000, -4_003_040],
+    sizeNm: [1_016_762, 762_508] }])
+  Object.assign(observation.objects.pads.value[0]!, { X: 50 })
+  assert.deepEqual((await compare()).differences, [{ category: 'pads', id: 'c1pin', status: 'changed' }])
+})
+
 test('compares materialized pour islands, independent of ring order and template outline', async t => {
   const { projectPath, pcbPath, source, observation } = await fixture(t)
   const path = [10, -10, 'L', 20, -10, 20, -20, 10, -20, 10, -10]

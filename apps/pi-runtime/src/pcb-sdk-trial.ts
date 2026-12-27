@@ -12,8 +12,8 @@ import { Value } from '@sinclair/typebox/value'
 import { invokeEasyedaCli, withOfflinePcbTrial } from './easyeda-cli.js'
 import { inspectPcbConnection, rectangularPour } from './pcb-connectivity.js'
 import { inspectEasyedaPcb, readPcbObservation, summarizeDrc, topPolygonTerminals, type PcbInspectTarget } from './pcb-inspect.js'
-import { compareSavedPcb, matchRepouredContours, type NonPlatedSlot, type PouredContour } from './pcb-saved-source.js'
-import { confirmNonPlatedSlots, confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
+import { compareSavedPcb, matchRepouredContours, type BottomRectPad, type NonPlatedSlot, type PouredContour } from './pcb-saved-source.js'
+import { confirmBottomRectPads, confirmNonPlatedSlots, confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
 import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
 
@@ -238,6 +238,66 @@ return tracks.map(({net,layer,widthNm})=>{
 });`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
 }
 
+function segmentRectDistance(a: number[], b: number[], pad: BottomRectPad) {
+  const low = pad.centerNm.map((x, i) => x - pad.sizeNm[i]! / 2)
+  const high = pad.centerNm.map((x, i) => x + pad.sizeNm[i]! / 2)
+  const d = b.map((x, i) => x - a[i]!)
+  let enter = 0, exit = 1
+  for (const i of [0, 1]) {
+    if (!d[i]) {
+      if (a[i]! < low[i]! || a[i]! > high[i]!) exit = -1
+    } else {
+      const t0 = (low[i]! - a[i]!) / d[i]!, t1 = (high[i]! - a[i]!) / d[i]!
+      enter = Math.max(enter, Math.min(t0, t1))
+      exit = Math.min(exit, Math.max(t0, t1))
+    }
+  }
+  if (enter <= exit) return 0
+  const endDistance = (p: number[]) => Math.hypot(...p.map((x, i) => Math.max(low[i]! - x, x - high[i]!, 0)))
+  const cornerDistance = (x: number, y: number) => {
+    const dx = x - a[0]!, dy = y - a[1]!
+    const t = Math.max(0, Math.min(1, (dx * d[0]! + dy * d[1]!) / (d[0]! ** 2 + d[1]! ** 2)))
+    return Math.hypot(dx - t * d[0]!, dy - t * d[1]!)
+  }
+  return Math.min(endDistance(a), endDistance(b), ...[low[0]!, high[0]!].flatMap(x => [low[1]!, high[1]!].map(y => cornerDistance(x, y))))
+}
+
+async function checkBottomPadClearance(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, pads: BottomRectPad[]) {
+  const tracks = operations.filter(op => op.type === 'drawTrace').filter(op => op.layer === 'Bottom')
+  const foreign = pads.filter(pad => tracks.some(track => track.net !== pad.net))
+  if (!foreign.length) return
+  const nets = [...new Set([...tracks.map(track => track.net), ...foreign.map(pad => pad.net)])].filter(Boolean)
+  const constraint = await invokeEasyedaCli<{ rule: string; clearanceNm: number }>(`
+const target=${JSON.stringify(target)}, nets=${JSON.stringify(nets)};
+async function guard(){const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(d?.uuid!==target.pcbUuid||d.parentProjectUuid!==target.projectUuid)throw Error('试验 PCB 已失去活动目标。');}
+await guard();
+const api=eda.pcb_Drc;
+const rules=(await api.getCurrentRuleConfiguration())?.config?.Spacing?.['Safe Spacing'];
+const bindings=await api.getNetRules(), regions=await api.getRegionRules();
+await guard();
+if (!rules || !Array.isArray(bindings) || !Array.isArray(regions) || regions.length || nets.some(net=>{
+  const rows=bindings.filter(item=>item.name===net || item.sub?.some?.(sub=>sub.name===net));
+  return rows.length!==1 || rows[0].type!=='net' || rows[0]['Safe Spacing']!=='default';
+})) throw Error('无法确认底层走线与焊盘使用默认安全间距且无区域覆盖。');
+const defaults=Object.entries(rules).filter(([,r])=>r?.isSetDefault===true);
+if(defaults.length!==1)throw Error('默认安全间距规则不唯一。');
+const [rule,r]=defaults[0];
+const row=r.row?.indexOf('SMD Pad'), col=r.column?.indexOf('Track');
+const table=r.tables?.['2']??r.tables?.['1'];
+const gap=table?.content?.[row]?.[col], scale=r.unit==='mm'?1000000:r.unit==='mil'?25400:0;
+if(!(row>=0 && col>=0 && scale && table?.status===1 && Number.isFinite(gap) && gap>=0))throw Error('无法确认底层 Track / SMD Pad 安全间距。');
+return {rule,clearanceNm:Math.ceil(gap*scale)};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid },
+  { verifiesProject: true, timeoutMs: 25_000 })
+  for (const track of tracks) for (const pad of foreign) {
+    if (pad.net === track.net) continue
+    const gap = Math.min(...track.pointsNm.slice(1).map((end, i) => segmentRectDistance(track.pointsNm[i]!, end, pad))) - track.widthNm / 2
+    if (gap <= constraint.clearanceNm + 1) {
+      throw new Error(`底层走线与跨网焊盘间距不足：${track.net} / ${pad.net || '无网络'}，${pad.id}，${Math.floor(gap)} nm < ${constraint.clearanceNm} nm（${constraint.rule}）。`)
+    }
+  }
+  return constraint
+}
+
 async function trialWrite(target: PcbInspectTarget, operations: typeof patchSchema.static.operations) {
   return invokeEasyedaCli<{ changedParts: string[]; addedLines: string[]; addedVias: { id: string; candidateId: string }[]; readbackError?: string }>(`
 const target = ${JSON.stringify(target)};
@@ -369,13 +429,16 @@ async function verifyPouredArtwork(target: PcbInspectTarget, observation: Observ
   return result
 }
 
-async function verifySlotArtwork(target: PcbInspectTarget, observation: Observation, slots: NonPlatedSlot[], signal?: AbortSignal) {
+async function verifyPadArtwork(target: PcbInspectTarget, observation: Observation, slots: NonPlatedSlot[], pads: BottomRectPad[], signal?: AbortSignal) {
   signal?.throwIfAborted()
-  const result = confirmNonPlatedSlots(await exportPcbManufacturingArchive(target), slots)
+  if (!slots.length && !pads.length) return {}
+  const archive = await exportPcbManufacturingArchive(target)
+  const slotArtwork = slots.length ? confirmNonPlatedSlots(archive, slots) : undefined
+  const bottomArtwork = pads.length ? confirmBottomRectPads(archive, pads) : undefined
   if (unchangedObjects(await inspectEasyedaPcb(target, signal)) !== unchangedObjects(observation)) {
-    throw new Error('试验 PCB 在非镀槽孔制造导出期间发生变化。')
+    throw new Error('试验 PCB 在焊盘及非镀槽孔制造导出期间发生变化。')
   }
-  return result
+  return { slotArtwork, bottomArtwork }
 }
 
 export async function runPcbSdkTrial(workspace: string, sourcePath: string, target: PcbInspectTarget, planId: string, signal?: AbortSignal) {
@@ -410,6 +473,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
   }
   const pours = pouredCopper?.islands.length ? baseline.pouredContours ?? [] : []
   const slots = baseline.nonPlatedSlots ?? []
+  const bottomPads = baseline.bottomRectPads ?? []
   if (patch.operations.some(op => op.type === 'move' && slots.some(slot => slot.ownerId === op.partId))) {
     throw new Error('试验不能移动包含固定非镀槽孔的器件。')
   }
@@ -436,7 +500,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
     if (copied.manifestRevision !== baseline.manifestRevision || copied.boardRevision !== baseline.boardRevision) {
       throw new Error('复制前后源工程的保存版本不同，不运行试验。')
     }
-    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, pours, slots,
+    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, pours, slots, bottomPads,
       () => { trialWriteAttempted = true }, signal)
     await assertSourceUnchanged()
     const evidence = { planId, candidateId: candidate.candidateId, sourceTarget: target, trialTarget, trialManifest: dest,
@@ -456,7 +520,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
 }
 
 async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed: Observation, patch: typeof patchSchema.static,
-   vias: ThroughVia[], pours: PouredContour[], slots: NonPlatedSlot[], onWrite: () => void, signal?: AbortSignal) {
+   vias: ThroughVia[], pours: PouredContour[], slots: NonPlatedSlot[], bottomPads: BottomRectPad[], onWrite: () => void, signal?: AbortSignal) {
   signal?.throwIfAborted()
   const topPolygons = topPolygonTerminals(observed)
   const checked = await withOfflinePcbTrial(dest, trialTarget, async () => {
@@ -466,7 +530,8 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     if (!baselineDrc || baselineDrc.status === 'unknown') throw new Error('试验副本未取得完整原生 DRC 基线。')
     const trackConstraints = await readTrackConstraints(trialTarget, patch.operations)
     const viaConstraints = vias.length ? await readViaConstraints(trialTarget, vias) : undefined
-    const slotArtwork = slots.length ? await verifySlotArtwork(trialTarget, before, slots, signal) : undefined
+    const padArtwork = await verifyPadArtwork(trialTarget, before, slots, bottomPads, signal)
+    const bottomPadClearance = await checkBottomPadClearance(trialTarget, patch.operations, bottomPads)
     if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm, new Set(topPolygons.map(pad => pad.id)), slots)
     signal?.throwIfAborted()
     onWrite()
@@ -514,17 +579,18 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
       throw new Error('试验保存的覆铜与制造核验结果不一致。')
     }
     if (slots.length && JSON.stringify(saved.nonPlatedSlots) !== JSON.stringify(slots)) throw new Error('保存后的非镀槽孔与基线不同。')
-    return { applied, saved, groupId, ...staged, committedCanvas, drc: committedDrc, trackConstraints, viaConstraints, slotArtwork }
+    if (bottomPads.length && JSON.stringify(saved.bottomRectPads) !== JSON.stringify(bottomPads)) throw new Error('保存后的底层矩形焊盘与基线不同。')
+    return { applied, saved, groupId, ...staged, committedCanvas, drc: committedDrc, trackConstraints, viaConstraints, ...padArtwork, bottomPadClearance }
   })
   signal?.throwIfAborted()
   const reopened = await withOfflinePcbTrial(dest, trialTarget, async () => {
-    const canvas = await inspectEasyedaPcb(trialTarget, signal, undefined, !!checked.repour || slots.length > 0)
+    const canvas = await inspectEasyedaPcb(trialTarget, signal, undefined, !!checked.repour || slots.length > 0 || bottomPads.length > 0)
     if (unchangedObjects(canvas) !== unchangedObjects(checked.observation)) throw new Error('试验副本重开后原生状态不同。')
     const saved = await compareSavedPcb(dest, trialTarget, async () => canvas, signal)
     if (saved.parity !== 'matched' || saved.sourceRevision !== checked.saved.sourceRevision) throw new Error('试验副本重开后保存版本不同。')
     const artwork = checked.repour ? await verifyPouredArtwork(trialTarget, canvas, checked.repour.contours, signal) : undefined
-    const slotArtwork = slots.length ? await verifySlotArtwork(trialTarget, canvas, slots, signal) : undefined
-    if (checked.repour || slots.length) {
+    const padArtwork = await verifyPadArtwork(trialTarget, canvas, slots, bottomPads, signal)
+    if (checked.repour || slots.length || bottomPads.length) {
       const replayDrc = summarizeDrc(canvas, checked.committedCanvas)
       if (!replayDrc || !('removedCount' in replayDrc) || replayDrc.difference !== 'no_new_violations' || replayDrc.removedCount !== 0) {
         throw new Error('试验副本重开后 DRC 与保存时不同。')
@@ -536,12 +602,14 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
         throw new Error('试验副本重开后未能重现铜路径。')
       }
     }
-    return { revision: saved.sourceRevision, artwork, slotArtwork }
+    return { revision: saved.sourceRevision, artwork, ...padArtwork }
   })
   return { reopened: reopened.revision, applied: checked.applied, saved: checked.saved, drc: checked.drc, connections: checked.connections.map(row => row.proof),
     ...(checked.repour ? { repour: { islands: checked.repour.contours, currentToOriginalIds: [...checked.repour.ids],
       stagedArtwork: checked.repour.artwork, reopenedArtwork: reopened.artwork, rawDrc: checked.repour.rawDrc } } : {}),
     ...(checked.slotArtwork ? { nonPlatedSlotArtwork: { before: checked.slotArtwork, reopened: reopened.slotArtwork } } : {}),
+    ...(checked.bottomArtwork ? { bottomRectPadArtwork: { before: checked.bottomArtwork, reopened: reopened.bottomArtwork },
+      bottomPadClearance: checked.bottomPadClearance } : {}),
     nativeCommandGroup: { groupId: checked.groupId, status: 'committed' }, trackConstraints: checked.trackConstraints,
     viaConstraints: checked.viaConstraints }
 }

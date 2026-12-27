@@ -456,6 +456,22 @@ class NonPlatedHoleProjectionTests(unittest.TestCase):
         self.assertEqual(project_observation(data).non_plated_holes, ())
         self.assertEqual(project_observation(data).parts, ())
 
+    def test_bottom_rectangle_stays_at_its_observed_position_and_is_not_top_copper(self):
+        data = native_fixture()
+        component = data['objects']['components']['value'][0]
+        component.update(Layer=2, Rotation=90)
+        native = component['pads'][0]
+        native.update(Layer=2, Rotation=90, X=200, Y=110, Pad=['RECT', 30, 40, 0])
+        snapshot = project_observation(data)
+        board = Board(snapshot, Scope('bottom', snapshot.outline.outer, (), {'VDD'}, {'Top', 'Bottom'}))
+        part = board.part('C1')
+        terminal = part.pad(native['PadNumber'])
+        self.assertEqual(terminal.layer, 'Bottom')
+        self.assertEqual(terminal.center, point(mil(200), mil(110)))
+        self.assertEqual(set(terminal.copper.vertices), {point(mil(x), mil(y)) for x in (180, 220) for y in (95, 125)})
+        self.assertTrue(snapshot.parts[0].locked)
+        self.assertEqual(project_observation(data, include_bottom_rects=False).parts, ())
+
     def test_footprint_slot_uses_both_observations_and_keeps_ownership(self):
         data = native_fixture()
         component = data['objects']['components']['value'][0]

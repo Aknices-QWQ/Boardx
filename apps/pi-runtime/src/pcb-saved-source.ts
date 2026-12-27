@@ -11,6 +11,7 @@ type Row = Record<string, unknown>
 export type PlacementIdentityTarget = { deviceUuid: string; libraryUuid: string; x: number; y: number; rotation?: number; layer: number }
 export type PouredContour = { id: string; ownerId: string; net: string; layer: number; contourNm: number[][]; edgeWidthNm: number }
 export type NonPlatedSlot = { id: string; startNm: number[]; endNm: number[]; widthNm: number; ownerId?: string }
+export type BottomRectPad = { id: string; ownerId: string; net: string; centerNm: number[]; sizeNm: number[] }
 type SlotRecord = Omit<NonPlatedSlot, 'id'> & { number: string; landNm: number; locked: boolean }
 const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'] as const
 const optionalGeometry = new Set<string>(['throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'])
@@ -222,6 +223,14 @@ function savedThroughPad(pad: Row, pose: number[], component: Row) {
   }
 }
 
+function rectangularSmd(x: unknown, y: unknown, width: unknown, height: unknown, rotation: number) {
+  if (rotation % 90_000_000) return
+  const sizeNm = [nm(width), nm(height)]
+  if (sizeNm.some(size => size <= 0)) return
+  if (rotation % 180_000_000) sizeNm.reverse()
+  return { centerNm: [nm(x), nm(y)], sizeNm }
+}
+
 function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId: string, checkTopPolygons: boolean) {
   const board = maps()
   const designators = new Map<string, unknown>()
@@ -231,6 +240,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   const footprints = new Map<string, Map<string, unknown>>()
   const padLinks: { id: string; owner: string; number: string; pin: string }[] = []
   const solidTopPolygons = new Map<string, number[][]>()
+  const bottomRectPads: BottomRectPad[] = []
   const pourOwners = new Map<string, unknown>()
   const pourResults = new Map<string, unknown>()
   let docFound = false
@@ -365,6 +375,12 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     if (!pose || !pad || pad.num !== number) continue
     const land = pad.defaultPad as Row | undefined
     const hole = pad.hole as Row | undefined
+    if (pose[0] === 2 && pose[3]! % 90_000_000 === 0 && pad.layerId === 1 && pad.padType === 'NORMAL' && hole === null &&
+        land?.padType === 'RECT' && land.radius === 0 && Array.isArray(pad.specialPad) && !pad.specialPad.length) {
+      const [x, y] = placeContour(componentRows.get(owner)!, pose[3]!)(nm(pad.centerX) / 25_400, -nm(pad.centerY) / 25_400)
+      const rect = rectangularSmd(x, y, land.width, land.height, pose[3]! - angle(pad.padAngle))
+      if (rect) bottomRectPads.push({ id, ownerId: owner, net: (board.pads.get(id) as [string, string, string])[2], ...rect })
+    }
     if (checkTopPolygons && pad.layerId === 1 && pose[0] === 1 && pose[3]! % 90_000_000 === 0 && pad.padType === 'NORMAL' &&
         land?.padType === 'POLYGON' && hole?.holeType === 'ROUND' && hole.width === 0 && hole.height === 0 &&
         pad.padAngle === 0 && Array.isArray(pad.specialPad) && pad.specialPad.length === 0) {
@@ -393,7 +409,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
       }
     }
   }
-  return { saved: board, unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints }
+  return { saved: board, unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints, bottomRectPads }
 }
 
 function observedPours(pours: unknown, poured: Row[], into: Comparable['poured']) {
@@ -489,7 +505,7 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
 export async function compareSavedPcb(projectPath: string, target: Target, capture: () => Promise<unknown>, signal?: AbortSignal,
   checkTopPolygons = false, checkPouredCopper = false, placement?: PlacementIdentityTarget) {
   const { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, saved,
-    unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints } =
+    unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints, bottomRectPads } =
     await readSavedPcbBaseline(projectPath, target, capture, checkTopPolygons, signal)
   const live = record(observation)
   const identity = record(live.target)
@@ -625,9 +641,27 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
     nonPlatedSlots.push({ id, startNm, endNm, widthNm, ...(ownerId ? { ownerId } : {}) })
   }
   nonPlatedSlots.sort((a, b) => a.id.localeCompare(b.id))
+  const globalPads = new Map(padRows.map(row => [row.PrimitiveId, row]))
+  const checkedBottomRects = bottomRectPads.filter(expected => {
+    const matches = (row: Row | undefined) => {
+      if (!row || row.Layer !== 2 || row.Net !== expected.net || row.Hole !== null || !Array.isArray(row.SpecialPad) || row.SpecialPad.length ||
+          !Array.isArray(row.Pad) || row.Pad.length !== 4 || row.Pad[0] !== 'RECT' || row.Pad[3] !== 0) return false
+      const rect = rectangularSmd(row.X, row.Y, row.Pad[1], row.Pad[2], angle(row.Rotation))
+      // The renderer reports nominal pad centers and widths rounded to 0.1 mil.
+      return rect && (['centerNm', 'sizeNm'] as const).every(key => rect[key].every((value, i) =>
+        Math.abs(value - expected[key][i]!) <= 1_270))
+    }
+    const local = owned.get(expected.id), global = globalPads.get(expected.id)
+    return local?.ParentComponentPrimitiveId === expected.ownerId &&
+      (global?.ParentComponentPrimitiveId === null || global?.ParentComponentPrimitiveId === expected.ownerId) && matches(local) && matches(global)
+  })
+  for (const pad of bottomRectPads) if (!checkedBottomRects.includes(pad)) {
+    differences.push({ category: 'pads', id: pad.id, status: 'changed' })
+  }
   signal?.throwIfAborted()
   return { target, pcbName: title, boardName, draftState: live.draftState, sourceRevision, manifestRevision, boardRevision,
     ...(nonPlatedSlots.length ? { nonPlatedSlots } : {}),
+    ...(bottomRectPads.length ? { bottomRectPads: checkedBottomRects } : {}),
     ...(placementIdentity ? { placementIdentity } : {}),
     ...(checkTopPolygons ? { topPolygonContours } : {}),
     ...(checkPouredCopper ? { pouredContours } : {}),

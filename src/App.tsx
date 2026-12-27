@@ -1,10 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import {
-  Activity,
+  ArrowUp,
   ArrowDown,
   ArrowUpRight,
   Bot,
@@ -12,9 +10,10 @@ import {
   ChevronDown,
   CircleAlert,
   CircuitBoard,
-  Cpu,
+  SlidersHorizontal,
   Download,
   History,
+  Info,
   FileText,
   FlaskConical,
   Layers3,
@@ -51,6 +50,9 @@ import type { EasyedaOpenDecision, EasyedaOpenResult } from '../shared/easyeda-p
 import { createProject, createSession, hasBoundEdaProject, isBoardxProjectRecord, isProjectJoined, readActiveProjectId, readActiveSessionId, readProjects, saveActiveProjectId, saveActiveSessionId, saveProjects, settleRunningActivities, type BoardxProject, type ChatTimelineItem, type DesignModelMetric, type DesignSession, type DesignStageCheckpoint, type DesignStages, type Run, type ToolActivity } from './project-store'
 import { WorkflowQuestionForm } from './WorkflowQuestionForm'
 import { EdaWindowLink, offlineEdaMessage, useEdaWindowLink } from './EdaWindowLink'
+import { BoardxMark, CopyReply, MoreActions, ReplyText, SessionList } from './ChatControls'
+import { displayTimeline } from './chat-display'
+import './ChatWorkspace.css'
 type CommandRequest = { id: string; program: string; args: string[]; cwd: string; workspacePath: string; timeoutMs: number; createdAt: number }
 type CommandExecutionResult = { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }
 type ApprovalMode = 'manual' | 'auto_safe' | 'allow_all'
@@ -120,6 +122,17 @@ const starterPrompts = [
   { icon: Usb, title: 'USB-C 供电', description: '输入级器件选型与保护方案', prompt: '生成 USB-C 供电输入级的器件选型要求与保护方案' },
 ]
 
+function useLocalDay() {
+  const [day, setDay] = useState(() => new Date().setHours(0, 0, 0, 0))
+  useEffect(() => {
+    const tomorrow = new Date(day)
+    tomorrow.setDate(tomorrow.getDate() + 1)
+    const timer = setTimeout(() => setDay(new Date().setHours(0, 0, 0, 0)), Math.max(0, tomorrow.getTime() - Date.now()))
+    return () => clearTimeout(timer)
+  }, [day])
+  return day
+}
+
 function App() {
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [queues, setQueues] = useState<Record<string, MessageQueue>>({})
@@ -158,6 +171,7 @@ function App() {
   const drawerOpen = compact && sidebarOpen
   const sidebarToggle = useRef<HTMLButtonElement>(null)
   const sidebarClose = useRef<HTMLButtonElement>(null)
+  const projectPicker = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     const media = window.matchMedia('(max-width: 900px)')
@@ -167,11 +181,11 @@ function App() {
   }, [])
 
   useLayoutEffect(() => {
-    if (!drawerOpen) return
+    if (!sidebarOpen) return
     const trigger = sidebarToggle.current
     sidebarClose.current?.focus()
     return () => { requestAnimationFrame(() => trigger?.focus()) }
-  }, [drawerOpen])
+  }, [sidebarOpen])
 
   function closeSidebar() {
     setShowProjectMenu(false)
@@ -180,6 +194,7 @@ function App() {
 
   function selectView(name: string) {
     setActiveView(name)
+    setSheetHistoryOpen(false)
     setShowProjectMenu(false)
     if (compact) setSidebarOpen(false)
   }
@@ -207,9 +222,7 @@ function App() {
   const joinedProjects = projects.filter(isProjectJoined)
   const unjoinedProjects = projects.filter((project) => !isProjectJoined(project))
   const activeProject = joinedProjects.find((project) => project.id === activeProjectId)
-  const todayStart = new Date()
-  todayStart.setHours(0, 0, 0, 0)
-  const todayStartTime = todayStart.getTime()
+  const todayStartTime = useLocalDay()
   const activeTodayProjects = projects
     .filter((project) => project.sessions.some((session) => Math.max(session.updatedAt ?? 0, session.createdAt ?? 0) >= todayStartTime))
     .sort((left, right) => {
@@ -1512,10 +1525,10 @@ function App() {
     }
   }
 
-  function exportSessionMarkdown() {
-    if (!activeProject || !activeSession) return
-    const sections = [`# ${activeSession.title}`, '', `项目：${activeProject.name}`, '']
-    for (const run of [...activeSession.runs].reverse()) {
+  function exportSessionMarkdown(session: DesignSession) {
+    if (!activeProject) return
+    const sections = [`# ${session.title}`, '', `项目：${activeProject.name}`, '']
+    for (const run of [...session.runs].reverse()) {
       sections.push(`## ${run.time}`, '', `### 用户`, '', run.prompt, '')
       for (const item of run.timeline ?? []) {
         if (item.type === 'user') sections.push('### 用户（续加）', '', item.content, '')
@@ -1533,7 +1546,7 @@ function App() {
       }
       if (!run.timeline?.some(item => item.type === 'text') && run.result) sections.push('### Boardx', '', run.result, '')
     }
-    downloadText(`${safeFileName(activeSession.title)}.md`, sections.join('\n'), 'text/markdown;charset=utf-8')
+    downloadText(`${safeFileName(session.title)}.md`, sections.join('\n'), 'text/markdown;charset=utf-8')
   }
 
   async function updateWorkflowPause(run: Run, pause: boolean) {
@@ -1631,56 +1644,41 @@ function App() {
   }
 
   return (
-    <div className="app-shell ide-shell" onKeyDown={event => {
-      if (event.key !== 'Escape' || historyImage) return
+    <div className="app-shell ide-shell boardx-workspace" onKeyDown={event => {
+      if (event.key !== 'Escape' || historyImage || event.defaultPrevented || document.querySelector(':popover-open, dialog[open]')) return
       if (showEdaProjectPicker) closeEdaProjectPicker()
-      else if (showProjectMenu) setShowProjectMenu(false)
-      else if (drawerOpen) closeSidebar()
+      else if (showProjectMenu) { setShowProjectMenu(false); projectPicker.current?.focus() }
+      else if (drawerOpen || (event.target as Element).closest('#workspace-sidebar')) closeSidebar()
+      else if (sheetHistoryOpen) setSheetHistoryOpen(false)
+      else if (chatVisible && activeView !== '工作台') selectView('工作台')
     }}>
-      <aside className="activity-bar" aria-label="工作台导航" inert={drawerOpen}>
-        <div className="activity-brand"><div className="brand-mark"><Cpu size={18} strokeWidth={2.2} /></div></div>
-        <nav className="activity-nav">
-          {[
-            { name: '工作台', icon: Activity },
-            { name: '设计任务', icon: FileText },
-            { name: '设计流程', icon: Workflow },
-            ...(schematicReviewEnabled ? [{ name: '原理图 Review', icon: Workflow }] : []),
-          ].map(({ name, icon: Icon }) => <button key={name} className={`activity-button ${activeView === name ? 'selected' : ''}`} title={name} aria-label={name} aria-current={activeView === name ? 'page' : undefined} onClick={() => selectView(name)}><Icon size={20} /></button>)}
-        </nav>
-        <nav className="activity-nav activity-nav-bottom" aria-label="设置">
-          <button className={`activity-button ${activeView === '设置' ? 'selected' : ''}`} title="设置" aria-label="设置" aria-current={activeView === '设置' ? 'page' : undefined} onClick={() => selectView('设置')}><Settings2 size={19} /></button>
-        </nav>
-      </aside>
-
       {drawerOpen && <div className="drawer-shade" onClick={closeSidebar} aria-hidden="true" />}
       <aside id="workspace-sidebar" role={compact ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label="项目与会话" onKeyDown={event => {
         if (!drawerOpen || event.key !== 'Tab') return
-        const items = event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex="0"]')
+        const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:enabled, input:enabled, [tabindex="0"]')).filter(item => item.getClientRects().length)
         const first = items[0]
         const last = items[items.length - 1]
         if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
         else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
       }} className={`sidebar ${sidebarOpen ? '' : 'collapsed'}`}>
         <div className="sidebar-heading">
-          <strong>项目与会话</strong>
+          <button className="workspace-home" onClick={() => selectView('工作台')} aria-label="返回工作台"><BoardxMark size={24} />Boardx</button>
           <button ref={sidebarClose} className="icon-button" onClick={closeSidebar} title="收起工作区侧栏" aria-label="关闭侧栏"><X size={17} /></button>
         </div>
 
-        <div className="project-menu-wrap">
+        <div className="project-menu-wrap" onBlur={event => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setShowProjectMenu(false)
+        }}>
           <div className="project-picker-row">
-            <button className="project-picker" onClick={() => void toggleProjectMenu()} aria-expanded={showProjectMenu}>
-              <div className="project-icon"><Zap size={15} fill="currentColor" /></div>
+            <button ref={projectPicker} className="project-picker" onClick={toggleProjectMenu} aria-expanded={showProjectMenu}>
+              <div className="project-icon"><FolderOpen size={17} /></div>
               <div className="project-copy">
                 <strong>{activeProject?.name ?? '选择项目'}</strong>
                 <span title={activeProject?.workspacePath ?? ''}>{activeProject ? `${activeProject.sessions.length} 个会话 · ${projectBindingLabel(activeProject)}` : '尚未激活工作区项目'}</span>
               </div>
               <ChevronDown size={15} className="muted-icon" />
             </button>
-            {activeProject && <button className="project-leave-button" type="button" disabled={projectBusy} title="将当前项目移回全部本机项目，保留会话与绑定" onClick={() => leaveProject(activeProject)}><X size={13} />退出</button>}
           </div>
-          {activeProject && <div className={`project-eda-status ${projectStatusClass(activeProject)}`} title={projectStatusTitle(activeProject)}>
-            <ShieldCheck size={12} /><span>{projectBindingLabel(activeProject)}</span>
-          </div>}
           {showProjectMenu && <div className="project-menu" role="menu">
             <div className="project-menu-section-heading"><span>工作区已加入项目</span><small>{joinedProjects.length}</small></div>
             {joinedProjects.map((project) => <div key={project.id} className={`project-menu-row ${project.id === activeProject?.id ? 'selected' : ''}`}>
@@ -1721,37 +1719,18 @@ function App() {
           </div>}
         </div>
 
-        {activeProject && <section className="session-sidebar" aria-label="项目会话">
-          <div className="session-sidebar-heading"><span>会话</span><button className="icon-button session-add-button" title="新建会话" aria-label="新建会话" onClick={addSession}><Plus size={15} /></button></div>
-          {activeProject.sessions.map((session) => <button key={session.id} title={session.title} className={`session-nav-item ${session.id === activeSession?.id ? 'selected' : ''}`} onClick={() => { setActiveSessionId(session.id); selectView('工作台') }}>
-            <FileText size={14} /><span>{session.title}</span>
-          </button>)}
-          {activeProject.sessions.length === 0 && <p className="session-sidebar-empty">新建会话以开始设计</p>}
-        </section>}
-
-        <div className="nav-label agents-label">运行时</div>
-        <div className="runtime-card">
-          <div className="runtime-icon"><Bot size={16} /></div>
-          <div className="runtime-copy"><strong>Pi Runtime</strong><span>独立任务执行</span></div>
-          <span className={`status-dot ${apiReady ? 'online' : ''}`} />
-        </div>
-        <div className="stage-list">
-          {stages.map(({ label, detail, icon: Icon, state }, index) => (
-            <div className="stage-row" key={label}>
-              <div className={`stage-marker ${state}`}>
-                {state === 'ready' ? <Check size={11} /> : <Icon size={13} />}
-              </div>
-              <span className="stage-label">{label}</span>
-              <span className="stage-detail">{detail}</span>
-              {index < stages.length - 1 && <span className="stage-connector" />}
-            </div>
-          ))}
-        </div>
-
-        <div className="sidebar-bottom">
-          <div className="safety-note"><ShieldCheck size={15} /><span>本地执行 · 任务目录受限</span></div>
-          <button className="nav-item" onClick={() => selectView('设置')}><Settings2 size={17} /><span>工作区设置</span></button>
-        </div>
+        {sidebarOpen && activeProject && <SessionList key={activeProject.id} sessions={activeProject.sessions} today={todayStartTime}
+          selected={chatVisible ? activeSession?.id : undefined} onAdd={addSession} onExport={exportSessionMarkdown}
+          onOpen={id => { setActiveSessionId(id); selectView('工作台') }} />}
+        <nav className="workspace-links" aria-label="工作台导航">
+          {[
+            ...(!chatVisible ? [{ name: '工作台', icon: CircuitBoard }] : []),
+            ...(activeSession ? [{ name: '设计任务', icon: FileText }, { name: '设计流程', icon: Workflow }] : []),
+            ...(schematicReviewEnabled ? [{ name: '原理图 Review', icon: Workflow }] : []),
+            { name: '设置', icon: Settings2 },
+          ].map(({ name, icon: Icon }) => <button key={name} aria-current={activeView === name ? 'page' : undefined}
+            onClick={() => selectView(name)}><Icon size={16} />{name}</button>)}
+        </nav>
       </aside>
 
       <main className="main-area" inert={drawerOpen}>
@@ -1760,9 +1739,22 @@ function App() {
             <button ref={sidebarToggle} className="sidebar-toggle" title={activeProject?.name ?? '项目与会话'} aria-label={sidebarOpen ? '收起工作区侧栏' : '展开工作区侧栏'} aria-expanded={sidebarOpen} aria-controls="workspace-sidebar" onClick={() => sidebarOpen ? closeSidebar() : setSidebarOpen(true)}>
               <PanelLeft size={17} /><span>{activeProject?.name ?? 'Boardx'}</span>
             </button>
-            <span className="crumb-slash">/</span><strong>{activeView}</strong>
+            {!chatVisible && <><span className="crumb-slash">/</span><strong>{activeView}</strong></>}
           </div>
-          {activeProject && <span className={`project-eda-status ${projectStatusClass(activeProject)}`} title={projectStatusTitle(activeProject)}><ShieldCheck size={14} />{projectBindingLabel(activeProject)}</span>}
+          {activeProject && <span className={`project-eda-status ${projectStatusClass(activeProject)}`} title={projectStatusTitle(activeProject)}><CircuitBoard size={14} /><span>{projectBindingLabel(activeProject)}</span></span>}
+          {chatVisible && activeProject && <MoreActions label="更多操作">
+            {activeSession && <button onClick={() => selectView('会话信息')}><Info size={16} />会话信息</button>}
+            {activeSession && <button onClick={() => exportSessionMarkdown(activeSession)}><FileText size={16} />导出 Markdown</button>}
+            <button onClick={() => { selectView('工作台'); setSheetHistoryOpen(true) }}><History size={16} />原理图历史</button>
+            <hr />
+            <button onClick={() => void exportProjectBackup()}><Download size={16} />备份项目</button>
+            <button onClick={() => projectBackupInput.current?.click()}><Upload size={16} />导入备份</button>
+            <button onClick={() => {
+              setSidebarOpen(true)
+              setShowProjectMenu(true)
+              requestAnimationFrame(() => projectPicker.current?.focus())
+            }}><Settings2 size={16} />项目设置</button>
+          </MoreActions>}
         </header>
 
         <div className="workspace-content">
@@ -1772,7 +1764,7 @@ function App() {
           {projectError && <div className="error-banner project-error" role="status"><span>{projectError}</span><button className="icon-button" title="关闭提示" aria-label="关闭提示" onClick={() => setProjectError('')}><X size={15} /></button></div>}
           {pendingCommands.length > 0 && <section className="command-approval-list" aria-label="待审批的命令">
             {pendingCommands.map((command) => <article className="command-approval" key={command.id}>
-              <div className="command-approval-heading"><ShieldCheck size={16} /><strong>Agent 请求执行命令</strong><span>{Math.ceil(command.timeoutMs / 1000)} 秒超时</span></div>
+              <div className="command-approval-heading"><ShieldCheck size={16} /><strong>命令执行确认</strong><span>超时 {Math.ceil(command.timeoutMs / 1000)} 秒</span></div>
               <code className="command-line">{command.program}{command.args.map((arg) => ` ${JSON.stringify(arg)}`).join('')}</code>
               <div className="command-cwd">工作目录：{command.cwd}</div>
               <div className="command-actions">
@@ -1821,10 +1813,7 @@ function App() {
           </section> : <section className="chat-layout" aria-label="会话对话">
             <header className="chat-header">
               <div className="chat-heading-copy"><h1 title={activeSession?.title}>{activeSession?.title ?? '项目会话'}</h1></div>
-              <button className="ide-action-button" title="原理图历史" aria-label="原理图历史" aria-expanded={sheetHistoryOpen} onClick={() => setSheetHistoryOpen(open => !open)}><History size={15} /><span>原理图历史</span></button>
-              {activeSession && <button className="ide-action-button" title="导出 Markdown" aria-label="导出 Markdown" onClick={exportSessionMarkdown}><FileText size={15} /><span>导出 MD</span></button>}
-              {activeProject && <button className="ide-action-button" title="备份项目及会话" aria-label="备份项目及会话" onClick={() => void exportProjectBackup()}><Download size={15} /><span>备份项目</span></button>}
-              {activeProject && <button className="ide-action-button" title="导入项目备份" aria-label="导入项目备份" onClick={() => projectBackupInput.current?.click()}><Upload size={15} /><span>导入备份</span></button>}
+              <button className="ide-action-button" title="原理图历史" aria-label="原理图历史" aria-expanded={sheetHistoryOpen} onClick={() => { setActiveView('工作台'); setSheetHistoryOpen(open => !open) }}><History size={17} /><span>原理图历史</span></button>
               <input ref={projectBackupInput} type="file" accept=".json,application/json" hidden onChange={event => void importProjectBackup(event.target.files?.[0])} />
               {activeSession && <button className="ide-action-button chat-new-session" title="新建会话" aria-label="新建会话" onClick={addSession}><Plus size={15} /><span>新建会话</span></button>}
             </header>
@@ -1835,8 +1824,8 @@ function App() {
               <img src={`data:image/png;base64,${historyImage.image}`} alt="修改前的原理图" />
             </dialog>}
 
-            {activeSession && <details key={`${activeSession.id}:${activeView}`} className="chat-session-info" open={activeView === '设计流程' || activeView === '设计任务'}>
-              <summary><span>{activeView === '设计任务' ? '任务记录' : activeView === '设计流程' ? '流程概览' : '会话信息'}</span><span className="chat-info-summary">{workflow?.currentStage && `${stageLabel(workflow.currentStage)} · `}{runs.length} 条记录 · {liveReply ? replyStatus : drawingLabels[drawingMode] + '模式'}</span><ChevronDown size={14} /></summary>
+            {activeSession && activeView !== '工作台' && <section className="chat-session-info" aria-label={activeView}>
+              <header><strong>{activeView}</strong><span>{runs.length} 条记录 · {liveReply ? replyStatus : drawingLabels[drawingMode] + '模式'}</span><button aria-label="关闭面板" onClick={() => selectView('工作台')}><X size={16} /></button></header>
               <div className="chat-info-content">
                 {activeView === '设计任务' ? <div className="task-index">
                   {!runs.length && <span>当前会话还没有任务记录。</span>}
@@ -1852,11 +1841,11 @@ function App() {
                   <div><span>执行引擎</span><strong>{runModeLabel(runs[0]?.mode ?? 'single')}</strong></div>
                 </div>
                 <div className="chat-pipeline" aria-label="设计流程">
-                  {stages.map(({ label, state }, index) => <span className={state === 'ready' ? 'ready' : ''} key={label}><i>{state === 'ready' ? <Check size={10} /> : index + 1}</i>{label}</span>)}
+                  {stages.map(({ label, detail, icon: Icon, state }) => <span className={state} key={label}><i>{state === 'ready' ? <Check size={12} /> : <Icon size={12} />}</i>{label} {detail}</span>)}
                 </div>
                 </>}
               </div>
-            </details>}
+            </section>}
 
             <div className="chat-viewport">
             <div className="chat-messages" ref={chatMessagesRef} aria-live="polite" onScroll={({ currentTarget }) => {
@@ -1865,11 +1854,11 @@ function App() {
             }}>
               {!activeSession && <div className="chat-empty-state"><FileText size={25} /><h2>先创建一个会话</h2><p>会话会保存在当前项目中。</p><button className="new-project-button" onClick={addSession}><Plus size={14} />新建会话</button></div>}
               {activeSession && runs.length === 0 && !liveReply && <div className="chat-empty-state">
-                <div className="chat-empty-icon" aria-hidden="true"><CircuitBoard size={32} strokeWidth={1.5} /></div>
-                <h2>从电路需求开始</h2>
-                <p>描述设计目标，或选择下方示例直接发送。</p>
+                <div className="chat-empty-icon" aria-hidden="true"><BoardxMark size={40} /></div>
+                <h2>开始设计</h2>
+                <p><FolderOpen size={14} />{activeProject.name}</p>
                 <div className="chat-suggestions">
-                  {starterPrompts.map(({ icon: Icon, title, description, prompt }) => <button key={title} title={prompt} onClick={() => submitMessage(prompt)} disabled={otherReplyRunning}>
+                  {starterPrompts.map(({ icon: Icon, title, description, prompt }) => <button key={title} title={`发送：${prompt}`} aria-label={`发送示例：${title}，${description}`} onClick={() => submitMessage(prompt)} disabled={otherReplyRunning}>
                     <Icon size={18} aria-hidden="true" />
                     <span><strong>{title}</strong><small>{description}</small></span>
                     <ArrowUpRight size={16} aria-hidden="true" />
@@ -1879,14 +1868,14 @@ function App() {
               {[...runs].filter((run) => run.id !== liveReply?.id).reverse().map((run) => <article className="chat-exchange" id={`exchange-${run.id}`} tabIndex={-1} key={run.id}>
                 {run.sourceReplyId ? <div className="chat-reply-status">长程设计 · {workflowStatusLabel(run.status ?? 'running')}</div> : <div className="chat-user-message">{run.prompt}</div>}
                 <div className="chat-assistant-message">
-                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong>{run.status === 'stopped' && <span className="chat-reply-status">已停止</span>}{run.status === 'failed' && <span className="chat-reply-status failed"><CircleAlert size={14} />回复失败</span>}{run.status === 'interrupted' && <span className="chat-reply-status">前台任务已中断</span>}<time>{run.time}</time></div>
+                  <div className="chat-assistant-heading"><BoardxMark /><strong>Boardx</strong>{run.status === 'stopped' && <span className="chat-reply-status">已停止</span>}{run.status === 'failed' && <span className="chat-reply-status failed"><CircleAlert size={14} />回复失败</span>}{run.status === 'interrupted' && <span className="chat-reply-status">前台任务已中断</span>}<time>{run.time}</time></div>
                   {run.timeline?.length ? <ToolTimeline timeline={run.timeline} activities={run.activities ?? []} /> : <>
-                    <div className="chat-response markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{run.result}</ReactMarkdown></div>
-                    {run.activities && <ToolActivityList activities={run.activities} />}
+                    <ReplyText text={run.result} />
+                    {!!run.activities?.length && <ToolTimeline timeline={run.activities.map(call => ({ type: 'activity', activityId: call.id }))} activities={run.activities} />}
                   </>}
                   {run.status === 'interrupted' && <div className="chat-reply-status">发送“继续”可接着做。涉及未确认的写入时会先回读 EDA。</div>}
                   {sheetResults(run.activities)}
-                  {run.mode === 'temporal' && run.timeline?.length && ['failed', 'stage_blocked', 'completed', 'awaiting_approval'].includes(run.status ?? '') ? <div className="chat-response markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{run.result}</ReactMarkdown></div> : null}
+                  {run.mode === 'temporal' && run.timeline?.length && ['failed', 'stage_blocked', 'completed', 'awaiting_approval'].includes(run.status ?? '') ? <ReplyText text={run.result} /> : null}
                   {run.mode === 'temporal' && run.status === 'awaiting_user' && run.question && <WorkflowQuestionForm
                     key={run.question.id}
                     request={run.question}
@@ -1922,12 +1911,13 @@ function App() {
                       {run.mode === 'temporal' && run.status === 'awaiting_approval' && <button className="approve-design-button" onClick={() => void approveWorkflow(run)}><Check size={13} />批准设计结果</button>}
                     </div>
                   </details>}
+                  <CopyReply run={run} />
                 </div>
               </article>)}
               {liveReply && <article className="chat-exchange">
                 <div className="chat-user-message">{liveReply.prompt}</div>
                 <div className="chat-assistant-message">
-                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong><span className="chat-thinking"><i />{replyStatus}</span></div>
+                  <div className="chat-assistant-heading"><BoardxMark /><strong>Boardx</strong><span className="chat-thinking"><i />{replyStatus}</span></div>
                   {researchVerification && <div className="chat-login-prompt" role="status"><strong>{researchVerification.service} 搜索验证</strong><p>{researchVerification.query}。请在弹出的内置浏览器中完成验证，最多等待 60 秒。验证通过后会继续当前搜索，超时后自动尝试下一来源。</p></div>}
                   {liveReply.timeline.length > 0 && <ToolTimeline timeline={liveReply.timeline} activities={liveReply.activities} live />}
                   {sheetResults(liveReply.activities)}
@@ -1968,30 +1958,32 @@ function App() {
               <textarea value={prompt} onChange={event => {
                 const value = event.currentTarget.value
                 changeDraft(activeSession.id, () => value)
-              }} placeholder="给 Boardx 发送消息…" aria-label="发送给 Boardx 的消息" rows={2} />
+              }} placeholder={liveReply ? '补充要求或排队发送…' : runs.length ? '继续对话…' : '描述你的设计需求…'} aria-label="发送给 Boardx 的消息" rows={2} />
               <div className="chat-composer-footer">
-                <select className="drawing-mode" aria-label="下一条消息的原理图模式" value={drawingMode} onChange={event => {
-                  const mode = event.currentTarget.value as DrawingMode
-                  setProjects(items => items.map(p => p.id === activeProject.id ? { ...p, drawingMode: mode } : p))
-                }}>
-                  <option value="normal">普通 · 写后查看</option><option value="yolo">YOLO · 自动保留</option><option value="sleep">Sleep · 无人值守</option>
-                </select>
+                <label className="mode-picker">
+                  <SlidersHorizontal size={14} />
+                  <select className="drawing-mode" aria-label="下一条消息的原理图模式" value={drawingMode} onChange={event => {
+                    const mode = event.currentTarget.value as DrawingMode
+                    setProjects(items => items.map(p => p.id === activeProject.id ? { ...p, drawingMode: mode } : p))
+                  }}>
+                    <option value="normal">普通 · 写后查看</option><option value="yolo">YOLO · 自动保留</option><option value="sleep">Sleep · 无人值守</option>
+                  </select>
+                  <ChevronDown size={14} />
+                </label>
                 {(otherReplyRunning || liveReply?.insertion) && <span role="status">{otherReplyRunning ? '另一个会话正在回复' : '等待插入当前回复'}</span>}
                 <div className="chat-composer-actions">
-                  {liveReply && <>
-                    <button className="chat-composer-action" type="button" disabled={liveReply.stopRequested} onClick={stopCurrentReply}><Square size={11} />停止</button>
-                    <button className="chat-composer-action" type="button" disabled={!prompt.trim() || !liveReply.ready || liveReply.stopRequested || Boolean(liveReply.insertion)} onClick={() => void insertMessage()}>插入</button>
-                  </>}
-                  <button className="send-button" type="submit" title={liveReply ? '排队 (Ctrl+Enter)' : '发送 (Ctrl+Enter)'} aria-keyshortcuts="Control+Enter Meta+Enter" disabled={!prompt.trim() || otherReplyRunning}>
-                    <Send size={14} />{liveReply ? '排队' : '发送'}<kbd aria-hidden="true">Ctrl+Enter</kbd>
+                  {liveReply && <button className="chat-composer-action" type="button" disabled={!prompt.trim() || !liveReply.ready || liveReply.stopRequested || Boolean(liveReply.insertion)} onClick={() => void insertMessage()}>插入</button>}
+                  <button className={liveReply ? 'chat-composer-action' : 'send-button send-prompt'} type="submit" aria-label={liveReply ? '排队' : '发送'} title={liveReply ? '排队 (Ctrl+Enter)' : '发送 (Ctrl+Enter)'} aria-keyshortcuts="Control+Enter Meta+Enter" disabled={!prompt.trim() || otherReplyRunning}>
+                    {liveReply ? '排队' : <ArrowUp size={19} />}
                   </button>
+                  {liveReply && <button className="stop-reply" type="button" aria-label="停止" title="停止回复" disabled={liveReply.stopRequested} onClick={stopCurrentReply}><Square size={12} fill="currentColor" /></button>}
                 </div>
               </div>
               </>}
             </form>}
           </section>}
         </div>
-        <footer className="ide-status-bar"><span><i className={`status-dot ${apiReady ? 'online' : ''}`} />{apiReady ? 'Pi Runtime 已连接' : 'Pi Runtime 未连接'}</span><span>{activeProject?.name ?? '未选择项目'}</span><EdaWindowLink {...edaWindowLink} /><span>{runs.length} 项会话记录</span></footer>
+        <footer className="ide-status-bar"><span><i className={`status-dot ${apiReady ? 'online' : ''}`} />Pi Runtime {apiReady === null ? '连接中' : apiReady ? '已连接' : '未连接'}</span><EdaWindowLink {...edaWindowLink} /></footer>
       </main>
       {showEdaProjectPicker && <div className="eda-picker-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) closeEdaProjectPicker() }}>
         <section className="eda-project-picker" role="dialog" aria-modal="true" aria-labelledby="eda-project-picker-title">
@@ -2188,27 +2180,35 @@ async function consumeTaskStream(response: Response, onEvent: (event: TaskStream
   return result
 }
 
-function ToolActivityList({ activities, live = false }: { activities: ToolActivity[]; live?: boolean }) {
-  return <div className="chat-tool-list" aria-label="工具调用记录">
-    {activities.map((activity) => <ToolActivityCard activity={activity} live={live} key={activity.id} />)}
-  </div>
+function ToolActivityList({ activities, live }: { activities: ToolActivity[]; live: boolean }) {
+  const [expanded, setExpanded] = useState(false)
+  if (activities.length === 1) return <div className="chat-tool-list"><ToolActivityCard activity={activities[0]} live={live} /></div>
+  const timed = activities.every(call => call.durationMs !== undefined)
+  return <details className="tool-batch" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary><Check size={15} />已完成 {activities.length} 次工具调用
+      {timed && <span title="各次工具耗时之和">累计 {formatDuration(activities.reduce((sum, call) => sum + (call.durationMs ?? 0), 0))}</span>}
+      <ChevronDown size={14} />
+    </summary>
+    {expanded && <div className="chat-tool-list" aria-label="工具调用记录">
+      {activities.map(activity => <ToolActivityCard activity={activity} live={live} key={activity.id} />)}
+    </div>}
+  </details>
 }
 
 function ToolTimeline({ timeline, activities, live = false }: { timeline: ChatTimelineItem[]; activities: ToolActivity[]; live?: boolean }) {
-  const activitiesById = new Map(activities.map((activity) => [activity.id, activity]))
+  const items = displayTimeline(timeline, activities)
   return <div className="chat-timeline" aria-label="助手回复、工具调用和图片">
-    {timeline.map((item, index) => {
+    {items.map((item, index) => {
       if (item.type === 'text') {
-        return item.content ? <div className="chat-response markdown-body" key={`text-${index}`}><ReactMarkdown remarkPlugins={[remarkGfm]}>{item.content}</ReactMarkdown></div> : null
+        return item.content ? <ReplyText key={`text-${index}`} text={item.content} /> : null
       }
       if (item.type === 'user') return <div className="chat-user-message chat-inserted-message" key={`user-${index}`}>{item.content}</div>
       if (item.type === 'question_answer') return <QuestionAnswerSummary key={item.questionId} result={item.result} />
       if (item.type === 'image') {
-        const activity = activitiesById.get(item.activityId)
+        const activity = activities.find(call => call.id === item.activityId)
         return <ChatImagePreview key={`image-${index}`} imageId={item.imageId} source={activity?.name} />
       }
-      const activity = activitiesById.get(item.activityId)
-      return activity ? <div className="chat-tool-list" key={`activity-${item.activityId}`}><ToolActivityCard activity={activity} live={live} /></div> : null
+      return <ToolActivityList key={`activity-${item.calls[0].id}`} activities={item.calls} live={live} />
     })}
   </div>
 }
@@ -2245,12 +2245,13 @@ function ChatImagePreview({ imageId, source }: { imageId?: string; source?: stri
 }
 
 function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: boolean }) {
+  const [expanded, setExpanded] = useState(false)
   const [selectedView, setSelectedView] = useState<'model' | 'raw'>()
   const hasModelResult = activity.modelResult !== undefined
   const view = selectedView ?? (hasModelResult ? 'model' : 'raw')
   const result = view === 'model' && hasModelResult ? activity.modelResult : activity.result
-  const lcscResult = view === 'raw' ? parseLcscCatalogResult(activity.result) : null
-  const call = <details className="chat-tool-call">
+  const lcscResult = expanded && view === 'raw' ? parseLcscCatalogResult(activity.result) : null
+  const call = <details className={`chat-tool-call tool-${activity.status}`} onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>
       <span className={`chat-tool-status ${activity.status}`} />
       <strong title={activity.name}>{activity.kind === 'command' ? '命令 · ' : ''}{activity.name}</strong>
@@ -2259,7 +2260,7 @@ function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: bo
       <span className="chat-tool-state">{toolStatusLabel(activity.status, live)}</span>
       <ChevronDown size={13} />
     </summary>
-    <div className="chat-tool-detail">
+    {expanded && <div className="chat-tool-detail">
       <div><span>输入参数</span><pre>{formatActivityValue(activity.args)}</pre></div>
       {hasModelResult && <div className="chat-tool-view-switch" role="group" aria-label="工具结果视图">
         <button type="button" className={view === 'model' ? 'active' : ''} onClick={() => setSelectedView('model')}>模型输入</button>
@@ -2267,14 +2268,13 @@ function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: bo
       </div>}
       {lcscResult && <LcscCatalogResult result={lcscResult} />}
       {result && !lcscResult && <div><span>{view === 'model' ? '模型输入' : activity.status === 'running' ? '当前输出' : '原始输出'}</span><pre>{result}</pre></div>}
-      {activity.durationMs !== undefined && <span className="chat-tool-duration">耗时 {(activity.durationMs / 1000).toFixed(2)} 秒</span>}
-    </div>
+    </div>}
   </details>
   if (!activity.pcbNotice) return call
   const failed = activity.status === 'failed'
   return <div className="pcb-write-receipt">
     <div className={`pcb-write-notice ${activity.status}`} role={failed ? 'alert' : 'status'}>
-      <strong>{failed ? '⚠ PCB 写入异常' : 'PCB 写入结果'}</strong>
+      <strong>{failed ? 'PCB 写入异常' : 'PCB 写入结果'}</strong>
       <div>{activity.pcbNotice}</div>
     </div>
     {call}

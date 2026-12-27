@@ -1,0 +1,16 @@
+{
+  "method": "openems_through_via",
+  "model": {
+    "source": "Boardx synthetic symmetric via coupon; explicit PEC geometry and nominal lossless dielectric, no measured data",
+    "dielectricHeightEachM": 0.0005,
+    "traceWidthM": 0.00095,
+    "landDiameterM": 0.0008,
+    "barrelOuterDiameterM": 0.0004,
+    "antipadSideM": 0.0014,
+    "referencePlaneOffsetM": 0.002,
+    "er": 4.2,
+    "referenceOhm": 50,
+    "bandHz": [3000000000, 15000000000],
+    "absoluteSTolerance": 0.08
+  }
+}

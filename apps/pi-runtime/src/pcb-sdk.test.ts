@@ -69,6 +69,30 @@ test('bottom pad clearance resolves network classes and unordered typed matrix s
   assert.throws(() => duplicate(track, [0, 0], [1, 0], pad), /无法唯一/)
 })
 
+test('an exact native network pair takes precedence over a synchronized class even with a lower threshold', () => {
+  const table = (gap: number, isSetDefault = false) => ({ isSetDefault, unit: 'mm', row: ['SMD Pad'], column: ['Track'],
+    tables: { '1': { status: 1, content: [[gap]] } } })
+  const config = { Spacing: { 'Safe Spacing': { standard: table(0.15, true), classRule: table(1.35), pairRule: table(0.85) } } }
+  const ground = { type: 'net', name: 'GND', 'Safe Spacing': 'default' }
+  const power = { type: 'netClass', name: 'power', 'Safe Spacing': 'classRule',
+    sub: [{ type: 'net', name: '+3V3', 'Safe Spacing': 'classRule' }] }
+  const net1 = { type: 'net', name: '+3V3' }, net2 = { type: 'net', name: 'GND' }
+  const pair = { net1, net2, rule: 'pairRule' }
+  const track = { net: 'GND', widthNm: 127_000 }
+  const pad = { id: 'p', ownerId: 'c', net: '+3V3', centerNm: [0, 0], sizeNm: [400_000, 200_000] }
+  const select = (nets: unknown[], pairs: unknown[]) => bottomPadSpacingRules(config, { nets, pairs, regions: [] }, [])(track, [0, 0], [1, 0], pad)
+  for (const row of [pair, { ...pair, net1: net2, net2: net1 }]) {
+    assert.deepEqual(select([ground, power], [row]), { rule: 'pairRule', source: 'netPair', selectors: [row.net1, row.net2], clearanceNm: 850_000 })
+  }
+  assert.equal(select([ground, power], []).rule, 'classRule')
+  assert.equal(select([ground, power], [{ ...pair, net1: { type: 'netClass', name: 'power' } }]).rule, 'classRule')
+  assert.equal(select([ground, { ...power, sub: [{ ...power.sub[0], 'Safe Spacing': 'default' }] }], [pair]).rule, 'classRule')
+  const region = { name: 'r', constraintName: 'local', 'Safe Spacing': 'standard' }
+  const shape = { PrimitiveId: 'r', RegionName: 'local', Layer: 2, RuleType: [9], path: ['R', -5, 5, 10, 10, 0, 0] }
+  const withRegion = bottomPadSpacingRules(config, { nets: [ground, power], pairs: [pair], regions: [region] }, [shape])
+  assert.equal(withRegion(track, [0, 0], [1, 0], pad).rule, 'classRule')
+})
+
 test('verified PCB copy publication binds file contents and recovers a lost move response without overwriting', { skip: process.platform !== 'win32' }, async t => {
   const { root } = await fixture(t, '')
   const folder = join(root, 'trial')

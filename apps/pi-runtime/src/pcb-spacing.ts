@@ -105,7 +105,8 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
     if (rule === null || rule === 'default') return []
     if (!explicit(rule)) throw new Error('网络对间距矩阵缺少有效规则。')
     const first = selector(row.net1), second = selector(row.net2)
-    return [{ first: first.nets, second: second.nets, spacing: constraint(rule, 'netPair', {
+    const exact = first.selector.type === 'net' && second.selector.type === 'net'
+    return [{ first: first.nets, second: second.nets, exact, spacing: constraint(rule, 'netPair', {
       selectors: [first.selector, second.selector],
     }) }]
   })
@@ -124,18 +125,22 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
   if (shapes.filter(shape => Array.isArray(shape.RuleType) && shape.RuleType.includes(9)).length !== regions.length) {
     throw new Error('安全间距区域图元与规则绑定不对应。')
   }
+  const synchronizedClass = (options: ReturnType<typeof named>) => options.length === 2 &&
+    options[0]?.source === 'netClass' && options[1]?.source === 'net' && options[0].rule === options[1].rule
 
   return (track: { net: string; widthNm: number }, a: number[], b: number[], pad: BottomSmdPad) => {
-    const options = [fallback, ...named(track.net), ...(pad.net ? named(pad.net) : [])]
-    for (const { first, second, spacing } of pairRules) {
-      if ((first.has(track.net) && second.has(pad.net)) || (first.has(pad.net) && second.has(track.net))) options.push(spacing)
-    }
+    const trackRules = named(track.net), padRules = pad.net ? named(pad.net) : []
+    const matchedPairs = pairRules.filter(({ first, second }) =>
+      (first.has(track.net) && second.has(pad.net)) || (first.has(pad.net) && second.has(track.net)))
     const padBox = boundsOf([pad.centerNm], 0).map((v, i) => v + (i < 2 ? -1 : 1) * pad.sizeNm[i % 2]! / 2) as Bounds
     const traceBox = boundsOf([a, b], track.widthNm / 2)
-    // Retain the strongest applicable bound, including where a region boundary may apply.
-    for (const region of regionRules) {
-      if (intersects(traceBox, region.box) || intersects(padBox, region.box)) options.push(region.spacing)
-    }
+    const matchedRegions = regionRules.filter(region => intersects(traceBox, region.box) || intersects(padBox, region.box))
+    // Native DRC gives one exact pair precedence over a synchronized class on one side.
+    const overridesClass = !matchedRegions.length && matchedPairs.length === 1 && matchedPairs[0]?.exact &&
+      ((trackRules.length === 0 && synchronizedClass(padRules)) || (padRules.length === 0 && synchronizedClass(trackRules)))
+    const options = [fallback]
+    if (!overridesClass) options.push(...trackRules, ...padRules)
+    options.push(...matchedPairs.map(({ spacing }) => spacing), ...matchedRegions.map(({ spacing }) => spacing))
     return options.reduce((strictest, current) => current.clearanceNm > strictest.clearanceNm ? current : strictest)
   }
 }

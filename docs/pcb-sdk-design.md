@@ -305,6 +305,8 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 `pcb_inspect {target, verifyPouredCopper:true}` 将三方证据绑定到板与清单版本；普通快照不会据覆铜边框推定铜。用 `pcb_sdk_run` 复验 `C1.2 → C2.2 / GND`：两段走线经同岛接触，候选无硬违规；终点落在避空或另一同网岛均只报告 `CONNECTION_OPEN`。对照移除制造证据后，正例也报告开路。按夹具 `Track → Copper/Plane Zone` **0.254 mm** 规则检查：顶层 **6 mil** 报告 `COPPER_CLEARANCE`，**12 mil** 通过；同一位置的底层线不与该覆铜比较。证据见本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/` 下 `sdk-pour-channel-evidence.json`、`sdk-pour-candidates.json` 和 `sdk-pour-clearance.json`。此范围只覆盖制造核验的简单直线实心铜岛；圆角的封闭避空、网格铜、复杂 Gerber 和重铺后的原生路径验收仍未覆盖。
 
+**覆铜实时回执：**在同一份隔离夹具的受控离线会话中，经正式工程定位和默认时限执行 `pcb_inspect {target, verifyPouredCopper:true}`，实时完成首读画布、Gerber 导出、复读画布三段，分别用时 4.534、4.993、6.067 秒。三次调用回读同一 EDA 会话 ID，两次完整画布 SHA-256 相同；保存版 `checked.poured` 为 **2/2**，刚导出的制造包确认两枚铜岛及各自的 0.2032 mm 描边。复核了实际 ZIP、快照及回执摘要，板文件与清单字节未变。之前在制造导出调用中观察到 35 秒超时，单独探测还在工程就绪和 PCB 激活阶段观察到超时；成功复跑不需要调整原时限，未确认统一根因。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-pour-live-tool-default.json`。
+
 新铜接触开孔报告 `COPPER_NPTH_OVERLAP`，钻孔重叠或不足报告 `NPTH_DRILL_SPACING`。跨层同网走线终止于同一孔中心，仍报告 `CONNECTION_OPEN`；已经与开孔相交的旧铜不作为已证明的物理路径。按夹具 `hole2Hole≈0.300 mm` 复验，8.5 mil 边缘间距违规、17.5 mil 通过；8.5 mil 的原生试验在发写入前拒绝，副本字节未变。绕孔经两枚真正的镀通过孔连接 `C1.2 → U1.2 / GND`，保存重开后路径匹配，NPTH 对照仍为 **2/2**，DRC **42→42、零新增**。证据见本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/` 的 `sdk-npth-manufacturing.json`、`sdk-npth-explicit-spacing.json`、`sdk-npth-native-gap-rejected.json` 和 `sdk-npth-bypass-trial.json`。
 
 

@@ -327,6 +327,8 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 **封装内嵌矩形填充产品验收：**`pcb_inspect {verifyFootprintFills:true}` 在无选区的活动两层文件夹工程核对保存记录、实例网络与轮廓、Gerber 实心区域与钻孔，并将证据绑定到板文件和清单修订。Python 将无描边的实铜矩形纳入规划，并固定其所属器件。`pcb_sdk_run {trial:true}` 要求最新证据，并在隔离副本按原生 `Track / Fill Region/Teardrop` 及较保守的包围盒写前核对；使用真实矩形与受支持的底层焊盘、同网走线核对铜接触。正例返回 `verified_on_copy`，保存重开路径经过 C2 底层填充、5 段新增走线和 1 枚镀通孔，DRC **44→43，新增 0**；负例以原生 **152002 nm** 规则拒绝 **86360 nm** 包围盒间距（Gerber **88900 nm**），`trialWriteAttempted: false`，副本板和清单字节未变。只支持有明确网络、无桥接、无孔相交、单轮廓的正交实心矩形；试验只新增正交走线和受约束的普通通孔。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-solid-fill-product-verified.json`。
 
+**网络专用与区域安全间距产品验收：**同一 GND 候选接近 C2.1 / `+3V3`，实际底层铜边距离 **1060351 nm**。默认 `copperThickness1oz` 的 `Track / SMD Pad` 为 **152002 nm**，`pcb_sdk_run {trial:true}` 返回 `verified_on_copy`，保存重开仍连通，DRC **43→42，新增 0**。仅在 GND 绑定 `BX_Fixture_1p15`，或仅在底层矩形区域 `BX_Fixture_Region` 绑定该规则时，产品分别记录 `source: net` 与 `source: region`，要求 **1150001 nm**（原生规则值按纳米向上取整），两组均在发写入前拒绝，`trialWriteAttempted: false`，各自副本全部 **5 个文件**与试验源 SHA-256 一致。原生 DRC 在另建副本上复现相同规则；把命名规则绑定在焊盘的 `+3V3` 网络上也会触发该原生违规。区域按图元 ID、名称、铜层和正交矩形轮廓对应，边界相交时保守取更大间距。此处只验收底层直线对受支持贴片焊盘的间距；其他几何、网络对规则和区域线宽/通孔规则仍受原有保护。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-rule-override-product-verified.json`。
+
 **固定实心覆铜与避空：**在两层本地副本上用嘉立创建立一个 GND 覆铜边框和一条只禁覆铜的区域。重铺后 `PCB/POURED` 和重开画布按子岛 ID 匹配 **2/2**。两者的覆铜结果坐标单位都是 10 mil；边框和区域定义仍用 mil。顶层 Gerber 有两条独立 `G36/G37` 填充轮廓，并各自使用 **8 mil（0.2032 mm）** 的圆孔径描边；底层没有对应覆铜。计入描边后两岛之间的净避空为 **80.2 mil**。SDK 按填充结果和真实描边建模，每个岛是单独的铜图元。
 
 `pcb_inspect {target, verifyPouredCopper:true}` 将三方证据绑定到板与清单版本；普通快照不会据覆铜边框推定铜。用 `pcb_sdk_run` 复验 `C1.2 → C2.2 / GND`：两段走线经同岛接触，候选无硬违规；终点落在避空或另一同网岛均只报告 `CONNECTION_OPEN`。对照移除制造证据后，正例也报告开路。按夹具 `Track → Copper/Plane Zone` **0.254 mm** 规则检查：顶层 **6 mil** 报告 `COPPER_CLEARANCE`，**12 mil** 通过；同一位置的底层线不与该覆铜比较。证据见本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/` 下 `sdk-pour-channel-evidence.json`、`sdk-pour-candidates.json` 和 `sdk-pour-clearance.json`。此范围只覆盖制造核验的简单直线实心铜岛；圆角的封闭避空、网格铜、复杂 Gerber 和重铺后的原生路径验收仍未覆盖。
@@ -369,6 +371,8 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 **两个编辑器会话的复验：**两个可见窗口可同时打开同一路径。A 核对 R1=197 mil 后，B 将其写到 199 mil；A 连续五次回读仍为 197 mil。用产品的离线会话重新打开后，保存版与画布匹配，R1=199、C1=628 mil。另一个隔离副本用两个独立无头会话重做同一顺序：A 的顶层为锁定，B 的顶层仍未锁定；B 返回 `saved: true`，R1 从 195 移至 197 mil。A、B 的画布和保存文件均读出 R1=197、C1=628 mil。A 的基线摘要变化后在发送候选前停止，候选写入为零。`.eprj3` 清单只变化了该板的 `version` 与 `updateTime`；关闭两个会话后用产品离线会话重开，文件摘要仍与 B 保存后相同，9 个器件、50 个焊盘、4 段线和 2 条板框路径保存对照均匹配。源工程和用户会话未改动。两组结果表明锁定状态不等于独占，且画布可能落后于保存版。证据索引：`opencode/boardx-pcb-phase-a-8zi9Qk/sdk-exclusive-edit-probe.json`。
 
 **不使用共享命令组的文件边界：**Windows 实测表明，持有不允许删除共享的文件句柄时，`File.Replace` 也被阻止；允许删除共享后，第二进程可原子替换该路径，即使普通写入被拒绝。因此不能把文件共享标志或“先核对哈希、再原子替换”当作文档独占或按版本提交。新目录发布的承诺不同：暂存工程只可发布到尚不存在的同卷目录；源工程路径和已有目的地不参与替换。发布回执缺失时，先核对目录和保存版，不能直接重发。
+
+**文件锁与实际嘉立创保存复验：**在离线副本已打开后，用独立进程对 `.epcb2` 与 `.eprj3` 同时持有只共享读取的 Windows 文件句柄。嘉立创仍接受 C1 从 628 到 629 mil 的内存编辑，`save()` 返回 `false`；持锁期间及刚释放时两文件 SHA-256 未变。释放后未重发保存，只关闭试验会话，磁盘随后写入该编辑；独立重开为 C1=629 mil，保存版与画布匹配。文件锁既不阻止编辑器内存修改，也不能把失败回执变成确定未执行或赋予所有者排他的提交权限。当前离线版本的公开 `save()` 不接收预期版本，`pcb_apply` 保持未注册；证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-native-file-exclusion-probe.json`。
 
 **活动板替换反例：**A 读到基线 `R1.x=195 mil`；B 的独立嘉立创 CLI 在核对与替换之间将 R1 改为 197 mil 并成功保存。A 用已验证的候选调用 `File.Replace`，返回成功；活动画布及重开的保存版都回到 195 mil，候选通孔落盘，但 B 的编辑在活动目标上消失。替换生成的前一版备份另行复制重开可找回 197 mil；不能在活动会话上自动恢复备份，因为还可能覆盖替换后的新编辑。
 

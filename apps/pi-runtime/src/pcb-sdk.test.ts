@@ -11,9 +11,30 @@ import test, { type TestContext } from 'node:test'
 import { createPcbSdkTool, runTrustedPcbSdk } from './pcb-sdk.js'
 import { readTrackConstraints, readViaConstraints, runPcbSdkTrial } from './pcb-sdk-trial.js'
 import { inspectPcbPublication, movePcbCopyWithoutReplace, publishPcbCopy, registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
+import { bottomPadSpacingRules } from './pcb-spacing.js'
 
 const target = { projectUuid: 'project', pcbUuid: 'board' }
 const areaNm: [number, number][] = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]]
+
+test('bottom pad clearance keeps the stricter network or intersecting region rule for each copper pair', () => {
+  const table = (gap: number, isSetDefault = false) => ({ isSetDefault, unit: 'mm', row: ['SMD Pad'], column: ['Track'], tables: {
+    '1': { status: 1, content: [[0.25]] }, '2': { status: 1, content: [[gap]] },
+  } })
+  const config = { Spacing: { 'Safe Spacing': { standard: table(0.15, true), named: table(0.4), area: table(0.6) } } }
+  const nets = [{ type: 'net', name: 'GND', 'Safe Spacing': 'default' }, { type: 'net', name: '+3V3', 'Safe Spacing': 'named' }]
+  const regions = [{ type: 'region', name: 'region-id', constraintName: 'fine', 'Safe Spacing': 'area' }]
+  const shape = { PrimitiveId: 'region-id', RegionName: 'fine', Layer: 2, RuleType: [9], path: ['R', 20, 20, 20, 40, 0, 0] }
+  const select = bottomPadSpacingRules(config, { nets, regions, pairs: [] }, [shape])
+  const trace = { net: 'GND', widthNm: 100_000 }
+  const pad = { id: 'p2', ownerId: 'c2', net: '+3V3', sizeNm: [400_000, 200_000], centerNm: [1_600_000, 100_000] }
+  assert.deepEqual(select(trace, [600_000, 0], [750_000, 0], pad), { rule: 'area', source: 'region', name: 'fine', regionId: 'region-id', clearanceNm: 600_000 })
+  assert.deepEqual(select(trace, [2_000_000, 0], [3_000_000, 0], pad), { rule: 'named', source: 'net', name: '+3V3', clearanceNm: 400_000 })
+  assert.throws(() => bottomPadSpacingRules(config, { nets, regions, pairs: [{}] }, [shape]), /网络对间距矩阵/)
+  assert.throws(() => bottomPadSpacingRules(config, { nets, regions, pairs: [] }, [{ ...shape, Layer: 1 }]), /图层/)
+  assert.throws(() => bottomPadSpacingRules(config, { nets, regions, pairs: [] }, [{ ...shape, path: ['R', 0, 0, 20, 40, 0, 4] }]), /无圆角/)
+  const dangling = bottomPadSpacingRules(config, { nets: [{ ...nets[0], 'Safe Spacing': 'missing' }, nets[1]], regions, pairs: [] }, [shape])
+  assert.throws(() => dangling(trace, [0, 0], [2_000_000, 0], pad), /missing/)
+})
 
 test('verified PCB copy publication binds file contents and recovers a lost move response without overwriting', { skip: process.platform !== 'win32' }, async t => {
   const { root } = await fixture(t, '')

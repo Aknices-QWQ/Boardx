@@ -145,9 +145,16 @@ async function capture() {
     return data;
   });
   const rules = await observe(async () => {
-    const value = await eda.pcb_Drc.getCurrentRuleConfiguration();
+    const api = eda.pcb_Drc;
+    const value = await api.getCurrentRuleConfiguration();
     if (!value?.config) throw Error('No rule configuration');
-    return value;
+    const nets = await api.getNetRules?.();
+    const regions = await api.getRegionRules?.();
+    const pairs = (await api.getNetByNetRules?.())?.['Safe Spacing'];
+    const overridden = row => (row?.['Safe Spacing'] != null && row['Safe Spacing'] !== 'default') || row.sub?.some?.(overridden);
+    const hasOverrides = nets?.some?.(overridden) || regions?.length || pairs?.length;
+    if (hasOverrides && (!Array.isArray(nets) || !Array.isArray(regions) || !Array.isArray(pairs))) throw Error('Incomplete rule assignments');
+    return hasOverrides ? {...value, spacingAssignments:{nets,regions,pairs}} : value;
   });
   const tab = await edaDocumentTabState({projectUuid:target.projectUuid,documentId:target.pcbUuid});
   await guard();

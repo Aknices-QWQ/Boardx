@@ -16,6 +16,7 @@ import { compareSavedPcb, matchRepouredContours, rectangleBounds, type BottomSmd
 import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
 import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
+import { bottomPadSpacingRules } from './pcb-spacing.js'
 
 const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
 const id = Type.String({ pattern: '\\S', maxLength: 256 })
@@ -269,9 +270,9 @@ async function guard(){const d=await eda.dmt_SelectControl.getCurrentDocumentInf
 await guard();
 const api=eda.pcb_Drc;
 const rules=(await api.getCurrentRuleConfiguration())?.config?.Spacing?.['Safe Spacing'];
-const bindings=await api.getNetRules(), regions=await api.getRegionRules();
+const bindings=await api.getNetRules(), regions=await api.getRegionRules(), pairs=(await api.getNetByNetRules())?.['Safe Spacing'];
 await guard();
-if (!rules || !Array.isArray(bindings) || !Array.isArray(regions) || regions.length || nets.some(net=>{
+if (!rules || !Array.isArray(bindings) || !Array.isArray(regions) || regions.length || !Array.isArray(pairs) || pairs.length || nets.some(net=>{
   const rows=bindings.filter(item=>item.name===net || item.sub?.some?.(sub=>sub.name===net));
   return rows.length!==1 || rows[0].type!=='net' || rows[0]['Safe Spacing']!=='default';
 })) throw Error('无法确认走线与 '+copper+' 使用默认安全间距且无区域覆盖。');
@@ -286,23 +287,35 @@ return {rule,clearanceNm:Math.ceil(gap*scale)};`, { projectUuid: target.projectU
   { verifiesProject: true, timeoutMs: 25_000 })
 }
 
-async function checkBottomPadClearance(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, pads: BottomSmdPad[]) {
+async function checkBottomPadClearance(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, pads: BottomSmdPad[], before: Observation) {
   const tracks = operations.filter(op => op.type === 'drawTrace').filter(op => op.layer === 'Bottom')
   const foreign = pads.filter(pad => tracks.some(track => track.net !== pad.net))
   if (!foreign.length) return
-  const constraint = await readDefaultCopperClearance(target, [...tracks.map(track => track.net), ...foreign.map(pad => pad.net)], 2, 'SMD Pad')
+  const rules = before.rules.status === 'observed' ? before.rules.value as { config?: unknown; spacingAssignments?: unknown } : undefined
+  const select = rules?.spacingAssignments === undefined ? undefined : bottomPadSpacingRules(rules.config, rules.spacingAssignments,
+    before.objects.regions.status === 'observed' ? before.objects.regions.value : undefined)
+  const fallback = select ? undefined : await readDefaultCopperClearance(target,
+    [...tracks.map(track => track.net), ...foreign.map(pad => pad.net)], 2, 'SMD Pad')
+  const selected = new Map<string, ReturnType<ReturnType<typeof bottomPadSpacingRules>>>()
   for (const track of tracks) for (const pad of foreign) {
     if (pad.net === track.net) continue
     // An obround is its axis segment swept by a circle. A zero-width rectangle is that axis segment.
     const diameter = 'kind' in pad ? Math.min(...pad.sizeNm) : 0
     const core = pad.sizeNm.map(size => size - diameter)
-    const gap = Math.min(...track.pointsNm.slice(1).map((end, i) =>
-      segmentRectDistance(track.pointsNm[i]!, end, pad.centerNm, core))) - (track.widthNm + diameter) / 2
-    if (gap <= constraint.clearanceNm + 1) {
-      throw new Error(`底层走线与跨网焊盘间距不足：${track.net} / ${pad.net || '无网络'}，${pad.id}，${Math.floor(gap)} nm < ${constraint.clearanceNm} nm（${constraint.rule}）。`)
+    for (const [i, end] of track.pointsNm.slice(1).entries()) {
+      const start = track.pointsNm[i]!
+      const gap = segmentRectDistance(start, end, pad.centerNm, core) - (track.widthNm + diameter) / 2
+      const resolved = select?.(track, start, end, pad)
+      if (resolved) selected.set(JSON.stringify(resolved), resolved)
+      const rule = resolved ?? { ...fallback!, source: 'default' as const }
+      if (gap > rule.clearanceNm + 1) continue
+      const spacingViolation = { ...rule, trackId: track.id, segmentIndex: i, padId: pad.id, nets: [track.net, pad.net], gapNm: Math.floor(gap) }
+      const binding = rule.source === 'region' ? `，区域 ${rule.name}` : rule.source === 'net' ? `，网络 ${rule.name}` : ''
+      throw Object.assign(new Error(`底层走线与跨网焊盘间距不足：${track.net} / ${pad.net || '无网络'}，${pad.id}，${spacingViolation.gapNm} nm < ${rule.clearanceNm} nm（${rule.rule}${binding}）。`),
+        { spacingViolation })
     }
   }
-  return constraint
+  return fallback ?? [...selected.values()]
 }
 
 async function checkFootprintTrackClearance(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, tracks: FootprintTrack[]) {
@@ -609,6 +622,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
     const sourceUnchanged = await assertSourceUnchanged().then(() => true, () => false)
     const failure = { planId, trialTarget, trialManifest: dest, status: 'trial_incomplete', sourceUnchanged, trialWriteAttempted,
       rollbackVerified: error instanceof Error && 'rollbackVerified' in error && error.rollbackVerified === true,
+      ...(error instanceof Error && 'spacingViolation' in error ? { spacingViolation: error.spacingViolation } : {}),
       error: error instanceof Error ? error.message : String(error) }
     await writeFile(join(cloneDir, 'trial-failure.json'), JSON.stringify(failure, null, 2), { flag: 'wx' }).catch(() => undefined)
     throw Object.assign(new Error(`${failure.error} 试验记录：${cloneDir}`), { trialFailure: failure })
@@ -625,12 +639,12 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     if (unchangedObjects(before) !== unchangedObjects(observed)) throw new Error('试验副本的原生几何、规则或网表与候选基线不同。')
     const baselineDrc = summarizeDrc(before)
     if (!baselineDrc || baselineDrc.status === 'unknown') throw new Error('试验副本未取得完整原生 DRC 基线。')
+    const fixedArtwork = await verifyFixedArtwork(trialTarget, before, slots, bottomPads, embeddedTracks, footprintFills, signal)
+    const bottomPadClearance = await checkBottomPadClearance(trialTarget, patch.operations, bottomPads, before)
     const trackConstraints = await readTrackConstraints(trialTarget, patch.operations)
     const viaConstraints = vias.length ? await readViaConstraints(trialTarget, vias) : undefined
-    const fixedArtwork = await verifyFixedArtwork(trialTarget, before, slots, bottomPads, embeddedTracks, footprintFills, signal)
     const footprintTrackClearance = embeddedTracks.length ? await checkFootprintTrackClearance(trialTarget, patch.operations, embeddedTracks) : undefined
     const footprintFillClearance = footprintFills.length ? await checkFootprintFillClearance(trialTarget, patch.operations, footprintFills) : undefined
-    const bottomPadClearance = await checkBottomPadClearance(trialTarget, patch.operations, bottomPads)
     if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm, new Set(topPolygons.map(pad => pad.id)), slots)
     signal?.throwIfAborted()
     onWrite()

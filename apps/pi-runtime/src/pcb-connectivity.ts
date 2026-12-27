@@ -4,22 +4,34 @@
 
 import { invokeEasyedaCli } from './easyeda-cli.js'
 import type { PcbInspectTarget } from './pcb-inspect.js'
+import type { PouredContour } from './pcb-saved-source.js'
 
 type Connection = { partId: string; padNumber: string }
 type Terminal = { id: string; net: string; layer: number; foundLines: string[]; drillDiameter?: number;
   slot?: { width: number; length: number; rotation: number; offset: number[] } }
-type Copper = { id: string; kind: 'line'; layer: number } | { id: string; kind: 'throughVia' | 'throughPad' }
+type Copper = { id: string; kind: 'line' | 'pouredCopper'; layer: number } | { id: string; kind: 'throughVia' | 'throughPad' }
 type Node = Copper & { neighbors: string[] }
 type Capture = { terminals: [Terminal, Terminal]; nodes: Node[]; reasons: string[] }
 
+export function rectangularPour(contour: PouredContour) {
+  const points = contour.contourNm
+  if (points.length !== 4 || points.some((p, i) => p.filter((v, j) => v === points[(i + 1) % 4]![j]).length !== 1)) return
+  const xs = points.map(p => p[0]!), ys = points.map(p => p[1]!)
+  if (new Set(xs).size !== 2 || new Set(ys).size !== 2 || new Set(points.map(String)).size !== 4) return
+  return { id: contour.id, layer: contour.layer, net: contour.net, edgeWidthNm: contour.edgeWidthNm,
+    bounds: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] }
+}
+
 export async function inspectPcbConnection(target: PcbInspectTarget, terminals: [Connection, Connection], signal?: AbortSignal,
-  invoke = invokeEasyedaCli, topPolygons: { id: string; net: string; shape: unknown; center: number[]; rotation: number }[] = []) {
+  invoke = invokeEasyedaCli, topPolygons: { id: string; net: string; shape: unknown; center: number[]; rotation: number }[] = [],
+  pours: PouredContour[] = []) {
   if (terminals[0].partId === terminals[1].partId && terminals[0].padNumber === terminals[1].padNumber) throw new Error('需要两个不同的 PCB 焊盘。')
   signal?.throwIfAborted()
   const captured = await invoke<Capture>(`
 const target = ${JSON.stringify(target)};
 const terminals = ${JSON.stringify(terminals)};
 const topPolygons = new Map(${JSON.stringify(topPolygons)}.map(pad=>[pad.id,JSON.stringify(pad)]));
+const rectangles = ${JSON.stringify(pours.map(rectangularPour).filter(Boolean))};
 async function guard() {
   const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
   if (doc?.uuid !== target.pcbUuid || doc.parentProjectUuid !== target.projectUuid) throw Error('目标 PCB 未激活；核对时不切页。');
@@ -42,6 +54,16 @@ async function capture() {
   const nm=value=>BigInt(Math.sign(value)*Math.round(Math.abs(value)*25400));
   const lineGeometry=item=>[item.getState_StartX(),item.getState_StartY(),item.getState_EndX(),item.getState_EndY(),item.getState_LineWidth()];
   const validLine=g=>g.every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) && g[4]>0 && (g[0]!==g[2] || g[1]!==g[3]);
+  function hitsRectangle(line, rectangle) {
+    const [x1,y1,x2,y2,width]=line.map(nm);
+    if (x1!==x2 && y1!==y2) return false;
+    const [left,bottom,right,top]=rectangle.bounds.map(BigInt);
+    const gap=(a,b,low,high)=>a>high && b>high ? (a<b?a:b)-high : a<low && b<low ? low-(a>b?a:b) : 0n;
+    const dx=gap(x1,x2,left,right), dy=gap(y1,y2,bottom,top);
+    // Require positive overlap beyond the 20 nm Gerber contour tolerance.
+    const diameter=width+BigInt(rectangle.edgeWidthNm)-40n;
+    return diameter>0n && 4n*(dx**2n+dy**2n)<diameter**2n;
+  }
   const observedError=nm(0.3); // Bound tenth-mil center/land rounding and drill endpoint quantization.
   const quarter=angle=>((angle/90)%4+4)%4;
   const turn=(x,y,angle)=>[[x,y],[-y,x],[-x,-y],[y,-x]][quarter(angle)];
@@ -267,6 +289,14 @@ async function capture() {
       }
       node.neighbors=[...new Set(adjacent.map(next=>identify(next,net,contact)).filter(next=>next && next!==node.id))].sort();
     }
+    for (const rectangle of rectangles) {
+      if (rectangle.net!==padData[0].net) continue;
+      const lines=queue.filter(({item,node})=>node.kind==='line' && node.layer===rectangle.layer && hitsRectangle(lineGeometry(item),rectangle));
+      if (!lines.length) continue;
+      if (observed.has(rectangle.id)) throw Error('覆铜与走线图元 ID 冲突。');
+      observed.set(rectangle.id,{id:rectangle.id,kind:'pouredCopper',layer:rectangle.layer,neighbors:lines.map(({node})=>node.id).sort()});
+      for (const {node} of lines) node.neighbors.push(rectangle.id);
+    }
   }
   await guard();
   return {terminals:padData,nodes:[...observed.values()].sort((a,b)=>a.id.localeCompare(b.id)), copperLayers,
@@ -281,8 +311,9 @@ return second;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }
     throw new Error('EDA 未返回可核对的连通证据。')
   }
   const [from, to] = captured.terminals
-  const limits = ['straightTracesAndPlainPlatedThroughGeometryOnly', 'platedThroughGeometryOnTwoLayerBoardsOnly', 'noWholeBoardConnectivityClaim', 'noCopperPours']
-  if (from.net !== to.net) return { target, status: 'different_nets', terminals: captured.terminals, limits }
+  const limits = ['straightTracesAndPlainPlatedThroughGeometryOnly', 'platedThroughGeometryOnTwoLayerBoardsOnly', 'noWholeBoardConnectivityClaim',
+    pours.length ? 'gerberVerifiedRectangularPouredCopperContactsOnly' : 'noCopperPours']
+  if (from.net !== to.net) return { target, status: 'different_nets' as const, terminals: captured.terminals, limits }
   const nodes = new Map(captured.nodes.map(node => [node.id, node]))
   if (nodes.size !== captured.nodes.length) throw new Error('连通检查发现重复的铜图元 ID。')
   const parents = new Map(from.foundLines.map(id => [id, null as string | null]))
@@ -296,9 +327,10 @@ return second;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }
         path.push(node)
       }
       path.reverse()
-      return { target, status: 'connected', terminals: captured.terminals, path,
+      return { target, status: 'connected' as const, terminals: captured.terminals, path,
         lineIds: path.filter(node => node.kind === 'line').map(node => node.id),
         viaIds: path.filter(node => node.kind === 'throughVia').map(node => node.id),
+        ...(pours.length ? { pouredCopperIds: path.filter(node => node.kind === 'pouredCopper').map(node => node.id) } : {}),
         throughPadIds: path.filter(node => node.kind === 'throughPad').map(node => node.id), reasons: captured.reasons, limits }
     }
     for (const next of nodes.get(id)?.neighbors ?? []) {
@@ -307,5 +339,5 @@ return second;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }
       queue.push(next)
     }
   }
-  return { target, status: 'unknown', terminals: captured.terminals, reasons: captured.reasons, limits }
+  return { target, status: 'unknown' as const, terminals: captured.terminals, reasons: captured.reasons, limits }
 }

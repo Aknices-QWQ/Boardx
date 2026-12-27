@@ -222,8 +222,9 @@ function pouredCopperArtwork(source: string) {
   return { solids, strokes }
 }
 
-export function confirmPouredCopper(archive: Buffer, contours: PouredContour[]) {
+export function confirmPouredCopper(archive: Buffer, contours: Pick<PouredContour, 'id' | 'layer' | 'contourNm' | 'edgeWidthNm'>[], withoutDrills = false) {
   const layers = unzipEvidence(archive)
+  const drills = withoutDrills ? [...drillBounds(layers[2]!, 'PLATED'), ...drillBounds(layers[3]!, 'NON_PLATED')] : []
   const islands: PouredCopperEvidence['islands'] = []
   for (const layer of [1, 2]) {
     const expected = contours.filter(item => item.layer === layer)
@@ -232,7 +233,8 @@ export function confirmPouredCopper(archive: Buffer, contours: PouredContour[]) 
     for (const { id, contourNm, edgeWidthNm } of expected) {
       const region = solids.filter(ring => sameContour(contourNm, ring))
       const outlines = strokes.filter(outline => sameContour(contourNm, outline.vertices))
-      if (region.length === 1 && outlines.length === 1 && outlines[0]!.width === edgeWidthNm) islands.push({ id, edgeWidthNm })
+      if (region.length === 1 && outlines.length === 1 && outlines[0]!.width === edgeWidthNm &&
+          !drills.some(drill => touches(box(contourNm, edgeWidthNm / 2 + exportToleranceNm), drill))) islands.push({ id, edgeWidthNm })
     }
   }
   return { exportDigest: digest(archive), islands: islands.sort((a, b) => a.id.localeCompare(b.id)) }

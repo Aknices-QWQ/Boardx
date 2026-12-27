@@ -309,6 +309,8 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 **重铺后铜路径实机验收：**在该夹具的新隔离副本中，原生试验驱动按已登记候选 `ee2c8293561f758b6f023b7dc1262462ae23f6f81e03cf585ab12f528cf1c9f6` 写入九段 6 mil 顶层 GND 线，仅重铺、保存各一次。独立回读结合原生焊盘和走线邻接、保存记录及新 Gerber，核对 `C1.2 → 三段走线 → 左侧铜岛 → 六段走线 → C2.2`。从回读模型移除此覆铜时仍报开路。重铺重新分配两岛的 ID，轮廓和 **80.2 mil** 铜间避空不变。原生 DRC **44→42→42**，按图元 ID 比较新增 1、移除 3；右侧孤岛新增的 `No Connection` 是同一父覆铜、层、网络、轮廓与位置下的既有告警。按上述几何身份独立核对则新增 0、移除 2（左岛和 C2.2 的失连）。保存后关闭，在另一会话只读重开，板文件版本、画布物理摘要、邻接、两份新 Gerber 的铜岛和九段线、DRC 差异均一致。源夹具及用户会话未改动。证据索引 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-pour-rebuild-complete.json` 指向两份回执、两个 Gerber 包和 `independent-drc.json`。本次使用独立试验驱动；产品 `pcb_sdk_run {trial:true}` 尚未接入自动重铺或新旧铜岛身份对照。
 
+**产品隔离重铺试验：**`pcb_sdk_run {target, planId, trial:true}` 对已核验的两层矩形实心覆铜，允许只新增水平或垂直走线并指定必需端点。副本原生命令组中创建走线、重铺一次；复核走线尺寸、图元与逻辑网表，要求重铺后全部铜岛按父覆铜、层、网络、轮廓一一匹配，制造包同时核验描边和无重叠钻孔。连通证据包括原生焊盘、直线邻接及直线与已核验铜岛的接触；不同铜岛不直接连边。DRC 只有已匹配的孤岛 `No Connection` 且位置相同时才按旧 ID 对照，原始差异保留。保存后重开再导出核验制造包，并重新核对铜路径与 DRC；证据不完整或重铺几何变化时拒绝认证。对同一候选实际返回 `verified_on_copy`：九段线落盘，见证路径经八段线和一枚铜岛；重开保存版匹配，两岛制造复核为 2/2，避空仍为 80.2 mil；DRC 44→42，实际新增 0、移除 2。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-pour-product-verified.json`。源夹具和用户会话不变，活动原板不提交。
+
 新铜接触开孔报告 `COPPER_NPTH_OVERLAP`，钻孔重叠或不足报告 `NPTH_DRILL_SPACING`。跨层同网走线终止于同一孔中心，仍报告 `CONNECTION_OPEN`；已经与开孔相交的旧铜不作为已证明的物理路径。按夹具 `hole2Hole≈0.300 mm` 复验，8.5 mil 边缘间距违规、17.5 mil 通过；8.5 mil 的原生试验在发写入前拒绝，副本字节未变。绕孔经两枚真正的镀通过孔连接 `C1.2 → U1.2 / GND`，保存重开后路径匹配，NPTH 对照仍为 **2/2**，DRC **42→42、零新增**。证据见本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/` 的 `sdk-npth-manufacturing.json`、`sdk-npth-explicit-spacing.json`、`sdk-npth-native-gap-rejected.json` 和 `sdk-npth-bypass-trial.json`。
 
 

@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 
 type Target = { projectUuid: string; pcbUuid: string }
 type Row = Record<string, unknown>
-export type PouredContour = { id: string; layer: number; contourNm: number[][]; edgeWidthNm: number }
+export type PouredContour = { id: string; ownerId: string; net: string; layer: number; contourNm: number[][]; edgeWidthNm: number }
 const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'] as const
 const optionalGeometry = new Set<string>(['throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'])
 type Category = typeof observedKeys[number]
@@ -335,13 +335,52 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     }
     for (const [id, shape] of geometry) {
       put(board.poured, id, shape)
-      const [, layer, , outer, holes] = shape as [string, number, string, string, string[]]
+      const [, layer, net, outer, holes] = shape as [string, number, string, string, string[]]
       if ([1, 2].includes(layer) && !holes.length && typeof settings.fineness === 'number' && settings.fineness > 0) {
-        pouredContours.push({ id, layer, contourNm: JSON.parse(outer) as number[][], edgeWidthNm: nm(settings.fineness) })
+        pouredContours.push({ id, ownerId, net, layer, contourNm: JSON.parse(outer) as number[][], edgeWidthNm: nm(settings.fineness) })
       }
     }
   }
   return { saved: board, unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours }
+}
+
+function observedPours(pours: unknown, poured: Row[], into: Comparable['poured']) {
+  const definitions = pours as { status?: unknown; value?: unknown } | undefined
+  const parents = new Map<string, unknown>()
+  if (definitions?.status === 'observed' && Array.isArray(definitions.value)) {
+    for (const value of definitions.value) {
+      const parent = record(value)
+      put(parents, parent.PrimitiveId, parent)
+    }
+  }
+  return poured.every(row => {
+    const parentId = text(row.PourPrimitiveId)
+    const parent = parents.get(parentId) as Row | undefined
+    return parent?.PourFillMethod === 'solid' && parent.Layer === row.Layer && parent.Net === row.Net &&
+      materializedPour(row.paths, parentId, row.Layer, row.Net, false, into)
+  })
+}
+
+export function matchRepouredContours(baseline: PouredContour[], objects: { pours: unknown; poured: unknown }) {
+  const poured = objects.poured as { status?: unknown; value?: unknown } | undefined
+  const current = new Map<string, unknown>()
+  const key = ({ ownerId, layer, net, contourNm }: PouredContour) => JSON.stringify([ownerId, layer, net, JSON.stringify(contourNm), []])
+  const previous = new Map(baseline.map(contour => [key(contour), contour]))
+  if (!baseline.length || previous.size !== baseline.length || poured?.status !== 'observed' || !Array.isArray(poured.value) ||
+      !observedPours(objects.pours, poured.value.map(record), current) || current.size !== baseline.length) {
+    throw new Error('重铺前后的已核验铜岛无法一一对应。')
+  }
+  const contours: PouredContour[] = []
+  const ids = new Map<string, string>()
+  for (const [id, shape] of current) {
+    const existing = previous.get(JSON.stringify(shape))
+    // Do not accept ID reuse across islands as identity evidence.
+    if (!existing || baseline.some(contour => contour.id === id && contour !== existing)) throw new Error('重铺改变了已核验的铜岛轮廓或归属。')
+    previous.delete(JSON.stringify(shape))
+    contours.push({ ...existing, id })
+    ids.set(id, existing.id)
+  }
+  return { contours: contours.sort((a, b) => a.id.localeCompare(b.id)), ids }
 }
 
 async function fileBytes(file: string, limit: number) {
@@ -475,23 +514,8 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
     if (integer(row.Layer) === 11) put(actual.polylines, row.PrimitiveId, polyline(row.Layer, row.Net, row.LineWidth, row.path))
   }
   if (saved.poured.size || unsupportedPoured || objects.poured !== undefined) {
-    const parents = new Map<string, unknown>()
-    const definitions = objects.pours as { status?: unknown; value?: unknown } | undefined
-    if (definitions?.status === 'observed' && Array.isArray(definitions.value)) {
-      for (const value of definitions.value) {
-        const parent = record(value)
-        put(parents, parent.PrimitiveId, parent)
-      }
-    }
-    for (const row of rows('poured')) {
-      const parentId = text(row.PourPrimitiveId)
-      const parent = parents.get(parentId) as Row | undefined
-      if (!parent || parent.PourFillMethod !== 'solid' || parent.Layer !== row.Layer || parent.Net !== row.Net ||
-          !materializedPour(row.paths, parentId, row.Layer, row.Net, false, actual.poured)) {
-        if (!unobserved.includes('poured')) unobserved.push('poured')
-      }
-    }
-    if (unsupportedPoured && !unobserved.includes('poured')) unobserved.push('poured')
+    const matched = observedPours(objects.pours, rows('poured'), actual.poured)
+    if ((!matched || unsupportedPoured) && !unobserved.includes('poured')) unobserved.push('poured')
   }
   const vias = rows('vias')
   if (unsupportedVias || vias.some(row => row.ViaType !== 0 || (row.DesignRuleBlindViaName !== '' && row.DesignRuleBlindViaName !== null))) {

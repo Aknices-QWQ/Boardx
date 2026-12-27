@@ -8,7 +8,8 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { createPcbInspectTool } from './pcb-inspect.js'
+import { createPcbInspectTool, readPcbObservation, summarizeDrc } from './pcb-inspect.js'
+import { inspectPcbConnection } from './pcb-connectivity.js'
 
 const target = { projectUuid: 'project', pcbUuid: 'board' }
 
@@ -87,6 +88,25 @@ test('DRC comparisons identify different violations at the same count and keep i
   const incomplete = await run(target, undefined, false, { compareDrcTo: snapshotId })
   assert.match(JSON.stringify(incomplete.details), /"nativeDrc":\{"status":"unknown"/)
   assert.match(JSON.stringify(incomplete.details), /"difference":"unknown"/)
+})
+
+test('repour DRC only reconciles a matching isolated-island finding at the same position', async t => {
+  const { root, run, state } = await fixture(t)
+  const violation = { ruleName: 'Common', errorType: 'No Connection', layerIds: [1], obj1: 'old',
+    obj1Type: 'Copper Region(Filled)', position: { x: 10, y: 20 } }
+  state.drc = { state: 'failed', totalCount: 1, failedItems: 0, violations: [violation] }
+  const read = async () => {
+    const result = await run(target, undefined, false, { checkDrc: true })
+    return readPcbObservation(root, target, (result.details as { snapshotId: string }).snapshotId)
+  }
+  const base = await read()
+  state.drc.violations = [{ ...violation, obj1: 'new' }]
+  const current = await read()
+  const ids = new Map([['new', 'old']])
+  assert.match(JSON.stringify(summarizeDrc(current, base)), /"addedCount":1/)
+  assert.match(JSON.stringify(summarizeDrc(current, base, undefined, ids)), /"addedCount":0,"removedCount":0/)
+  state.drc.violations = [{ ...violation, obj1: 'new', position: { x: 11, y: 20 } }]
+  assert.match(JSON.stringify(summarizeDrc(await read(), base, undefined, ids)), /"addedCount":1/)
 })
 
 test('native connectivity requires supported contacts and a continuous same-net path', async t => {
@@ -189,6 +209,17 @@ test('native connectivity requires supported contacts and a continuous same-net 
   insideDrill = false
   plated = false
   assert.equal((await run()).status, 'unknown')
+  rightLayer = 1
+  const island = { id: 'pour-fill', ownerId: 'pour', net: 'VDD', layer: 1, edgeWidthNm: 50_800,
+    contourNm: [[8, -8], [12, -8], [12, 8], [8, 8]].map(p => p.map(x => x * 25_400)) }
+  const fromPour = (candidate = island) => inspectPcbConnection(target, connection, undefined,
+    async code => new Function('eda', `return (async()=>{${code}})()`)(eda), [], [candidate])
+  const connected = await fromPour()
+  assert.equal(connected.status, 'connected')
+  assert.deepEqual(connected.path?.map(node => node.id), ['l1', 'pour-fill', 'l2'])
+  assert.equal((await fromPour({ ...island, layer: 2 })).status, 'unknown')
+  assert.equal((await fromPour({ ...island, net: 'OTHER' })).status, 'unknown')
+  assert.equal((await fromPour({ ...island, contourNm: island.contourNm.map(([x, y]) => [x!, y! + 20 * 25_400]) })).status, 'unknown')
 })
 
 test('cached PCB pads compare to an independently exported active schematic without switching tabs', async t => {

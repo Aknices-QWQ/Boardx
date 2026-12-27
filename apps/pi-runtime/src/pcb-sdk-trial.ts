@@ -10,9 +10,10 @@ import { pathToFileURL } from 'node:url'
 import { Type } from '@sinclair/typebox'
 import { Value } from '@sinclair/typebox/value'
 import { invokeEasyedaCli, withOfflinePcbTrial } from './easyeda-cli.js'
-import { inspectPcbConnection } from './pcb-connectivity.js'
+import { inspectPcbConnection, rectangularPour } from './pcb-connectivity.js'
 import { inspectEasyedaPcb, readPcbObservation, summarizeDrc, topPolygonTerminals, type PcbInspectTarget } from './pcb-inspect.js'
-import { compareSavedPcb } from './pcb-saved-source.js'
+import { compareSavedPcb, matchRepouredContours, type PouredContour } from './pcb-saved-source.js'
+import { confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
 import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
 
@@ -341,6 +342,26 @@ if (await pcb.save()!==true) throw Error('未收到试验副本保存回执。')
 return true;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 35_000 })
 }
 
+async function repourTrial(target: PcbInspectTarget) {
+  return invokeEasyedaCli<boolean>(`
+const target=${JSON.stringify(target)};
+async function guard(){const doc=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(doc?.uuid!==target.pcbUuid||doc.parentProjectUuid!==target.projectUuid)throw Error('重铺时试验画布已切换。');}
+await guard();
+const rebuilt=await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+await guard();
+return Array.isArray(rebuilt) && rebuilt.length>0;`,
+  { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 95_000 })
+}
+
+async function verifyPouredArtwork(target: PcbInspectTarget, observation: Observation, contours: PouredContour[], signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  const result = confirmPouredCopper(await exportPcbManufacturingArchive(target), contours, true)
+  if (result.islands.length !== contours.length) throw new Error('试验覆铜的制造轮廓、描边或钻孔无法核验。')
+  const repeated = await inspectEasyedaPcb(target, signal)
+  if (unchangedObjects(repeated) !== unchangedObjects(observation)) throw new Error('试验 PCB 在制造导出期间发生变化。')
+  return result
+}
+
 export async function runPcbSdkTrial(workspace: string, sourcePath: string, target: PcbInspectTarget, planId: string, signal?: AbortSignal) {
   signal?.throwIfAborted()
   const plan = await verifyRecordedPlan(await realpath(workspace), target, planId, signal)
@@ -371,6 +392,15 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
         contour.id === island.id && contour.edgeWidthNm === island.edgeWidthNm)))) {
     throw new Error('已核验的覆铜证据与当前保存版不一致，请重新采集。')
   }
+  const pours = pouredCopper?.islands.length ? baseline.pouredContours ?? [] : []
+  if (pours.length) {
+    const verifiedIds = new Set(pouredCopper!.islands.map(island => island.id))
+    if (pours.length !== baseline.checked.poured?.saved || verifiedIds.size !== pours.length ||
+        pours.some(contour => !verifiedIds.has(contour.id) || !rectangularPour(contour)) || !patch.requiredConnections.length ||
+        patch.operations.some(op => op.type !== 'drawTrace' || op.pointsNm.slice(1).some(([x, y], i) => x !== op.pointsNm[i]![0] && y !== op.pointsNm[i]![1]))) {
+      throw new Error('重铺试验要求所有铜岛已制造核验且为矩形、只增水平或垂直走线，并指定连通端点。')
+    }
+  }
   const parent = join(tmpdir(), 'opencode')
   await mkdir(parent, { recursive: true })
   const cloneDir = await realpath(await mkdtemp(join(parent, 'boardx-pcb-trial-')))
@@ -386,7 +416,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
     if (copied.manifestRevision !== baseline.manifestRevision || copied.boardRevision !== baseline.boardRevision) {
       throw new Error('复制前后源工程的保存版本不同，不运行试验。')
     }
-    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, () => { trialWriteAttempted = true }, signal)
+    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, pours, () => { trialWriteAttempted = true }, signal)
     await assertSourceUnchanged()
     const evidence = { planId, candidateId: candidate.candidateId, sourceTarget: target, trialTarget, trialManifest: dest,
       status: 'verified_on_copy', sourceUnchanged: true, trialWriteAttempted, ...checked, readyForWrite: false }
@@ -405,7 +435,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
 }
 
 async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed: Observation, patch: typeof patchSchema.static,
-  vias: ThroughVia[], onWrite: () => void, signal?: AbortSignal) {
+  vias: ThroughVia[], pours: PouredContour[], onWrite: () => void, signal?: AbortSignal) {
   signal?.throwIfAborted()
   const topPolygons = topPolygonTerminals(observed)
   const checked = await withOfflinePcbTrial(dest, trialTarget, async () => {
@@ -422,10 +452,12 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     if (typeof groupId !== 'string' || !groupId) throw new Error('试验未收到有效的原生命令组 ID。')
     // The native mutation may outlive an invoke timeout. Never abandon or resend it.
     const applied = await trialWrite(trialTarget, patch.operations)
+    const repoured = pours.length && !applied.readbackError ? await repourTrial(trialTarget) : false
     let staged
     try {
       if (applied.readbackError) throw new Error(applied.readbackError)
-      staged = await checkStagedTrial(trialTarget, before, applied, patch, topPolygons, signal)
+      if (pours.length && !repoured) throw new Error('未确认原生重铺结果。')
+      staged = await checkStagedTrial(trialTarget, before, applied, patch, topPolygons, pours, signal)
       signal?.throwIfAborted()
     } catch (error) {
       // The mutation returned; no subsequent native write has been sent.
@@ -442,43 +474,58 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     }
     await trialGroup(trialTarget, 'commit', groupId)
     let committedDrc: ReturnType<typeof summarizeDrc>
+    let committedCanvas: Observation | undefined
     const saved = await compareSavedPcb(dest, trialTarget, async () => {
       const canvas = await inspectEasyedaPcb(trialTarget, signal, undefined, true)
       if (unchangedObjects(canvas) !== unchangedObjects(staged.observation)) throw new Error('试验副本提交后状态与核验结果不同。')
-      committedDrc = summarizeDrc(canvas, before)
+      committedCanvas = canvas
+      committedDrc = summarizeDrc(canvas, before, undefined, staged.repour?.ids)
       if (!committedDrc || !('difference' in committedDrc) || committedDrc.difference !== 'no_new_violations') {
         throw new Error(`试验副本提交后 DRC 检查未通过：${JSON.stringify(committedDrc)}`)
       }
       return canvas
-    }, signal, topPolygons.length > 0)
+    }, signal, topPolygons.length > 0, !!staged.repour)
     if (saved.parity !== 'matched' || topPolygons.some(pad => !saved.topPolygonContours?.some(contour => contour.id === pad.id))) {
       throw new Error('试验副本保存版与实际画布不同。')
     }
-    return { applied, saved, groupId, ...staged, drc: committedDrc, trackConstraints, viaConstraints }
+    if (staged.repour && JSON.stringify(saved.pouredContours?.sort((a, b) => a.id.localeCompare(b.id))) !== JSON.stringify(staged.repour.contours)) {
+      throw new Error('试验保存的覆铜与制造核验结果不一致。')
+    }
+    return { applied, saved, groupId, ...staged, committedCanvas, drc: committedDrc, trackConstraints, viaConstraints }
   })
   signal?.throwIfAborted()
   const reopened = await withOfflinePcbTrial(dest, trialTarget, async () => {
-    const canvas = await inspectEasyedaPcb(trialTarget, signal)
+    const canvas = await inspectEasyedaPcb(trialTarget, signal, undefined, !!checked.repour)
     if (unchangedObjects(canvas) !== unchangedObjects(checked.observation)) throw new Error('试验副本重开后原生状态不同。')
     const saved = await compareSavedPcb(dest, trialTarget, async () => canvas, signal)
     if (saved.parity !== 'matched' || saved.sourceRevision !== checked.saved.sourceRevision) throw new Error('试验副本重开后保存版本不同。')
+    const artwork = checked.repour ? await verifyPouredArtwork(trialTarget, canvas, checked.repour.contours, signal) : undefined
+    if (checked.repour) {
+      const replayDrc = summarizeDrc(canvas, checked.committedCanvas)
+      if (!replayDrc || !('removedCount' in replayDrc) || replayDrc.difference !== 'no_new_violations' || replayDrc.removedCount !== 0) {
+        throw new Error('试验副本重开后 DRC 与保存时不同。')
+      }
+    }
     for (const { endpoints, proof } of checked.connections) {
-      const repeated = await inspectPcbConnection(trialTarget, endpoints, signal, undefined, topPolygons)
+      const repeated = await inspectPcbConnection(trialTarget, endpoints, signal, undefined, topPolygons, checked.repour?.contours)
       if (repeated.status !== 'connected' || JSON.stringify(repeated.path) !== JSON.stringify(proof.path)) {
         throw new Error('试验副本重开后未能重现铜路径。')
       }
     }
-    return saved.sourceRevision
+    return { revision: saved.sourceRevision, artwork }
   })
-  return { reopened, applied: checked.applied, saved: checked.saved, drc: checked.drc, connections: checked.connections.map(row => row.proof),
+  return { reopened: reopened.revision, applied: checked.applied, saved: checked.saved, drc: checked.drc, connections: checked.connections.map(row => row.proof),
+    ...(checked.repour ? { repour: { islands: checked.repour.contours, currentToOriginalIds: [...checked.repour.ids],
+      stagedArtwork: checked.repour.artwork, reopenedArtwork: reopened.artwork, rawDrc: checked.repour.rawDrc } } : {}),
     nativeCommandGroup: { groupId: checked.groupId, status: 'committed' }, trackConstraints: checked.trackConstraints,
     viaConstraints: checked.viaConstraints }
 }
 
 async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observation, applied: Awaited<ReturnType<typeof trialWrite>>,
-  patch: typeof patchSchema.static, topPolygons: ReturnType<typeof topPolygonTerminals>, signal?: AbortSignal) {
+  patch: typeof patchSchema.static, topPolygons: ReturnType<typeof topPolygonTerminals>, pours: PouredContour[], signal?: AbortSignal) {
   const after = await inspectEasyedaPcb(trialTarget, signal, undefined, true)
   for (const kind of ['polylines', 'arcs', 'regions', 'fills', 'pours', 'poured'] as const) {
+    if (kind === 'poured' && pours.length) continue
     if (before.objects[kind].status !== 'observed' || JSON.stringify(before.objects[kind]) !== JSON.stringify(after.objects[kind])) {
       throw new Error(`试验不能证明受保护类别 ${kind} 保持不变。`)
     }
@@ -504,6 +551,17 @@ async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observati
         JSON.stringify(kept(original.value)) !== JSON.stringify(kept(rows))) {
       throw new Error(`试验副本有预期外的 ${kind} 变化。`)
     }
+    if (kind === 'lines' && pours.length) {
+      const segments = patch.operations.filter(op => op.type === 'drawTrace').flatMap(op =>
+        op.pointsNm.slice(1).map((end, i) => ({ op, points: [op.pointsNm[i]!, end].map(String).sort() })))
+      const toNm = (value: number) => Math.sign(value) * Math.round(Math.abs(value) * 25_400)
+      if (applied.addedLines.length !== segments.length || segments.some(({ op, points }, i) => {
+        const found = rows.find(line => line.PrimitiveId === applied.addedLines[i])
+        if (!found || found.Layer !== (op.layer === 'Top' ? 1 : 2) || found.Net !== op.net || toNm(found.LineWidth) !== op.widthNm) return true
+        const endpoints = [[found.StartX, found.StartY], [found.EndX, found.EndY]].map(pair => String(pair.map(toNm))).sort()
+        return endpoints[0] !== points[0] || endpoints[1] !== points[1]
+      })) throw new Error('重铺后走线与候选几何不同。')
+    }
   }
   const afterVias = after.objects.vias
   const expectedVias = patch.operations.filter(op => op.type === 'placeThroughVia')
@@ -516,7 +574,10 @@ async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observati
       !exact(row.HoleDiameter, expected.drillNm) || !exact(row.Diameter, expected.diameterNm)
   })) throw new Error('原生通孔的类型、尺寸、位置或网络与试验变更不符。')
   if (JSON.stringify(before.netlist) !== JSON.stringify(after.netlist)) throw new Error('试验副本的 PCB 逻辑网表发生变化。')
-  const drc = summarizeDrc(after, before)
+  const matched = pours.length ? matchRepouredContours(pours, after.objects) : undefined
+  const repour = matched ? { ...matched, artwork: await verifyPouredArtwork(trialTarget, after, matched.contours, signal),
+    rawDrc: summarizeDrc(after, before) } : undefined
+  const drc = summarizeDrc(after, before, undefined, repour?.ids)
   if (!drc || !('difference' in drc) || drc.difference !== 'no_new_violations') throw new Error(`试验副本 DRC 检查未通过：${JSON.stringify(drc)}`)
   const components = after.objects.components
   const endpoints = new Map<string, { partId: string; padNumber: string }>()
@@ -530,7 +591,7 @@ async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observati
   for (const [left, right] of patch.requiredConnections) {
     const a = endpoints.get(left), b = endpoints.get(right)
     if (!a || !b) throw new Error('试验连通端点不能在实际焊盘中唯一定位。')
-    const proof = await inspectPcbConnection(trialTarget, [a, b], signal, undefined, topPolygons)
+    const proof = await inspectPcbConnection(trialTarget, [a, b], signal, undefined, topPolygons, repour?.contours)
     if (proof.status !== 'connected') {
       throw new Error(`试验副本未取得实际铜线连通证据：${JSON.stringify({ endpoints: [a, b], status: proof.status, reasons: proof.reasons })}。`)
     }
@@ -547,7 +608,7 @@ async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observati
     const proof = { unproven, paths: connections.map(connection => connection.proof.path) }
     throw new Error(`试验未证明每个新增通孔都在要求的铜路径上完成跨层连接：${JSON.stringify(proof)}。`)
   }
-  return { drc, connections, observation: after }
+  return { drc, connections, observation: after, repour }
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

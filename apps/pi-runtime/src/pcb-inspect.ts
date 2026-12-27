@@ -243,7 +243,7 @@ async function inspectManufacturingEvidence(target: PcbInspectTarget, signal: Ab
 }
 
 type Violation = { ruleName?: unknown; errorType?: unknown; layerIds?: unknown; obj1?: unknown; obj2?: unknown;
-  obj1Type?: unknown; obj2Type?: unknown; minDistance?: unknown; clearance?: unknown }
+  obj1Type?: unknown; obj2Type?: unknown; minDistance?: unknown; clearance?: unknown; position?: { x?: unknown; y?: unknown } }
 
 function completeDrc(data: NativeBoard) {
   const native = data.nativeDrc
@@ -256,15 +256,19 @@ function completeDrc(data: NativeBoard) {
   return { state: result.state, violations: result.violations as Violation[] }
 }
 
-function drcKey(item: Violation) {
-  const subjects = [[item.obj1 ?? null, item.obj1Type ?? null], [item.obj2 ?? null, item.obj2Type ?? null]]
+function drcKey(item: Violation, confirmedIslands?: ReadonlyMap<string, string>) {
+  const toNm = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
+    ? Math.sign(value) * Math.round(Math.abs(value) * 25_400) : null
+  const position = [toNm(item.position?.x), toNm(item.position?.y)]
+  const island = item.errorType === 'No Connection' && item.obj1Type === 'Copper Region(Filled)' && item.obj2 == null &&
+    typeof item.obj1 === 'string' && !position.includes(null) ? confirmedIslands?.get(item.obj1) : undefined
+  const subjects = [[island ?? item.obj1 ?? null, item.obj1Type ?? null], [item.obj2 ?? null, item.obj2Type ?? null]]
     .map(subject => JSON.stringify(subject)).sort()
-  const lengths = [item.minDistance, item.clearance].map(value => typeof value === 'number' && Number.isFinite(value)
-    ? Math.sign(value) * Math.round(Math.abs(value) * 25_400) : null)
-  return JSON.stringify([item.ruleName, item.errorType, [...item.layerIds as number[]].sort((a, b) => a - b), subjects, lengths])
+  return JSON.stringify([item.ruleName, item.errorType, [...item.layerIds as number[]].sort((a, b) => a - b), subjects,
+    [item.minDistance, item.clearance].map(toNm), ...(island ? [position] : [])])
 }
 
-export function summarizeDrc(data: NativeBoard, baseline?: NativeBoard, baselineId?: string) {
+export function summarizeDrc(data: NativeBoard, baseline?: NativeBoard, baselineId?: string, confirmedIslands?: ReadonlyMap<string, string>) {
   if (data.nativeDrc === undefined) return undefined
   const current = completeDrc(data)
   const result = current ? { status: current.violations.length ? 'violations' : 'clear', violationCount: current.violations.length, nativeState: current.state }
@@ -277,12 +281,13 @@ export function summarizeDrc(data: NativeBoard, baseline?: NativeBoard, baseline
     return { ...result, baselineId, difference: 'unknown' }
   }
   const counts = new Map<string, number>()
+  const originalIslands = confirmedIslands && new Map([...confirmedIslands.values()].map(id => [id, id]))
   for (const violation of prior.violations) {
-    const key = drcKey(violation)
+    const key = drcKey(violation, originalIslands)
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
   const added = current.violations.filter(item => {
-    const key = drcKey(item), count = counts.get(key) ?? 0
+    const key = drcKey(item, confirmedIslands), count = counts.get(key) ?? 0
     if (!count) return true
     counts.set(key, count - 1)
     return false

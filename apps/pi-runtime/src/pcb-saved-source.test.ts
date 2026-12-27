@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { compareSavedPcb } from './pcb-saved-source.js'
+import { compareSavedPcb, matchRepouredContours } from './pcb-saved-source.js'
 
 const line = (type: string, value: unknown, id?: string) => `${JSON.stringify({ type, id })}||${JSON.stringify(value)}`
 const observed = <T>(value: T) => ({ status: 'observed', value })
@@ -166,6 +166,11 @@ test('compares materialized pour islands, independent of ring order and template
   assert.deepEqual(parity.checked.poured, { saved: 1, canvas: 1 })
   assert.equal(parity.pouredContours?.[0]?.edgeWidthNm, 203_200)
   assert.deepEqual(parity.pouredContours?.[0]?.contourNm[0], [2_540_000, -5_080_000])
+  const regenerated = structuredClone(canvas.objects)
+  regenerated.poured.value[0]!.paths[0]!.id = 'regenerated'
+  assert.deepEqual([...matchRepouredContours(parity.pouredContours!, regenerated).ids], [['regenerated', 'island']])
+  regenerated.poured.value[0]!.paths[0]!.path[3] = 19
+  assert.throws(() => matchRepouredContours(parity.pouredContours!, regenerated), /铜岛轮廓或归属/)
   native[3] = 19
   assert.deepEqual((await compare()).differences, [{ category: 'poured', id: 'island', status: 'changed' }])
 })

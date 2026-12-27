@@ -79,6 +79,33 @@ test('does not claim parity when live pad identities cannot be reconciled', asyn
   assert.equal(result.checked.pads, undefined)
 })
 
+test('placement recovery requires a unique pose and matching saved device and footprint identities', async t => {
+  const { projectPath, pcbPath, source, observation } = await fixture(t)
+  const attrs = [line('ATTR', { parentId: 'c1', key: 'Device', value: 'device' }),
+    line('ATTR', { parentId: 'c1', key: 'Footprint', value: 'package' })].join('|\r\n')
+  const saved = `${source}|\r\n${attrs}`
+  await writeFile(pcbPath, saved)
+  const component = Object.assign(observation.objects.components.value[0]!, {
+    Component: { uuid: { name: 'resistor', uuid: 'device' }, libraryUuid: 'project-library' }, Footprint: { uuid: 'package' },
+  })
+  const placement = { deviceUuid: 'device', libraryUuid: 'project-library', x: 30, y: -167.6, layer: 1, rotation: -90 }
+  const comparePlacement = (query = placement) => compareSavedPcb(projectPath, observation.target, async () => observation,
+    undefined, false, false, query)
+  const valid = await comparePlacement()
+  assert.equal(valid.parity, 'matched')
+  assert.equal(valid.placementIdentity?.id, 'c1')
+  assert.equal(valid.placementIdentity?.footprintUuid, 'package')
+  await assert.rejects(comparePlacement({ ...placement, libraryUuid: 'other-library' }), /身份无法/)
+  await assert.rejects(comparePlacement({ ...placement, rotation: 90 }), /没有唯一/)
+  observation.objects.components.value.push({ ...component, PrimitiveId: 'another-at-same-pose', pads: [] })
+  await assert.rejects(comparePlacement(), /没有唯一/)
+  observation.objects.components.value.pop()
+  await writeFile(pcbPath, saved.replace('"value":"device"', '"value":"other-device"'))
+  await assert.rejects(comparePlacement(), /身份无法/)
+  await writeFile(pcbPath, saved.replace('"value":"package"', '"value":"other-footprint"'))
+  await assert.rejects(comparePlacement(), /身份无法/)
+})
+
 test('resolves a plated pad through the saved footprint and detects hole, land and plating changes', async t => {
   const { compare, pcbPath, source, observation } = await fixture(t)
   const footprint = line('PAD', { layerId: 12, num: '1', padType: 'NORMAL', centerX: -100, centerY: 0, padAngle: 0,

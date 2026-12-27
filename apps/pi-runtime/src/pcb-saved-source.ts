@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 
 type Target = { projectUuid: string; pcbUuid: string }
 type Row = Record<string, unknown>
+export type PlacementIdentityTarget = { deviceUuid: string; libraryUuid: string; x: number; y: number; rotation?: number; layer: number }
 export type PouredContour = { id: string; ownerId: string; net: string; layer: number; contourNm: number[][]; edgeWidthNm: number }
 const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'] as const
 const optionalGeometry = new Set<string>(['throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'])
@@ -207,6 +208,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   const board = maps()
   const designators = new Map<string, unknown>()
   const componentFootprints = new Map<string, unknown>()
+  const componentDevices = new Map<string, unknown[]>()
   const componentRows = new Map<string, Row>()
   const footprints = new Map<string, Map<string, unknown>>()
   const padLinks: { id: string; owner: string; number: string; pin: string }[] = []
@@ -257,6 +259,11 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
           const row = body()
           if (row.key === 'Designator' && typeof row.parentId === 'string' && row.parentId) put(designators, row.parentId, text(row.value))
           if (row.key === 'Footprint' && typeof row.parentId === 'string' && row.parentId) put(componentFootprints, row.parentId, text(row.value))
+          if (row.key === 'Device' && typeof row.parentId === 'string' && row.parentId) {
+            const devices = componentDevices.get(row.parentId) ?? []
+            devices.push(row.value)
+            componentDevices.set(row.parentId, devices)
+          }
           break
         }
         case 'PAD_NET': {
@@ -341,7 +348,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
       }
     }
   }
-  return { saved: board, unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours }
+  return { saved: board, unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints }
 }
 
 function observedPours(pours: unknown, poured: Row[], into: Comparable['poured']) {
@@ -435,9 +442,9 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
 }
 
 export async function compareSavedPcb(projectPath: string, target: Target, capture: () => Promise<unknown>, signal?: AbortSignal,
-  checkTopPolygons = false, checkPouredCopper = false) {
+  checkTopPolygons = false, checkPouredCopper = false, placement?: PlacementIdentityTarget) {
   const { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, saved,
-    unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours } =
+    unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints } =
     await readSavedPcbBaseline(projectPath, target, capture, checkTopPolygons, signal)
   const live = record(observation)
   const identity = record(live.target)
@@ -459,7 +466,8 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   const owned = new Map<string, Row>()
   const topPolygonContours: { id: string; contourNm: number[][] }[] = []
   const topOwners = new Set<string>()
-  for (const row of rows('components')) {
+  const components = rows('components')
+  for (const row of components) {
     put(actual.components, row.PrimitiveId, [row.Designator, [integer(row.Layer), nm(row.X), nm(row.Y), angle(row.Rotation)]])
     if (row.Layer === 1 && angle(row.Rotation) % 90_000_000 === 0) topOwners.add(text(row.PrimitiveId))
     if (!Array.isArray(row.pads)) {
@@ -470,6 +478,25 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
       if (pad.ParentComponentPrimitiveId !== row.PrimitiveId || owned.has(text(pad.PrimitiveId))) throw new Error('活动焊盘归属存在歧义。')
       owned.set(text(pad.PrimitiveId), pad)
     }
+  }
+  let placementIdentity
+  if (placement) {
+    const matches = components.filter(row => row.Layer === placement.layer && nm(row.X) === nm(placement.x) &&
+      nm(row.Y) === nm(placement.y) && angle(row.Rotation) === angle(placement.rotation ?? 0))
+    if (matches.length !== 1) throw new Error('请求位置没有唯一可核对的 PCB 器件，保持写入暂停。')
+    const row = matches[0]!
+    const id = text(row.PrimitiveId)
+    const device = record(row.Component), footprint = record(row.Footprint)
+    // In an embedded project library the canvas may return the DeviceName object instead of its UUID string.
+    const deviceUuid = typeof device.uuid === 'string' ? device.uuid : record(device.uuid).uuid
+    const savedDevices = componentDevices.get(id)
+    if (deviceUuid !== placement.deviceUuid || device.libraryUuid !== placement.libraryUuid || savedDevices?.length !== 1 ||
+        savedDevices[0] !== placement.deviceUuid || typeof footprint.uuid !== 'string' || !footprint.uuid || componentFootprints.get(id) !== footprint.uuid) {
+      throw new Error('器件或封装身份无法与保存版及原请求核对，保持写入暂停。')
+    }
+    placementIdentity = { type: 'placeComponent' as const, id, ref: row.Designator === null ? null : text(row.Designator),
+      x: row.X as number, y: row.Y as number, rotation: row.Rotation as number, layer: placement.layer,
+      deviceUuid: placement.deviceUuid, libraryUuid: placement.libraryUuid, footprintUuid: footprint.uuid }
   }
   for (const row of padRows) {
     const pad = owned.get(text(row.PrimitiveId))
@@ -537,6 +564,7 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   }
   signal?.throwIfAborted()
   return { target, pcbName: title, boardName, draftState: live.draftState, sourceRevision, manifestRevision, boardRevision,
+    ...(placementIdentity ? { placementIdentity } : {}),
     ...(checkTopPolygons ? { topPolygonContours } : {}),
     ...(checkPouredCopper ? { pouredContours } : {}),
     parity: differences.length ? 'different' : unobserved.length ? 'unknown' : 'matched',

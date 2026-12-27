@@ -10,7 +10,7 @@ import { Value } from '@sinclair/typebox/value'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { invokeEasyedaCli, withEasyedaPcbFolder } from './easyeda-cli.js'
 import { edaDocumentTabStateScript } from './easyeda-document-state.js'
-import { compareSavedPcb } from './pcb-saved-source.js'
+import { compareSavedPcb, type PlacementIdentityTarget } from './pcb-saved-source.js'
 import { inspectPcbSchematicParity } from './pcb-netlist-parity.js'
 import { inspectPcbConnection } from './pcb-connectivity.js'
 import { confirmPouredCopper, confirmSolidTopPolygons, exportPcbManufacturingArchive,
@@ -57,7 +57,7 @@ const pouredCopperEvidenceSchema = Type.Object({ ...manufacturingRevisions,
     edgeWidthNm: Type.Integer({ minimum: 1, maximum: 1_000_000_000 }) }, { additionalProperties: false }), { maxItems: 256 }),
 }, { additionalProperties: false })
 
-function inspectionScript(target: PcbInspectTarget, checkDrc: boolean) {
+function inspectionScript(target: PcbInspectTarget, checkDrc: boolean, readComponentIdentity: boolean) {
   return `
 ${edaDocumentTabStateScript}
 const target = ${JSON.stringify(target)};
@@ -112,7 +112,7 @@ async function all(kind, mapper) {
 }
 async function observeComponents() {
   const allComponents = identified((await eda.pcb_PrimitiveComponent.getAll()).map(p=>fields(p,
-    'PrimitiveId Designator X Y Rotation Layer PrimitiveLock UniqueId')));
+    'PrimitiveId Designator X Y Rotation Layer PrimitiveLock UniqueId${readComponentIdentity ? ' Component Footprint' : ''}')));
   for (const component of allComponents) {
     await guard();
     try {
@@ -177,21 +177,22 @@ function isObservation(value: unknown): value is Observation {
   return value.status === 'unavailable' && 'reason' in value && typeof value.reason === 'string'
 }
 
-export async function inspectEasyedaPcb(target: PcbInspectTarget, signal?: AbortSignal, invoke = invokeEasyedaCli, checkDrc = false) {
+export async function inspectEasyedaPcb(target: PcbInspectTarget, signal?: AbortSignal, invoke = invokeEasyedaCli, checkDrc = false,
+  readComponentIdentity = false) {
   signal?.throwIfAborted()
-  const data = await invoke<NativeBoard>(inspectionScript(target, checkDrc), { projectUuid: target.projectUuid, documentId: target.pcbUuid },
+  const data = await invoke<NativeBoard>(inspectionScript(target, checkDrc, readComponentIdentity), { projectUuid: target.projectUuid, documentId: target.pcbUuid },
     { verifiesProject: true, uniqueProjectSession: true, timeoutMs: 55_000 })
   signal?.throwIfAborted()
   return checkObservation(data, target)
 }
 
 export async function inspectSavedPcb(target: PcbInspectTarget, signal?: AbortSignal, invoke = invokeEasyedaCli,
-  withFolder = withEasyedaPcbFolder, verifyCanvas?: (data: NativeBoard) => void) {
+  withFolder = withEasyedaPcbFolder, verifyCanvas?: (data: NativeBoard) => void, placement?: PlacementIdentityTarget) {
   return withFolder(target, path => compareSavedPcb(path, target, async () => {
-    const data = await inspectEasyedaPcb(target, signal, invoke)
+    const data = await inspectEasyedaPcb(target, signal, invoke, false, placement !== undefined)
     verifyCanvas?.(data)
     return data
-  }, signal))
+  }, signal, false, false, placement))
 }
 
 function checkObservation(data: NativeBoard, target: PcbInspectTarget) {

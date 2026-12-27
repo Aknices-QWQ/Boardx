@@ -506,6 +506,7 @@ function matchesRouteSegment(row: Record<string, unknown>, route: Route, index: 
 }
 
 type CurrentRecoveryState = { type?: 'moveComponent'; ref: string; x: number; y: number; rotation: number; layer: number } |
+  NonNullable<Awaited<ReturnType<typeof inspectSavedPcb>>['placementIdentity']> |
   { type: 'route'; net: string; layer: number; width: number; matchedCount: number;
     segments: { index: number; start: Route['points'][number]; end: Route['points'][number]; matchingLineId: string | null }[] }
 
@@ -515,8 +516,8 @@ async function inspectLostSessionWrite(row: NonNullable<ReturnType<PcbWriteJourn
   }
   const request: unknown = JSON.parse(row.request)
   if (!Value.Check(requestSchema, request) || request.action !== 'write' ||
-      (request.operation?.type !== 'moveComponent' && request.operation?.type !== 'route')) {
-    throw new Error('人工解除暂仅支持可独立核对的器件移动和直线走线。')
+      (request.operation?.type !== 'moveComponent' && request.operation?.type !== 'route' && request.operation?.type !== 'placeComponent')) {
+    throw new Error('人工解除暂仅支持可独立核对的器件移动、器件放置和直线走线。')
   }
   const operation = request.operation
   const assertClosed = options.assertSessionClosed ?? assertEasyedaSessionClosed
@@ -548,7 +549,7 @@ async function inspectLostSessionWrite(row: NonNullable<ReturnType<PcbWriteJourn
         return { index: index + 1, start: operation.points[index]!, end, matchingLineId }
       })
       current = { type: 'route', net: operation.net, layer: operation.layer, width: operation.width, matchedCount: used.size, segments }
-    } else {
+    } else if (operation.type === 'moveComponent') {
       const parts = data.objects.components
       const matches = parts.status === 'observed' && Array.isArray(parts.value)
         ? parts.value.filter(item => item.PrimitiveId === operation.primitiveId) : []
@@ -560,7 +561,8 @@ async function inspectLostSessionWrite(row: NonNullable<ReturnType<PcbWriteJourn
       current = { ref: part.Designator, x: part.X, y: part.Y, rotation: part.Rotation, layer: part.Layer }
     }
     canvasRevision = createHash('sha256').update(JSON.stringify(data)).digest('hex')
-  })
+  }, operation.type === 'placeComponent' ? operation : undefined)
+  if (operation.type === 'placeComponent') current = saved.placementIdentity
   if (!current || !canvasRevision || !currentSessionId || currentSessionId === row.sessionId || saved.parity !== 'matched' ||
       (saved.draftState !== 'clean' && saved.draftState !== 'unmarked')) {
     throw new Error('保存文件与画布未匹配或存在未确认草稿，保持写入暂停。')
@@ -636,7 +638,8 @@ export function createPcbHistoryTool(journal: PcbWriteJournal, projectUuid: stri
           const { current, saved } = evidence
           const display = current.type === 'route'
             ? `走线 ${current.net.slice(0, 40) || '无网络'} L${current.layer}，当前精确匹配 ${current.matchedCount}/${current.segments.length} 段；未匹配段不会补画`
-            : `${current.ref.slice(0, 40)} 当前 (${current.x}, ${current.y}) mil，层 ${current.layer}，${current.rotation}°`
+            : `${current.type === 'placeComponent' ? `放置匹配 ${(current.ref || current.id).slice(0, 40)} · ` : current.ref.slice(0, 40) + ' '}` +
+              `当前 (${current.x}, ${current.y}) mil，层 ${current.layer}，${current.rotation}°`
           const answer = await recovery.ask!([{ type: 'single', options: [accept, '保持写入暂停'],
             title: `${saved.pcbName.slice(0, 40)}：${display}；保存版匹配（${saved.sourceRevision.slice(0, 12)}）。接受当前状态会解除暂停；原操作不会重发，也不会标为成功。`,
           }], signal)

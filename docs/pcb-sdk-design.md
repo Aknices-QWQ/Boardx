@@ -341,6 +341,8 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 **矩形通孔尺寸区域：**嘉立创底层正交矩形 `BX_Via_Region` 只绑定 `Via Size`，规则 `BX_Regional_Via` 的孔径和外径下限分别为 **18 mil（457200 nm）**、**32 mil（812800 nm）**。原生 DRC 对区域内 15/30 mil 报该规则；区域内 20/36 mil 与区域外 15/30 mil 无尺寸违规，区域外 5/12 mil 命中全板 `viaSize`。产品核对区域身份、层和轮廓，对铜环包围盒可能相交的普通通孔同时检查网络与区域孔径、外径上下限；区域边界相交保守检查。15/30 mil 产品负例返回 `viaSizeViolation`、`trialWriteAttempted: false`，拒绝副本的 5 个文件 SHA-256 与源一致。20/36 mil 正例落盘一枚普通通孔和全部五段计划走线，独立只读重开后保存版与画布匹配，C2.2 → C1.2 的 GND 路径经过该通孔，DRC 43→42、零新增；产品第一次试验因嘉立创命令空间未就绪保留 `trial_incomplete`。该区域不改变线宽、铜间距或孔距绑定。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-via-region-product-evidence.json`。
 
+**通孔尺寸正例的新副本产品回执：**同一计划在维护前已于全新副本 `boardx-pcb-trial-V37gBU` 返回 `verified_on_copy`。回执选中 `BX_Regional_Via`（18/32 mil 下限），原生命令组已提交，保存版和重开版本匹配；C2.2 → C1.2 的 GND 路径经过新增的 20/36 mil 普通通孔，DRC 43→42、零新增。独立文件复算确认 5 段走线和 1 枚通孔匹配计划、5 个文件的 SHA-256 与发布凭证一致。首份 `trial_incomplete` 回执及另外两次写前中止的回执均保留。参见上述证据的 `replay` 条目。
+
 **矩形孔距区域：**嘉立创底层正交矩形 `BX_Hole_Region` 只绑定 `Other Spacing`，且 `BX_Regional_Holes` 相对默认规则只调整 `hole2Hole`，下限 **30 mil（762000 nm）**。原生 DRC 对区内和跨边界的 **20 mil** 孔边距命中区域规则；区内 **39 mil**、区外 **20 mil** 无孔距违规，区外 **10 mil** 命中默认 `otherClearance`（约 11.811 mil）。产品对普通通孔候选检查现有钻孔及同一候选的其他钻孔；两个钻孔及之间的包围盒可能与已核验区域相交时，保守取默认和匹配区域中的最大下限。其他字段或区域轮廓无法核验时拒绝试验。原生证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-hole-region-native.json`。
 
 孔距负例使用已在默认规则下通过的同一候选：普通通孔到 C1 的非镀槽原生边距为 **17.5 mil**，SDK 保守下界 **444499 nm**。`pcb_sdk_run` 返回 `holeSpacingViolation`（`BX_Regional_Holes`、区域及两孔 ID）和 `trialWriteAttempted: false`；拒绝副本的 5 个文件 SHA-256 与源一致。

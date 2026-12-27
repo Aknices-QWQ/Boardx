@@ -62,7 +62,7 @@ Boardx 是基于 Tauri、React、Rust 和 Pi Runtime 的自主硬件设计工作
 
 `REQ-070` 的矩形线宽 10 mil 正例超时后已只读复验：副本重开匹配、铜路径连通、原生 DRC 零新增，保留原 `trial_incomplete` 回执。见 `CHANGE-312`。
 
-`REQ-070` 已定标仅绑定 `Via Size` 的底层矩形区域：15/30 mil 候选写前拒绝，副本 5 文件哈希不变；20/36 mil 副本保存重开后尺寸、铜路径及 DRC 通过独立核对，保留原 `trial_incomplete` 回执。见 `CHANGE-316`。
+`REQ-070` 已验收仅绑定 `Via Size` 的底层矩形区域：15/30 mil 候选写前拒绝，副本 5 文件哈希不变；20/36 mil 正例在新副本返回 `verified_on_copy`，重开后尺寸、跨层铜路径和原生 DRC 通过，5 个文件摘要与发布凭证匹配。首份 `trial_incomplete` 回执保留。见 `CHANGE-316`、`CHANGE-348`。
 
 `REQ-070` 已定标只修改孔距的底层矩形 `Other Spacing` 区域；产品按 30 mil 区域规则写前拒绝 17.5 mil 负例，副本 5 文件哈希不变。正例在新副本返回 `verified_on_copy`，保存重开匹配、跨层铜路径连通、原生 DRC 零新增；首份 `trial_incomplete` 回执保留。见 `CHANGE-333`、`CHANGE-342`。
 

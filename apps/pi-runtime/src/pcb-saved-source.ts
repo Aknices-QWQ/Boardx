@@ -339,12 +339,15 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     for (const [pin, value] of footprint) {
       const pad = record(value)
       if (pad.layerId !== 12 || pad.plated !== false) continue
-      if (component.layerId !== 1 || rotation % 90_000_000 || (pad.hole as Row | undefined)?.holeType !== 'SLOT') {
+      if ((component.layerId !== 1 && component.layerId !== 2) || rotation % 90_000_000 || (pad.hole as Row | undefined)?.holeType !== 'SLOT') {
         unsupportedNpth = true
         continue
       }
-      const [x, y] = placeContour(component, rotation)(nm(pad.centerX) / 25_400, nm(pad.centerY) / 25_400)
-      const geometry = savedNonPlatedHole({ ...pad, centerX: x, centerY: y, padAngle: (angle(pad.padAngle) + rotation) / 1_000_000 })
+      // The saved footprint remains unmirrored. EasyEDA flips its local Y axis before applying the component rotation.
+      const mirror = component.layerId === 2 ? -1 : 1
+      const [x, y] = placeContour(component, rotation)(nm(pad.centerX) / 25_400, mirror * nm(pad.centerY) / 25_400)
+      const geometry = savedNonPlatedHole({ ...pad, centerX: x, centerY: y,
+        padAngle: (rotation + mirror * angle(pad.padAngle)) / 1_000_000, relativeAngle: mirror * angle(pad.relativeAngle) / 1_000_000 })
       const id = owner + pin
       const binding = board.pads.get(id)
       const expected = [owner, text(pad.num), '']
@@ -508,10 +511,14 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   const owned = new Map<string, Row>()
   const topPolygonContours: { id: string; contourNm: number[][] }[] = []
   const topOwners = new Set<string>()
+  const slotOwners = new Set<string>()
   const components = rows('components')
   for (const row of components) {
     put(actual.components, row.PrimitiveId, [row.Designator, [integer(row.Layer), nm(row.X), nm(row.Y), angle(row.Rotation)]])
-    if (row.Layer === 1 && angle(row.Rotation) % 90_000_000 === 0) topOwners.add(text(row.PrimitiveId))
+    if (angle(row.Rotation) % 90_000_000 === 0) {
+      if (row.Layer === 1) topOwners.add(text(row.PrimitiveId))
+      if (row.Layer === 1 || row.Layer === 2) slotOwners.add(text(row.PrimitiveId))
+    }
     if (!Array.isArray(row.pads)) {
       if (!unobserved.includes('pads')) unobserved.push('pads')
       continue
@@ -557,7 +564,7 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
     put(actual.pads, row.PrimitiveId, [pad.ParentComponentPrimitiveId, text(row.PadNumber), net(row.Net)])
     if ([pad, row].some(item => item.Layer === 12 && item.Metallization === false) || saved.nonPlatedHoles.has(text(row.PrimitiveId))) {
       const owner = text(pad.ParentComponentPrimitiveId)
-      const local = topOwners.has(owner) ? canvasNonPlatedHole(pad, owner) : undefined
+      const local = slotOwners.has(owner) ? canvasNonPlatedHole(pad, owner) : undefined
       const global = row.ParentComponentPrimitiveId === null || row.ParentComponentPrimitiveId === owner ? canvasNonPlatedHole(row, owner) : undefined
       if (local && JSON.stringify(local) === JSON.stringify(global)) put(actual.nonPlatedHoles, row.PrimitiveId, local)
       else if (!saved.nonPlatedHoles.has(text(row.PrimitiveId)) && !unobserved.includes('nonPlatedHoles')) unobserved.push('nonPlatedHoles')

@@ -223,6 +223,16 @@ test('reconciles a footprint NPTH slot through the saved owner and both canvas p
   global.ParentComponentPrimitiveId = null
   await writeFile(pcbPath, saved.replace(link, ''))
   assert.ok((await compare()).unobserved.includes('nonPlatedHoles'))
+
+  await writeFile(pcbPath, saved.replace('"layerId":1,"x":30', '"layerId":2,"x":30'))
+  observation.objects.components.value[0]!.Layer = 2
+  assert.equal((await compare()).parity, 'different') // The old top-side center must not match the flipped footprint.
+  Object.assign(owned, { X: 10, HoleRotation: 180 })
+  Object.assign(global, { X: 10, HoleRotation: 180 })
+  const flipped = await compare()
+  assert.equal(flipped.parity, 'matched')
+  assert.deepEqual(flipped.nonPlatedSlots, [{ id: 'c1slot', ownerId: 'c1', startNm: [254_000, -4_511_040],
+    endNm: [254_000, -3_495_040], widthNm: 508_000 }])
 })
 
 test('compares materialized pour islands, independent of ring order and template outline', async t => {

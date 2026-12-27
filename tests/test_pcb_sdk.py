@@ -429,6 +429,33 @@ class PouredCopperTests(unittest.TestCase):
 
 
 class NonPlatedHoleProjectionTests(unittest.TestCase):
+    def test_bottom_npth_slot_preserves_owner_without_projecting_bottom_copper(self):
+        data = native_fixture()
+        component = data['objects']['components']['value'][0]
+        component['Layer'] = 2
+        owner = component['PrimitiveId']
+        slot = {'PrimitiveId': 'slot', 'ParentComponentPrimitiveId': owner, 'PadNumber': 'MS', 'Net': '', 'Layer': 12,
+                'Hole': ['SLOT', 20, 60], 'Pad': ['ELLIPSE', 7, 7], 'SpecialPad': [], 'Metallization': False,
+                'X': 200, 'Y': 110, 'Rotation': 90, 'HoleRotation': 180, 'HoleOffsetX': 0, 'HoleOffsetY': 0, 'PrimitiveLock': False}
+        component['pads'].append(slot)
+        global_pad = {**slot, 'ParentComponentPrimitiveId': None}
+        data['objects']['pads'] = {'status': 'observed', 'value': [global_pad]}
+        projected = project_observation(data)
+        self.assertEqual(projected.non_plated_holes, (NonPlatedHole('slot', Stroke(point(mil(200), mil(90)),
+                                                                                 point(mil(200), mil(130)), mil(20)), owner_id=owner),))
+        part, = projected.parts
+        self.assertEqual((part.id, part.side, part.locked, part.pads), (owner, 'bottom', True, ()))
+        previous = project_observation(data, include_bottom_npth=False)
+        request = {'target': projected.target.to_dict(), 'snapshotKind': 'easyeda-observation', 'snapshot': data,
+                   'scope': {'id': 'slot', 'areaNm': [[0, 0], [10000000, 0], [10000000, 7000000], [0, 7000000]],
+                             'movableParts': [], 'nets': ['VDD'], 'layers': ['Top', 'Bottom']}}
+        replayed, outdated = _board(request, replay_snapshot_id=previous.id)
+        self.assertEqual(replayed.snapshot, previous)
+        self.assertTrue(outdated)
+        global_pad['X'] = 199
+        self.assertEqual(project_observation(data).non_plated_holes, ())
+        self.assertEqual(project_observation(data).parts, ())
+
     def test_footprint_slot_uses_both_observations_and_keeps_ownership(self):
         data = native_fixture()
         component = data['objects']['components']['value'][0]

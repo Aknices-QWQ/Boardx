@@ -483,7 +483,7 @@ function modelDefinition(model: DiscoveredModel, api: CompatibleApi) {
     input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     reasoning: false,
-    contextWindow: 128000,
+    contextWindow: model.id === 'gpt-6.2-sol' ? 500_000 : 128_000,
     maxTokens: 8192,
   }
 }

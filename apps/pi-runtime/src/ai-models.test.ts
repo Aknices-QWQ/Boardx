@@ -13,8 +13,10 @@ import {
   getModelSettings,
   matchDesignModelCandidate,
   removeManagedProvider,
+  resolveActiveModel,
   resolveDesignModel,
   saveManagedProvider,
+  setActiveModel,
   setDesignModelPools,
   setModelProxySettings,
   type ManagedProvider,
@@ -80,6 +82,32 @@ test('explicit design model assignment resolves against the provider configurato
   })
   assert.equal(findConfiguredDesignModel({ providerId: 'missing', modelId: 'custom-fast-v2' }, providers), undefined)
   assert.equal(findConfiguredDesignModel({ providerId: 'provider-a', modelId: 'removed-model' }, providers), undefined)
+})
+
+test('GPT-6.2 Sol resolves with a 500,000-token window through managed and legacy configuration', async () => {
+  await withIsolatedConfig(async () => {
+    const sol = 'gpt-6.2-sol'
+    process.env.PI_API_BASE_URL = 'https://legacy.test/v1'
+    process.env.PI_API_KEY = 'sk-legacy'
+    process.env.PI_MODEL_ID = sol
+    assert.equal((await resolveActiveModel())?.model.contextWindow, 500_000)
+
+    const saved = await saveManagedProvider({
+      name: 'Managed', baseUrl: 'https://managed.test/v1', api: 'openai-responses', apiKey: 'sk-managed',
+      models: [{ id: sol, name: 'GPT-6.2 Sol' }, { id: 'other-model', name: 'Other Model' }],
+      activeModelId: sol,
+    })
+    const providerId = saved.providers[0].id
+    const active = await resolveActiveModel()
+    assert.equal(active?.model.provider, providerId)
+    assert.equal(active?.model.contextWindow, 500_000)
+    assert.equal(active?.model.maxTokens, 8192)
+    await setDesignModelPools({ quality: { providerId, modelId: sol } })
+    assert.equal((await resolveDesignModel('quality')).model.contextWindow, 500_000)
+
+    await setActiveModel(providerId, 'other-model')
+    assert.equal((await resolveActiveModel())?.model.contextWindow, 128_000)
+  })
 })
 
 test('multiple providers persist across reads and fast/quality resolve to separate provider endpoints and protocols', async () => {

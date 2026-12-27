@@ -8,7 +8,7 @@ Boardx 是基于 Tauri、React、Rust 和 Pi Runtime 的自主硬件设计工作
 
 `REQ-076` 已完成：不修改 `AGENTS.md`，通过 `scripts/daily-github-push.ps1` 和 Windows 计划任务 `Boardx-DailyGitHubPush` 每日 23:30 检查并推送本地 `main` 到 GitHub `origin/main`；仅推送已提交内容，使用系统代理，不强制推送，失败写入 `.boardx/daily-github-push.log`。见 `DEC-047`、`CHANGE-261`。
 
-`REQ-075` 已完成：Boardx 第一方代码采用 AGPL-3.0-only 和 AGPL §7(b)、§7(c) 来源署名及衍生版本标识条款，Tauri 构建包含两份许可文件。随包的 `schematic` 上游不适用此授权，其再分发权限待确认。见 `DEC-046`、`CHANGE-261`。
+`REQ-075` 已完成：Boardx 第一方代码和自有 `schematic` SDK 随附副本采用 AGPL-3.0-only 及第 7 条来源署名和衍生版本标识条款，Tauri 构建包含两份许可文件。见 `DEC-046`、`CHANGE-263`。
 
 `REQ-074` 聊天页整合导航、可搜索会话侧栏、连续工具摘要与输入区已完成，生产构建、4 项测试及 Edge 400/520/1440px 隔离交互验证通过。前端依赖与重构拆分提交，真实桌面端与嘉立创 EDA 联动尚未验证。见 `DEC-044`、`CHANGE-255`、`CHANGE-256`。
 

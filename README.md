@@ -77,3 +77,5 @@ The platform presets open persistent WebView2 windows for user sign-in. Taobao a
 ## License
 
 Boardx first-party source code is licensed under the [GNU Affero General Public License v3.0 only](LICENSE), with the [source-attribution and modified-version terms](LICENSE-ADDITIONAL.md) under section 7. Third-party components and separately licensed subprojects retain their own licenses, including the [Apache-2.0 EasyEDA extension](apps/easyeda-l2-extension/LICENSE) and [bundled ngspice components](src-tauri/resources/ngspice/THIRD-PARTY-NOTICES.md).
+
+The copy of the [Schematic SDK bundled with Boardx](src-tauri/resources/python/Lib/site-packages/schematic/UPSTREAM.md) is covered by the same Boardx license and additional terms.

@@ -1,9 +1,9 @@
 # Boardx additional terms under AGPL-3.0 section 7
 
 These additional terms apply only to Boardx first-party source code that is
-identified as covered by the repository's root `LICENSE`. They do not relicense
-third-party components, separately licensed subprojects, bundled third-party
-software, or other material carrying its own license or notice.
+identified as covered by the repository's root `LICENSE`, including the bundled
+`schematic` SDK authored by Aknices-QWQ. They do not relicense third-party
+components, separately licensed subprojects, or bundled third-party software.
 
 When conveying covered material or a modified version of it, preserve the
 existing Boardx copyright, license, and source-attribution notices. If you

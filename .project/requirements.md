@@ -1315,9 +1315,10 @@
   - 根 README 指向两份许可证文件，并说明第三方组件须遵循其自身许可证。
   - 许可证应用不改变程序行为；检查文件覆盖、许可证正文完整性、README 链接和 `git diff --check`。
 - 确认依据：用户于 2026-12-27 同意采用 AGPL-3.0-only 与来源保护条款，并明确要求修改、应用许可证。
-- 实施结果：根 `LICENSE` 和 `LICENSE-ADDITIONAL.md`、README、适用源码及包元数据一致；Tauri 资源配置包含两份许可文件。`schematic` 上游包不适用 Boardx 授权；正式发布前须确认其再分发权限。
+- 实施结果：根 `LICENSE` 和 `LICENSE-ADDITIONAL.md`、README、适用源码及包元数据一致；Tauri 资源配置包含两份许可文件。用户确认 `schematic` SDK 为本人编写，随 Boardx 分发的副本适用同一许可与附加条款，并保留原项目署名和来源版本。
 - 验证：官方正文逐字节对照、152 个源码文件除新增许可声明外内容不变、清单与资源路径核对通过；前端构建、Pi Runtime 类型检查、7 项聊天测试、Tauri 离线 `cargo check` 通过，Tauri 构建输出包含两份许可文件。
-- 关联记录：`DEC-046`、`CHANGE-260`、`CHANGE-261`。
+- 补充验证：SDK 的 15 个源文件仅增加许可声明；许可链接、Python 语法和 EDA 脚本语法通过，Pi Runtime SDK 定向测试 2/2、Tauri 离线 `cargo check` 通过。
+- 关联记录：`DEC-046`、`CHANGE-260`、`CHANGE-261`、`CHANGE-263`。
 
 ## REQ-076：每日定时上传最新本地提交到 GitHub
 

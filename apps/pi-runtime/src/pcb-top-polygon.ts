@@ -6,7 +6,7 @@ import { inflateRawSync } from 'node:zlib'
 import { digest } from './design-store.js'
 import { invokeEasyedaCli } from './easyeda-cli.js'
 import type { PcbInspectTarget } from './pcb-inspect.js'
-import type { BottomSmdPad, NonPlatedSlot, PouredContour } from './pcb-saved-source.js'
+import type { BottomSmdPad, FootprintTrack, NonPlatedSlot, PouredContour } from './pcb-saved-source.js'
 
 const maxArchive = 2 * 1024 * 1024
 // A flash origin and its macro vertices are each quantized on the 10 nm export grid.
@@ -128,11 +128,12 @@ export function confirmNonPlatedSlots(archive: Buffer, slots: NonPlatedSlot[]) {
 }
 
 function copperEvidence(source: string) {
-  type Aperture = { polygon?: Point[]; flash?: { shape: 'R' | 'O'; sizeNm: Point }; rx: number; ry: number }
+  type Aperture = { polygon?: Point[]; flash?: { shape: 'R' | 'O'; sizeNm: Point }; circleNm?: number; rx: number; ry: number }
   const macros = new Map<string, Point[]>()
   const apertures = new Map<string, Aperture>()
   const flashes: Point[][] = [], bounds: Box[] = []
   const smdFlashes: { centerNm: Point; sizeNm: Point; shape: 'R' | 'O' }[] = []
+  const tracks: { pointsNm: Point[]; widthNm: number }[] = []
   let selected: Aperture | undefined
   let format = false, metric = false, last: Point | undefined
   const lines = source.trim().split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('G04'))
@@ -161,6 +162,7 @@ function copperEvidence(source: string) {
       if (/^[CRO]$/.test(aperture[2]!) && (aperture[2] === 'C' ? !aperture[4] : !!aperture[4]) &&
           [width, height].every(size => Number.isFinite(size) && size > 0)) {
         apertures.set(aperture[1]!, { rx: Math.ceil(width * 500_000), ry: Math.ceil(height * 500_000),
+          ...(aperture[2] === 'C' ? { circleNm: roundNm(aperture[3]!) } : {}),
           ...(aperture[2] === 'R' || aperture[2] === 'O' ? { flash: { shape: aperture[2], sizeNm: [roundNm(aperture[3]!), roundNm(aperture[4]!)] } } : {}) }); continue
       }
     }
@@ -177,12 +179,36 @@ function copperEvidence(source: string) {
       bounds.push(box([point], selected.rx + exportToleranceNm, selected.ry + exportToleranceNm))
     } else if (move[3] === '1') {
       if (!last || selected.polygon) throw new Error('制造铜层线段无法核验。')
+      if (selected.circleNm) tracks.push({ pointsNm: [last, point], widthNm: selected.circleNm })
       bounds.push(box([last, point], selected.rx + exportToleranceNm, selected.ry + exportToleranceNm))
     }
     last = point
   }
   if (!metric) throw new Error('制造铜层单位或精度不受支持。')
-  return { flashes, bounds, smdFlashes }
+  return { flashes, bounds, smdFlashes, tracks }
+}
+
+export function confirmFootprintTracks(archive: Buffer, tracks: FootprintTrack[]) {
+  const layers = unzipEvidence(archive)
+  const drills = [...drillBounds(layers[2]!, 'PLATED'), ...drillBounds(layers[3]!, 'NON_PLATED')]
+  const close = (a: Point, b: Point) => a.every((coordinate, i) => Math.abs(coordinate - b[i]!) <= exportToleranceNm)
+  for (const layer of [1, 2]) {
+    const expected = tracks.filter(track => track.layer === layer)
+    if (!expected.length) continue
+    const artwork = copperEvidence(layers[layer - 1]!).tracks
+    const used = new Set<number>()
+    for (const track of expected) {
+      const [a, b] = track.pointsNm as [Point, Point]
+      const hits = artwork.flatMap(({ pointsNm: [u, v], widthNm }, i) => Math.abs(widthNm - track.widthNm) <= exportToleranceNm &&
+        (close(a, u!) && close(b, v!) || close(a, v!) && close(b, u!)) ? [i] : [])
+      if (hits.length !== 1 || used.has(hits[0]!) || drills.some(drill =>
+        touches(drill, box(track.pointsNm, track.widthNm / 2 + exportToleranceNm)))) {
+        throw new Error(`制造包无法核验封装铜线：${track.id}。`)
+      }
+      used.add(hits[0]!)
+    }
+  }
+  return { exportDigest: digest(archive), tracks }
 }
 
 export function confirmBottomSmdPads<T extends BottomSmdPad>(archive: Buffer, pads: T[]) {

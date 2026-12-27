@@ -14,6 +14,8 @@ export type NonPlatedSlot = { id: string; startNm: number[]; endNm: number[]; wi
 export type BottomRectPad = { id: string; ownerId: string; net: string; centerNm: number[]; sizeNm: number[] }
 export type BottomOvalPad = BottomRectPad & { kind: 'oval' }
 export type BottomSmdPad = BottomRectPad | BottomOvalPad
+export type FootprintTrack = { id: string; ownerId: string; footprintUuid: string; localId: string;
+  layer: 1 | 2; net: string; widthNm: number; pointsNm: [number[], number[]] }
 type SlotRecord = Omit<NonPlatedSlot, 'id'> & { number: string; landNm: number; locked: boolean }
 const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'] as const
 const optionalGeometry = new Set<string>(['throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'])
@@ -240,7 +242,10 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   const componentDevices = new Map<string, unknown[]>()
   const componentRows = new Map<string, Row>()
   const footprints = new Map<string, Map<string, unknown>>()
-  const padLinks: { id: string; owner: string; number: string; pin: string }[] = []
+  const footprintLines = new Map<string, Map<string, unknown>>()
+  const footprintsWithUnsupportedCopper = new Set<string>()
+  const embeddedTracks: FootprintTrack[] = []
+  const padLinks: { id: string; owner: string; number: string; pin: string; emptyRecord: boolean }[] = []
   const solidTopPolygons = new Map<string, number[][]>()
   const bottomRectPads: BottomRectPad[] = []
   const bottomOvalPads: BottomOvalPad[] = []
@@ -250,6 +255,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   let metaFound = false
   let inBoard = false
   let footprint: Map<string, unknown> | undefined
+  let footprintUuid: string | undefined
   let unsupportedVias = false
   let unsupportedNpth = false
   const lines = source.trimEnd().split(/\r?\n/)
@@ -263,15 +269,27 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     if (header.type === 'DOCHEAD') {
       const doc = body()
       footprint = undefined
+      footprintUuid = undefined
       if (doc.docType === 'FOOTPRINT') {
         footprint = new Map()
         put(footprints, doc.uuid, footprint)
+        footprintUuid = text(doc.uuid)
       }
       inBoard = doc.docType === 'PCB' && doc.uuid === pcbUuid
       if (inBoard && docFound) throw new Error('保存版包含重复的目标 PCB 文档。')
       docFound ||= inBoard
     } else if (footprint && header.type === 'PAD') {
       put(footprint, header.id, body())
+    } else if (footprintUuid && header.type === 'LINE') {
+      const line = body()
+      if (line.layerId === 1 || line.layerId === 2) {
+        const lines = footprintLines.get(footprintUuid) ?? new Map<string, unknown>()
+        put(lines, header.id, line)
+        footprintLines.set(footprintUuid, lines)
+      }
+    } else if (footprintUuid && ['FILL', 'POLY', 'ARC', 'REGION', 'POUR', 'VIA'].includes(text(header.type))) {
+      const { layerId } = body()
+      if (layerId === 1 || layerId === 2 || header.type === 'VIA') footprintsWithUnsupportedCopper.add(footprintUuid)
     } else if (inBoard) {
       switch (header.type) {
         case 'META': {
@@ -301,8 +319,10 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
           const [kind, owner, number, pad] = JSON.parse(text(header.id)) as unknown[]
           if (kind !== 'PAD_NET' || !text(owner) || !text(pad)) throw new Error('保存版焊盘归属无法核验。')
           const id = `${text(owner)}${text(pad)}`
-          put(board.pads, id, [owner, text(number), net(body().padNet)])
-          padLinks.push({ id, owner: text(owner), number: text(number), pin: text(pad) })
+          // A native save may drop the body of an empty mounting-slot binding, while retaining its identity.
+          const emptyRecord = line.slice(sep) === '|||'
+          put(board.pads, id, [owner, text(number), emptyRecord ? '' : net(body().padNet)])
+          padLinks.push({ id, owner: text(owner), number: text(number), pin: text(pad), emptyRecord })
           break
         }
         case 'PAD': {
@@ -346,9 +366,27 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   if (!docFound || !metaFound) throw new Error('保存文件缺少目标 PCB 文档或板归属。')
   for (const [owner, component] of componentRows) {
     const footprintId = componentFootprints.get(owner)
-    const footprint = typeof footprintId === 'string' ? footprints.get(footprintId) : undefined
+    if (typeof footprintId !== 'string') continue
+    const footprint = footprints.get(footprintId)
     if (!footprint) continue
     const rotation = angle(component.angle)
+    for (const [localId, value] of footprintLines.get(footprintId) ?? []) {
+      const line = record(value)
+      if ((component.layerId !== 1 && component.layerId !== 2) || rotation % 90_000_000 ||
+          typeof line.netName !== 'string' || !line.netName || nm(line.width) <= 0) {
+        throw new Error('保存版封装铜线的层、网络或变换无法核验。')
+      }
+      const side = component.layerId === 2 ? -1 : 1
+      const transform = placeContour(component, rotation)
+      const a = transform(nm(line.startX) / 25_400, side * nm(line.startY) / 25_400)
+      const b = transform(nm(line.endX) / 25_400, side * nm(line.endY) / 25_400)
+      if ((a[0] === b[0]) === (a[1] === b[1])) throw new Error('暂只核对非零水平或垂直封装铜线。')
+      const layer = (side === 1 ? line.layerId : 3 - (line.layerId as number)) as 1 | 2
+      const id = owner + localId
+      put(board.lines, id, trace(layer, line.netName, line.width, a[0], a[1], b[0], b[1]))
+      embeddedTracks.push({ id, ownerId: owner, footprintUuid: footprintId, localId, layer, net: line.netName,
+        widthNm: nm(line.width), pointsNm: [a.map(nm), b.map(nm)] })
+    }
     for (const [pin, value] of footprint) {
       const pad = record(value)
       if (pad.layerId !== 12 || pad.plated !== false) continue
@@ -371,7 +409,8 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
       put(board.nonPlatedHoles, id, { ...geometry, ownerId: owner })
     }
   }
-  for (const { id, owner, number, pin } of padLinks) {
+  for (const { id, owner, number, pin, emptyRecord } of padLinks) {
+    if (emptyRecord && !board.nonPlatedHoles.has(id)) throw new Error('保存版仅允许已核验封装非镀槽孔的空网络记录。')
     const footprintId = componentFootprints.get(owner)
     const pose = board.components.get(owner) as number[] | undefined
     const pad = typeof footprintId === 'string' ? footprints.get(footprintId)?.get(pin) as Row | undefined : undefined
@@ -417,7 +456,8 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     }
   }
   return { saved: board, unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints,
-    bottomRectPads, bottomOvalPads }
+    bottomRectPads, bottomOvalPads, embeddedTracks: embeddedTracks.sort((a, b) => a.id.localeCompare(b.id)),
+    unsupportedFootprintCopper: [...componentFootprints.values()].some(id => typeof id === 'string' && footprintsWithUnsupportedCopper.has(id)) }
 }
 
 function observedPours(pours: unknown, poured: Row[], into: Comparable['poured']) {
@@ -513,7 +553,8 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
 export async function compareSavedPcb(projectPath: string, target: Target, capture: () => Promise<unknown>, signal?: AbortSignal,
   checkTopPolygons = false, checkPouredCopper = false, placement?: PlacementIdentityTarget) {
   const { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, saved,
-    unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints, bottomRectPads, bottomOvalPads } =
+    unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints,
+    bottomRectPads, bottomOvalPads, embeddedTracks, unsupportedFootprintCopper } =
     await readSavedPcbBaseline(projectPath, target, capture, checkTopPolygons, signal)
   const live = record(observation)
   const identity = record(live.target)
@@ -536,9 +577,11 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   const topPolygonContours: { id: string; contourNm: number[][] }[] = []
   const topOwners = new Set<string>()
   const slotOwners = new Set<string>()
+  const liveFootprintIds = new Map<unknown, unknown>()
   const components = rows('components')
   for (const row of components) {
     put(actual.components, row.PrimitiveId, [row.Designator, [integer(row.Layer), nm(row.X), nm(row.Y), angle(row.Rotation)]])
+    if (Object.hasOwn(row, 'Footprint')) liveFootprintIds.set(row.PrimitiveId, (row.Footprint as Row | undefined)?.uuid)
     if (angle(row.Rotation) % 90_000_000 === 0) {
       if (row.Layer === 1) topOwners.add(text(row.PrimitiveId))
       if (row.Layer === 1 || row.Layer === 2) slotOwners.add(text(row.PrimitiveId))
@@ -672,11 +715,19 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   for (const pad of [...bottomRectPads, ...bottomOvalPads]) if (!checkedBottom.has(pad)) {
     differences.push({ category: 'pads', id: pad.id, status: 'changed' })
   }
+  const footprintMatches = (track: FootprintTrack) => !liveFootprintIds.has(track.ownerId) || liveFootprintIds.get(track.ownerId) === track.footprintUuid
+  const checkedTracks = embeddedTracks.filter(track => footprintMatches(track) &&
+    actual.lines.has(track.id) && JSON.stringify(actual.lines.get(track.id)) === JSON.stringify(saved.lines.get(track.id)))
+  for (const ownerId of new Set(embeddedTracks.filter(track => !footprintMatches(track)).map(track => track.ownerId))) {
+    differences.push({ category: 'components', id: ownerId, status: 'changed' })
+  }
   signal?.throwIfAborted()
   return { target, pcbName: title, boardName, draftState: live.draftState, sourceRevision, manifestRevision, boardRevision,
     ...(nonPlatedSlots.length ? { nonPlatedSlots } : {}),
     ...(bottomRectPads.length ? { bottomRectPads: checkedBottomRects } : {}),
     ...(bottomOvalPads.length ? { bottomOvalPads: checkedBottomOvals } : {}),
+    ...(embeddedTracks.length ? { embeddedTracks: checkedTracks } : {}),
+    ...(unsupportedFootprintCopper ? { unsupportedFootprintCopper: true } : {}),
     ...(placementIdentity ? { placementIdentity } : {}),
     ...(checkTopPolygons ? { topPolygonContours } : {}),
     ...(checkPouredCopper ? { pouredContours } : {}),

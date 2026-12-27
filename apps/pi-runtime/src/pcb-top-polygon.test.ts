@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { deflateRawSync } from 'node:zlib'
-import { confirmBottomSmdPads, confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons } from './pcb-top-polygon.js'
+import { confirmBottomSmdPads, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons } from './pcb-top-polygon.js'
+import type { FootprintTrack } from './pcb-saved-source.js'
 
 function archive(files: Record<string, string>) {
   const local = [], directory = []
@@ -92,4 +93,16 @@ test('bottom SMD copper requires an exact unique rectangular flash on the correc
   const oval = { ...pad, kind: 'oval' as const }
   assert.deepEqual(confirmBottomSmdPads(evidence('', flash.replace('11R', '11O')), [oval]).pads, [oval])
   assert.throws(() => confirmBottomSmdPads(evidence('', flash), [oval]), /椭圆焊盘/)
+})
+
+test('footprint copper requires a unique round stroke on the correct layer without a drill', () => {
+  const track: FootprintTrack = { id: 'c1edge', ownerId: 'c1', footprintUuid: 'library', localId: 'edge', net: 'GND', layer: 2,
+    widthNm: 381_000, pointsNm: [[1_000_000, 2_000_000], [2_000_000, 2_000_000]] }
+  const draw = 'G01X200000Y200000D02*\nG01X100000Y200000D01*\n'
+  const stroke = '%ADD17C,0.381*%\nG54D17*\n' + draw
+  assert.deepEqual(confirmFootprintTracks(evidence('', stroke), [track]).tracks, [track])
+  assert.throws(() => confirmFootprintTracks(evidence(stroke, ''), [track]), /封装铜线/)
+  assert.throws(() => confirmFootprintTracks(evidence('', stroke.replace('17C,0.381', '17R,0.381X0.381')), [track]), /封装铜线/)
+  assert.throws(() => confirmFootprintTracks(evidence('', stroke + draw), [track]), /封装铜线/)
+  assert.throws(() => confirmFootprintTracks(evidence('', stroke, 'X1.5Y2.0\n'), [track]), /封装铜线/)
 })

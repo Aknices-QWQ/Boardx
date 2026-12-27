@@ -218,6 +218,13 @@ test('reconciles a footprint NPTH slot through the saved owner and both canvas p
   assert.equal(matched.parity, 'matched')
   assert.deepEqual(matched.nonPlatedSlots, [{ id: 'c1slot', ownerId: 'c1', startNm: [1_270_000, -4_511_040],
     endNm: [1_270_000, -3_495_040], widthNm: 508_000 }])
+  const empty = saved.replace(link, link.replace('{"padNet":""}', '|'))
+  await writeFile(pcbPath, empty)
+  assert.deepEqual(await compare().then(({ parity, nonPlatedSlots }) => ({ parity, nonPlatedSlots })),
+    { parity: 'matched', nonPlatedSlots: matched.nonPlatedSlots })
+  await writeFile(pcbPath, empty.replace('{"padNet":"GND"}', ''))
+  await assert.rejects(compare(), /仅允许已核验封装非镀槽孔/)
+  await writeFile(pcbPath, saved)
   Object.assign(global, { ParentComponentPrimitiveId: 'another-part' })
   assert.equal((await compare()).parity, 'different')
   global.ParentComponentPrimitiveId = null
@@ -355,6 +362,32 @@ test('solid top polygon contours require zero saved drill and matching canvas po
   await writeFile(pcbPath, saved)
   Object.assign(global, { Layer: 2 })
   assert.deepEqual((await inspect()).topPolygonContours, [])
+})
+
+test('checks a flipped footprint track against the instance footprint, layer, network and endpoints', async t => {
+  const { compare, pcbPath, source, observation } = await fixture(t)
+  const local = line('LINE', { layerId: 1, netName: 'GND', width: 15, startX: 27.5, startY: -55, endX: 27.5, endY: -15 }, 'edge')
+  const link = line('ATTR', { parentId: 'c1', key: 'Footprint', value: 'library' })
+  const saved = source.replace(line('COMPONENT', { x: 900 }, 'c1'), local).replace(
+    line('COMPONENT', { layerId: 1, x: 30, y: -167.6, angle: -90 }, 'c1'),
+    `${link}|\r\n${line('COMPONENT', { layerId: 2, x: 870, y: -140, angle: 90 }, 'c1')}`)
+  await writeFile(pcbPath, saved)
+  const owner = observation.objects.components.value[0]!
+  Object.assign(owner, { Layer: 2, X: 870, Y: -140, Rotation: 90, Footprint: { uuid: 'library' } })
+  const edge = { PrimitiveId: 'c1edge', Layer: 2, Net: 'GND', LineWidth: 15, StartX: 855, StartY: -112.5, EndX: 815, EndY: -112.5 }
+  observation.objects.lines.value.push(edge)
+  const proof = await compare()
+  assert.equal(proof.parity, 'matched')
+  assert.deepEqual(proof.embeddedTracks, [{ id: 'c1edge', ownerId: 'c1', footprintUuid: 'library', localId: 'edge', layer: 2,
+    net: 'GND', widthNm: 381_000, pointsNm: [[20_701_000, -2_857_500], [21_717_000, -2_857_500]] }])
+  edge.Net = '+3V3'
+  assert.deepEqual((await compare()).differences, [{ category: 'lines', id: edge.PrimitiveId, status: 'changed' }])
+  edge.Net = 'GND'
+  Object.assign(owner, { Footprint: { uuid: 'elsewhere' } })
+  assert.deepEqual((await compare()).differences, [{ category: 'components', id: 'c1', status: 'changed' }])
+  Object.assign(owner, { Footprint: { uuid: 'library' } })
+  await writeFile(pcbPath, saved.replace(local, `${local}|\r\n${line('FILL', { layerId: 1 }, 'fill')}`))
+  assert.equal((await compare()).unsupportedFootprintCopper, true)
 })
 
 test('rejects concurrent board or manifest changes and a file with the wrong PCB identity', async t => {

@@ -16,7 +16,7 @@ import { compareSavedPcb, matchRepouredContours, rectangleBounds, type BottomSmd
 import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
 import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
-import { bottomPadSpacingRules, bottomTrackWidthRegions, bottomViaSizeRegions } from './pcb-spacing.js'
+import { bottomPadSpacingRules, bottomTrackWidthRegions, bottomViaRegions } from './pcb-spacing.js'
 
 const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
 const id = Type.String({ pattern: '\\S', maxLength: 256 })
@@ -85,7 +85,8 @@ const readRegionShapes = `Array.isArray(regions) && regions.length
 
 export async function readViaConstraints(target: PcbInspectTarget, vias: ThroughVia[], invoke = invokeEasyedaCli) {
   type NativeViaRule = { unit: string; form?: Record<string, unknown> }
-  const { spacing, rules, selections, regions, shapes } = await invoke<{ spacing: NativeViaRule;
+  const { spacing, spacingRules, rules, selections, regions, shapes } = await invoke<{ spacing: NativeViaRule;
+    spacingRules: Record<string, NativeViaRule>;
     rules: Record<string, NativeViaRule>; selections: string[]; regions: unknown; shapes: unknown }>(`
 const target=${JSON.stringify(target)};
 const nets=${JSON.stringify(vias.map(via => via.net))};
@@ -108,7 +109,8 @@ function select(category, name) {
   if (rows.length!==1) throw Error('无法唯一解析原生通孔规则。');
   return rows[0];
 }
-const [,spacing]=select(config?.Spacing?.['Other Spacing'],null);
+const spacingRules=config?.Spacing?.['Other Spacing'];
+const [,spacing]=select(spacingRules,null);
 const rules=config?.Physics?.['Via Size'];
 const selections=nets.map(net=>{
   const rows=networks.flatMap(row=>Array.isArray(row?.sub)?row.sub.map(member=>({member,parent:row})):[{member:row}])
@@ -120,8 +122,8 @@ const selections=nets.map(net=>{
   }
   return select(rules,setting)[0];
 });
-return {spacing,rules,selections,regions,shapes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
-  const regional = bottomViaSizeRegions(regions, shapes)
+return {spacing,spacingRules,rules,selections,regions,shapes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
+  const regional = bottomViaRegions(regions, shapes)
   const toNm = (value: unknown, unit: string | undefined, round: (n: number) => number) => {
     const scale = unit === 'mm' ? 1_000_000 : unit === 'mil' ? 25_400 : 0
     if (!scale || typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value * scale > 1e9) {
@@ -131,8 +133,18 @@ return {spacing,rules,selections,regions,shapes};`, { projectUuid: target.projec
     return round(Math.abs(scaled - nearest) < 1e-6 ? nearest : scaled)
   }
   const holeSpacingNm = toNm(spacing?.form?.hole2Hole, spacing?.unit, Math.ceil)
+  const holeSpacingRegions = regional.holeSpacing.map(region => {
+    const value = Object.hasOwn(spacingRules ?? {}, region.rule) ? spacingRules[region.rule] : undefined
+    const fields = ['device2device', 'thru2Smd', 'hole2Hole']
+    if (!value?.form || !spacing.form || value.unit !== spacing.unit ||
+        [value.form, spacing.form].some(form => Object.keys(form).length !== fields.length || fields.some(key => !Object.hasOwn(form, key))) ||
+        fields.slice(0, 2).some(key => value.form![key] !== spacing.form![key] || !Number.isFinite(value.form![key]))) {
+      throw new Error(`区域 ${region.name} 的其他间距规则 ${region.rule} 不只修改孔距。`)
+    }
+    return { ...region, clearanceNm: toNm(value.form.hole2Hole, value.unit, Math.ceil) }
+  })
   const sizes = vias.flatMap((via, i) => {
-    const checks = [{ rule: selections[i]!, regionId: undefined, name: undefined }, ...regional(via)]
+    const checks = [{ rule: selections[i]!, regionId: undefined, name: undefined }, ...regional.sizes(via)]
     return checks.map(({ rule, regionId, name }) => {
       const value = Object.hasOwn(rules ?? {}, rule) ? rules[rule] : undefined
       const form = value?.form
@@ -149,10 +161,11 @@ return {spacing,rules,selections,regions,shapes};`, { projectUuid: target.projec
       return bounds
     })
   })
-  return { holeSpacingNm, sizes }
+  return { holeSpacingNm, sizes, ...(holeSpacingRegions.length ? { holeSpacingRegions } : {}) }
 }
 
-function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: number, solidTopPolygons: Set<string>, slots: NonPlatedSlot[]) {
+export function checkDrillSpacing(before: Observation, vias: ThroughVia[], constraints: Awaited<ReturnType<typeof readViaConstraints>>,
+  solidTopPolygons: Set<string>, slots: NonPlatedSlot[]) {
   const { pads, vias: existing } = before.objects
   if (pads.status !== 'observed' || existing.status !== 'observed' || !Array.isArray(pads.value) || !Array.isArray(existing.value)) {
     throw new Error('通孔试验缺少焊盘与过孔钻孔清单。')
@@ -199,15 +212,31 @@ function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: num
     known.push(drill(pad.PrimitiveId, pad.X, pad.Y, radiusBound, offsetBound))
   }
   for (const via of vias) {
-    for (const other of known) {
-      const delta = via.atNm.map((coord, i) => {
-        const lo = Math.min(other.a[i]!, other.b[i]!), hi = Math.max(other.a[i]!, other.b[i]!)
-        return BigInt(Math.max(lo - 2 * coord, 2 * coord - hi, 0))
-      })
-      const min = BigInt(via.drillNm + 2 * (other.radius + spacing))
-      if (delta[0]! ** 2n + delta[1]! ** 2n <= min * min) throw new Error(`通孔钻孔间距不足：${via.id} / ${other.id}。`)
-    }
     const at = via.atNm.map(coord => 2 * coord)
+    for (const other of known) {
+      const delta = at.map((coord, i) => {
+        const lo = Math.min(other.a[i]!, other.b[i]!), hi = Math.max(other.a[i]!, other.b[i]!)
+        return BigInt(Math.max(lo - coord, coord - hi, 0))
+      })
+      const radius = 2 * other.radius
+      // Include both drills and the space between them; crossing an unresolved boundary keeps the stricter rule.
+      const holeRegions = constraints.holeSpacingRegions ?? []
+      const regional = holeRegions.reduce<typeof holeRegions[number] | undefined>((strictest, region) => {
+        const applies = at.every((coord, axis) => Math.min(coord - via.drillNm, other.a[axis]! - radius, other.b[axis]! - radius) <= 2 * region.box[axis + 2]! &&
+          Math.max(coord + via.drillNm, other.a[axis]! + radius, other.b[axis]! + radius) >= 2 * region.box[axis]!)
+        return applies && region.clearanceNm > (strictest?.clearanceNm ?? constraints.holeSpacingNm) ? region : strictest
+      }, undefined)
+      const squaredDistance = delta[0]! ** 2n + delta[1]! ** 2n
+      const clearanceNm = regional?.clearanceNm ?? constraints.holeSpacingNm
+      const min = BigInt(via.drillNm + radius + 2 * clearanceNm)
+      if (squaredDistance <= min * min) {
+        const message = `通孔钻孔间距不足：${via.id} / ${other.id}${regional ? `（${regional.rule}）` : ''}。`
+        if (!regional) throw new Error(message)
+        const { box, ...rule } = regional
+        throw Object.assign(new Error(message), { holeSpacingViolation: { ...rule, viaId: via.id, otherId: other.id,
+          lowerBoundGapNm: Math.floor((Math.sqrt(Number(squaredDistance)) - via.drillNm - radius) / 2) } })
+      }
+    }
     known.push({ id: via.id, a: at, b: at, radius: Math.ceil(via.drillNm / 2) })
   }
 }
@@ -218,7 +247,8 @@ function unchangedObjects(data: Observation) {
   return JSON.stringify([data.editorVersion, data.objects, data.stackup, { ...netlist, projectId: null }, data.rules])
 }
 
-export async function readTrackConstraints(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, invoke = invokeEasyedaCli) {
+export async function readTrackConstraints(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, invoke = invokeEasyedaCli,
+  holeSpacingVerified = false) {
   const tracks = operations.filter(operation => operation.type === 'drawTrace')
   if (!tracks.length) return []
   type WidthRule = { unit?: string; form?: { status?: number; data?: Record<string, { minValue: number; maxValue: number }> } }
@@ -253,7 +283,7 @@ const networkSelections=networksToCheck.map(net=>{
   return selected[0][0];
 });
 return {rules,networkSelections,regions,shapes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
-  const regionalRules = bottomTrackWidthRegions(regions, shapes)
+  const regionalRules = bottomTrackWidthRegions(regions, shapes, holeSpacingVerified)
   return tracks.flatMap((track, i) => {
     const { net, layer, widthNm } = track
     const assignments = [{ rule: networkSelections[i]!, regionId: undefined, name: undefined, segmentIndices: undefined }, ...regionalRules(track)]
@@ -326,13 +356,14 @@ return {rule,clearanceNm:Math.ceil(gap*scale)};`, { projectUuid: target.projectU
   { verifiesProject: true, timeoutMs: 25_000 })
 }
 
-async function checkBottomPadClearance(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, pads: BottomSmdPad[], before: Observation) {
+async function checkBottomPadClearance(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, pads: BottomSmdPad[], before: Observation,
+  holeSpacingVerified: boolean) {
   const tracks = operations.filter(op => op.type === 'drawTrace').filter(op => op.layer === 'Bottom')
   const foreign = pads.filter(pad => tracks.some(track => track.net !== pad.net))
   if (!foreign.length) return
   const rules = before.rules.status === 'observed' ? before.rules.value as { config?: unknown; spacingAssignments?: unknown } : undefined
   const select = rules?.spacingAssignments === undefined ? undefined : bottomPadSpacingRules(rules.config, rules.spacingAssignments,
-    before.objects.regions.status === 'observed' ? before.objects.regions.value : undefined)
+    before.objects.regions.status === 'observed' ? before.objects.regions.value : undefined, holeSpacingVerified)
   const fallback = select ? undefined : await readDefaultCopperClearance(target,
     [...tracks.map(track => track.net), ...foreign.map(pad => pad.net)], 2, 'SMD Pad')
   const selected = new Map<string, ReturnType<ReturnType<typeof bottomPadSpacingRules>>>()
@@ -666,6 +697,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
       ...(error instanceof Error && 'spacingViolation' in error ? { spacingViolation: error.spacingViolation } : {}),
       ...(error instanceof Error && 'widthViolation' in error ? { widthViolation: error.widthViolation } : {}),
       ...(error instanceof Error && 'viaSizeViolation' in error ? { viaSizeViolation: error.viaSizeViolation } : {}),
+      ...(error instanceof Error && 'holeSpacingViolation' in error ? { holeSpacingViolation: error.holeSpacingViolation } : {}),
       error: error instanceof Error ? error.message : String(error) }
     await writeFile(join(cloneDir, 'trial-failure.json'), JSON.stringify(failure, null, 2), { flag: 'wx' }).catch(() => undefined)
     throw Object.assign(new Error(`${failure.error} 试验记录：${cloneDir}`), { trialFailure: failure })
@@ -683,12 +715,13 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     const baselineDrc = summarizeDrc(before)
     if (!baselineDrc || baselineDrc.status === 'unknown') throw new Error('试验副本未取得完整原生 DRC 基线。')
     const fixedArtwork = await verifyFixedArtwork(trialTarget, before, slots, bottomPads, embeddedTracks, footprintFills, signal)
-    const bottomPadClearance = await checkBottomPadClearance(trialTarget, patch.operations, bottomPads, before)
-    const trackConstraints = await readTrackConstraints(trialTarget, patch.operations)
     const viaConstraints = vias.length ? await readViaConstraints(trialTarget, vias) : undefined
+    if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints, new Set(topPolygons.map(pad => pad.id)), slots)
+    const holeSpacingVerified = !!viaConstraints?.holeSpacingRegions?.length
+    const bottomPadClearance = await checkBottomPadClearance(trialTarget, patch.operations, bottomPads, before, holeSpacingVerified)
+    const trackConstraints = await readTrackConstraints(trialTarget, patch.operations, invokeEasyedaCli, holeSpacingVerified)
     const footprintTrackClearance = embeddedTracks.length ? await checkFootprintTrackClearance(trialTarget, patch.operations, embeddedTracks) : undefined
     const footprintFillClearance = footprintFills.length ? await checkFootprintFillClearance(trialTarget, patch.operations, footprintFills) : undefined
-    if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm, new Set(topPolygons.map(pad => pad.id)), slots)
     signal?.throwIfAborted()
     onWrite()
     const groupId = await trialGroup(trialTarget, 'begin')

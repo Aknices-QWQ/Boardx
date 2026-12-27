@@ -2005,3 +2005,11 @@
 - 依据：用户要求用区域内外的原生 DRC 与产品隔离试验核对尺寸规则、拒绝哈希和合规副本。
 - 验证：原生区域内 15/30 mil 报 `BX_Regional_Via`，20/36 mil 无尺寸违规；区域外 15/30 mil 无尺寸违规，5/12 mil 报 `viaSize`。产品 15/30 mil 按同一区域规则写前拒绝，`trialWriteAttempted: false`，副本 5 个文件 SHA-256 与试验源一致。20/36 mil 正例的保存文件匹配计划的 5 段走线和 1 枚通孔，独立重开确认保存版与画布匹配、C2.2 至 C1.2 的 GND 路径经过该通孔、DRC 43→42 且零新增；只读重开前后源和副本的板及清单哈希不变。产品原回执仍为 `trial_incomplete`。PCB Runtime 定向 55/55，隔离 Runtime 类型检查通过。
 - 操作者：OpenCode
+
+### 2026-12-28 | CHANGE-333
+
+- 对象：`REQ-070`、嘉立创底层矩形 `Other Spacing` 的 `hole2Hole` 绑定。
+- 变化：对已核验的矩形、单独绑定且只修改孔距的规则，在普通通孔试验写前保守核对默认与可能匹配的区域下限；拒绝回执记录所选区域、规则、孔 ID 和保守孔距下界。
+- 依据：在隔离工程中定标区域内、外及跨边界的原生钻孔间距，并与同候选的默认规则证据对照。
+- 验证：原生 DRC 区内及跨界 20 mil 命中 30 mil 区域规则，区内 39 mil 和区外 20 mil 合规，区外 10 mil 命中全板规则。产品 17.5 mil 通孔至非镀槽负例返回 `holeSpacingViolation` 和 `trialWriteAttempted: false`，副本 5 文件 SHA-256 与源一致。正例新增 5 段走线与一枚 15/30 mil 普通通孔，逐项匹配计划；独立重开保存版与画布匹配、GND 路径经过该通孔、DRC 43→42 且零新增，保留原 `trial_incomplete` 回执。定向 PCB Runtime 58/58、隔离 Runtime 类型检查通过；隔离 Runtime 全量 199/200，同一测试环境中去掉两个 PCB 区域改动后仍可复现 `design-memory.test.ts` 在 PDF 用例通过后以 Windows `0xC0000005` 退出。
+- 操作者：OpenCode

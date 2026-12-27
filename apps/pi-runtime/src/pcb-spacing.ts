@@ -37,7 +37,7 @@ function regionBounds(shape: RuleRow): Bounds {
 const regionRuleFields = ['Safe Spacing', 'Copper Safe Spacing', 'Plane Safe Spacing', 'Other Spacing', 'Track',
   'Differential Pair', 'Via Size', 'Plane Zone', 'Copper Zone', 'Creepage Distance', 'Height']
 
-function onlyRegionRule(row: RuleRow, rule: 'Track' | 'Via Size') {
+function onlyRegionRule(row: RuleRow, rule: 'Track' | 'Via Size' | 'Other Spacing') {
   return row.type === 'region' && explicit(row[rule]) && regionRuleFields.every(field =>
     field === rule || row[field] === null) &&
     Object.keys(row).every(field => ['type', 'name', 'constraintName'].includes(field) || regionRuleFields.includes(field))
@@ -57,16 +57,17 @@ function bottomRegionGeometry(regions: RuleRow[], shapes: RuleRow[]) {
   })
 }
 
-function bottomSizeRegionGeometry(assignments: unknown, regionShapes: unknown) {
+function bottomSizeRegionGeometry(assignments: unknown, regionShapes: unknown, allowHoleSpacing: boolean) {
   const regions = rows(assignments), shapes = rows(regionShapes)
-  if (!regions || !shapes || !regions.every(row => onlyRegionRule(row, 'Track') || onlyRegionRule(row, 'Via Size'))) {
-    throw new Error('无法核验区域覆盖规则；仅支持单独绑定线宽或通孔尺寸的矩形区域。')
+  if (!regions || !shapes || !regions.every(row => onlyRegionRule(row, 'Track') || onlyRegionRule(row, 'Via Size') ||
+      allowHoleSpacing && onlyRegionRule(row, 'Other Spacing'))) {
+    throw new Error('无法核验区域覆盖规则；仅支持已核验单项绑定的矩形区域。')
   }
   return bottomRegionGeometry(regions, shapes)
 }
 
-export function bottomTrackWidthRegions(assignments: unknown, regionShapes: unknown) {
-  const bounds = bottomSizeRegionGeometry(assignments, regionShapes).filter(({ row }) => explicit(row.Track))
+export function bottomTrackWidthRegions(assignments: unknown, regionShapes: unknown, holeSpacingVerified = false) {
+  const bounds = bottomSizeRegionGeometry(assignments, regionShapes, holeSpacingVerified).filter(({ row }) => explicit(row.Track))
   return (track: { layer: string; widthNm: number; pointsNm: number[][] }) => {
     if (track.layer !== 'Bottom') return []
     return bounds.flatMap(region => {
@@ -77,17 +78,20 @@ export function bottomTrackWidthRegions(assignments: unknown, regionShapes: unkn
   }
 }
 
-export function bottomViaSizeRegions(assignments: unknown, regionShapes: unknown) {
-  const bounds = bottomSizeRegionGeometry(assignments, regionShapes).filter(({ row }) => explicit(row['Via Size']))
-  return (via: { atNm: number[]; diameterNm: number }) => {
+export function bottomViaRegions(assignments: unknown, regionShapes: unknown) {
+  const regions = bottomSizeRegionGeometry(assignments, regionShapes, true)
+  const holeSpacing = regions.flatMap(({ row, id, name, box }) =>
+    explicit(row['Other Spacing']) ? [{ rule: row['Other Spacing'], regionId: id, name, box }] : [])
+  const sizes = (via: { atNm: number[]; diameterNm: number }) => {
     // Boundary cases keep both the network limit and each potentially applicable regional limit.
     const copper = boundsOf([via.atNm], via.diameterNm / 2)
-    return bounds.filter(region => intersects(copper, region.box))
+    return regions.filter(region => explicit(region.row['Via Size']) && intersects(copper, region.box))
       .map(region => ({ rule: region.row['Via Size'] as string, regionId: region.id, name: region.name }))
   }
+  return { sizes, holeSpacing }
 }
 
-export function bottomPadSpacingRules(configuration: unknown, assignments: unknown, regionShapes: unknown) {
+export function bottomPadSpacingRules(configuration: unknown, assignments: unknown, regionShapes: unknown, holeSpacingVerified = false) {
   const rules = record(record(record(configuration)?.Spacing)?.[safeSpacing])
   const binding = record(assignments)
   const networks = rows(binding?.nets), regions = rows(binding?.regions), pairs = rows(binding?.pairs)
@@ -167,7 +171,7 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
     }) }]
   })
   const regionRules = bottomRegionGeometry(regions, shapes).flatMap(({ row, id, name, box }) => {
-    if (onlyRegionRule(row, 'Track') || onlyRegionRule(row, 'Via Size')) return []
+    if (onlyRegionRule(row, 'Track') || onlyRegionRule(row, 'Via Size') || holeSpacingVerified && onlyRegionRule(row, 'Other Spacing')) return []
     const setting = row[safeSpacing]
     if (!explicit(setting)) throw new Error('底层区域安全间距绑定无法核验。')
     return [{ box, spacing: constraint(setting, 'region', { name, regionId: id }) }]

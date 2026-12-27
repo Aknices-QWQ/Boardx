@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { createPcbSdkTool, runTrustedPcbSdk } from './pcb-sdk.js'
-import { readTrackConstraints, readViaConstraints, runPcbSdkTrial } from './pcb-sdk-trial.js'
+import { checkDrillSpacing, readTrackConstraints, readViaConstraints, runPcbSdkTrial } from './pcb-sdk-trial.js'
 import { inspectPcbPublication, movePcbCopyWithoutReplace, publishPcbCopy, registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
 import { bottomPadSpacingRules } from './pcb-spacing.js'
 
@@ -199,8 +199,8 @@ test('trial checks network, layer and intersecting regional width bounds', async
   await assert.rejects(read(254_000), /区域覆盖规则/)
 })
 
-test('native through-via trial resolves network limits and rejects ambiguous or out-of-range rules', async () => {
-  const state = { regions: [] as Record<string, unknown>[], member: 'default', group: 'default', layers: [1, 2] }
+test('native through-via trial resolves network and regional size and hole spacing', async () => {
+  const state = { regions: [] as Record<string, unknown>[], member: 'default', group: 'default', layers: [1, 2], deviceSpacing: 4 }
   const eda = {
     dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: target.pcbUuid, parentProjectUuid: target.projectUuid }) },
     pcb_Layer: { getStackup: async () => ({ layers: state.layers.map(layerId => ({ layerId, kind: 'copper' })) }) },
@@ -212,7 +212,8 @@ test('native through-via trial resolves network limits and rejects ambiguous or 
         } }, custom: { unit: 'mm', form: {
           viaInnerdiameterMin: 0.4572, viaInnerdiameterMax: 1, viaOuterdiameterMin: 0.8128, viaOuterdiameterMax: 2,
         } } } },
-        Spacing: { 'Other Spacing': { standard: { isSetDefault: true, unit: 'mil', form: { hole2Hole: 10 } } } },
+        Spacing: { 'Other Spacing': { standard: { isSetDefault: true, unit: 'mil', form: { hole2Hole: 10, device2device: 4, thru2Smd: 0 } },
+          holes: { isSetDefault: false, unit: 'mil', form: { hole2Hole: 20, device2device: state.deviceSpacing, thru2Smd: 0 } } } },
       } }),
       getNetRules: async () => [{ 'Via Size': state.group, sub: [{ name: 'GND', 'Via Size': state.member }] }],
       getRegionRules: async () => state.regions,
@@ -240,6 +241,21 @@ test('native through-via trial resolves network limits and rejects ambiguous or 
   assert.deepEqual(accepted.sizes.map(row => row.rule), ['standard', 'custom'])
   state.regions = [{ ...widthRegion, 'Via Size': 'custom' }]
   await assert.rejects(read(300_000), /区域覆盖规则/)
+  state.regions = [{ ...widthRegion, Track: null, 'Other Spacing': 'holes' }]
+  const constraints = await read(300_000)
+  assert.deepEqual(constraints.holeSpacingRegions?.map(row => [row.rule, row.clearanceNm]), [['holes', 508_000]])
+  assert.deepEqual(constraints.sizes.map(row => row.rule), ['standard'])
+  const check = (viaX: number, otherX: number) => checkDrillSpacing({ objects: {
+    pads: { status: 'observed', value: [] },
+    vias: { status: 'observed', value: [{ PrimitiveId: 'other', X: otherX / 25_400, Y: 0, HoleDiameter: 300_000 / 25_400 }] },
+  } } as Parameters<typeof checkDrillSpacing>[0], [{ type: 'placeThroughVia', id: 'via', net: 'GND', atNm: [viaX, 0],
+    drillNm: 300_000, diameterNm: 600_000 }], constraints, new Set(), [])
+  assert.throws(() => check(1_000_000, 1_650_000), { holeSpacingViolation: { rule: 'holes', regionId: widthRegion.name,
+    name: widthRegion.constraintName, clearanceNm: 508_000, viaId: 'via', otherId: 'other', lowerBoundGapNm: 349_999 } })
+  assert.doesNotThrow(() => check(1_000_000, 1_900_000))
+  assert.doesNotThrow(() => check(2_000_000, 2_650_000))
+  state.deviceSpacing = 5
+  await assert.rejects(read(300_000), /不只修改孔距/)
   state.regions = []
   state.layers = [1, 3, 2]
   await assert.rejects(read(300_000), /两层板/)

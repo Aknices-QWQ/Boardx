@@ -9,7 +9,7 @@ import { Value } from '@sinclair/typebox/value'
 import { getCurrentEasyedaProjectViaCli, invokeEasyedaCli, withEasyedaSdkProject, withEasyedaTaskContext } from './easyeda-cli.js'
 import { edaDocumentTabStateScript } from './easyeda-document-state.js'
 import { schematicImageScript } from './easyeda-schematic-image.js'
-import { applyBatchEnd, createSchematicTool, createSchematicWriteTool, makeApplyBatchScript, makeApplyScript, MAX_APPLY_BATCH_OPERATIONS, planSchematicGroupMove, recoveryHash, validateBatchResponse, verifyAppliedOperations, wireCoversPath, wirePaths } from './easyeda-schematic.js'
+import { applyBatchEnd, createSchematicTool, createSchematicWriteTool, getOperationScript, makeApplyBatchScript, makeApplyScript, MAX_APPLY_BATCH_OPERATIONS, planSchematicGroupMove, recoveryHash, validateBatchResponse, verifyAppliedOperations, wireCoversPath, wirePaths } from './easyeda-schematic.js'
 import { placementIsSettled, placementSettlingScript, placementState } from './schematic-history.js'
 import { compareJlcSchematicMembership, parseProtel2, verifyExactSchematicNetworks } from './schematic-netlist.js'
 import { addedSchematicPrimitives, compareSavedSheetToCanvas, savedPageBodyRevision } from './schematic-source-diff.js'
@@ -25,6 +25,30 @@ test('EDA offline chat blocks CLI access before resolving a session', async () =
     await assert.rejects(() => invokeEasyedaCli('throw Error("unexpected invocation")'), /EDA 离线模式/)
     await assert.rejects(() => withEasyedaSdkProject({ projectUuid: 'p', sheetId: 's' }, async () => assert.fail('unexpected SDK invocation')), /EDA 离线模式/)
   })
+})
+
+test('schematic recovery source crosses the native CLI as lossless ASCII', async () => {
+  const source = '{"type":"DOCHEAD"}||{"docType":"SCH_PAGE","uuid":"s"}|\n' +
+    '{"type":"ATTR","id":"a1"}||{"key":"LCSC Part Name","value":"防水金属头 🔧 \\u6c34"}|\n'
+  let currentSource = source
+  const eda = {
+    dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: 'p' }) },
+    dmt_Schematic: { getSchematicPageInfo: async () => ({ uuid: 's' }) },
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 's' }) },
+    sys_FileManager: { getDocumentSource: async () => currentSource, setDocumentSource: async () => true },
+  }
+  const script = getOperationScript('context', { projectUuid: 'p', sheetId: 's', capture: true, fields: [] })
+  const run = new Function('eda', `return (async () => { ${script} })()`)
+  const captured = await run(eda)
+  assert.doesNotMatch(captured.encodedSource, /[^\x00-\x7f]/)
+  assert.equal(JSON.parse(captured.encodedSource), source)
+  const read = eda.sys_FileManager.getDocumentSource
+  eda.sys_FileManager.getDocumentSource = async () => {
+    const previous = await read()
+    currentSource = source.replace('防水金属头', '人工修改')
+    return previous
+  }
+  await assert.rejects(run(eda), /读取期间原理图内容发生变化/)
 })
 
 test('document state detects dirty inactive tabs without treating an unknown tab as saved', async () => {

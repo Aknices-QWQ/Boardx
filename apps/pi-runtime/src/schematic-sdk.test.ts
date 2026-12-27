@@ -3,7 +3,7 @@
 // Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
 
 import assert from 'node:assert/strict'
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -41,6 +41,44 @@ test('bundled SDK runner returns the SDK binding error before loading a script',
   } finally {
     await rm(workspace, { recursive: true, force: true })
   }
+})
+
+test('SDK resolves project devices only in the bound project and keeps LCSC placement', async () => {
+  const source = await readFile(new URL('../../../src-tauri/resources/python/Lib/site-packages/schematic/native.js', import.meta.url), 'utf8')
+  const invoke = new Function('eda', '__CLI__', `return (async () => { ${source}\n })()`)
+  const uuid = 'aabb112233445566'
+  const device = { uuid, name: 'Library part', symbol: { uuid: 'symbol' } }
+  const placements: Array<{ libraryUuid: string }> = []
+  let projectLookups = 0
+  const eda = {
+    dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: 'drawing' }) },
+    lib_LibrariesList: { getProjectLibraryUuid: async () => 'project' },
+    lib_Device: {
+      get: async (id: string, library: string) => {
+        projectLookups += 1
+        assert.equal(id, uuid)
+        assert.equal(library, 'project')
+        return device
+      },
+      getByLcscIds: async () => [{ ...device, libraryUuid: 'system' }],
+    },
+    lib_Symbol: { getGeometry: async () => ({ pins: [1, 61] }) },
+    sch_SourcePrimitiveComponent: {
+      add: async (placement: { libraryUuid: string }) => {
+        placements.push(placement)
+        return { primitiveId: 'component' }
+      },
+    },
+    sch_SourceDocument: { waitForPersistReady: async () => ({ ok: true, value: { saved: true } }) },
+  }
+  const local = `PROJECT:${uuid.toUpperCase()}`
+  const call = (action: string, lcsc: string, projectId = 'drawing') => invoke(eda, { args: { action, lcsc, projectId } })
+  await assert.rejects(call('resolve', local, 'other-project'), /与目标工程不一致/)
+  assert.equal(projectLookups, 0)
+  assert.deepEqual((await call('resolve', local)).geometry.pins, [1, 61])
+  await call('add', local)
+  await call('add', 'C42411118')
+  assert.deepEqual(placements.map(placement => placement.libraryUuid), ['project', 'system'])
 })
 
 test('replacing an EDA wire retires its old identity without blocking another page', async () => {

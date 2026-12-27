@@ -27,6 +27,12 @@ export type BackgroundSheetRecord = {
 type Entry = { receipt: SheetReceipt; before: string; image?: string; after?: string; stableAfter?: string; background?: BackgroundSheetRecord }
 const validId = /^\d{13}-[0-9a-f-]{36}$/
 
+// The Windows CLI can split a multi-byte character while forwarding a long
+// message. Keep source text ASCII on both sides of the CLI transport.
+export function asciiJson(value: string) {
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'))
+}
+
 // EDA regenerates DOCHEAD.client, updateTime and version even on consecutive reads.
 export function documentBody(source: string, target: SheetTarget) {
   const end = source?.indexOf('|\n')

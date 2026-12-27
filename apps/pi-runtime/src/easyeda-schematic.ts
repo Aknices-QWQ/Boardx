@@ -18,7 +18,7 @@ import { readBoundSavedSheet, readSavedSchematicGeometry } from './schematic-sav
 import { compareSavedSheetToCanvas, savedPageBodyRevision } from './schematic-source-diff.js'
 import { assertNoBackgroundWritePending, undoBackgroundSchematic, verifyBackgroundSchematic } from './schematic-background.js'
 import type { DrawingMode, SheetAction, SheetMark, SheetReceipt } from '../../../shared/schematic-history.js'
-import { documentBody, placementSettlingScript, SheetHistory, sheetScript, showSheetMarks, stableBody, type SheetVersion } from './schematic-history.js'
+import { asciiJson, documentBody, placementSettlingScript, SheetHistory, sheetScript, showSheetMarks, stableBody, type SheetVersion } from './schematic-history.js'
 
 type Target = { projectUuid: string; sheetId: string }
 type Point = { x: number; y: number }
@@ -316,7 +316,7 @@ async function runEasyedaCode<T>(code: string, params: unknown): Promise<T> {
   return await invokeEasyedaCli<T>(code, target)
 }
 
-function getOperationScript(action: string, input: unknown) {
+export function getOperationScript(action: string, input: unknown) {
   const encodedInput = asJsonLiteral(input)
   if (action === 'resolve-page') {
     return `const project = await eda.dmt_Project.getCurrentProjectInfo();
@@ -452,7 +452,8 @@ try {
 } finally {
   if(switched&&original?.tabId&&(await current())?.uuid===page.uuid&&(!await eda.dmt_EditorControl.activateDocument(original.tabId)||(await current())?.uuid!==original.uuid))throw Error('无法恢复查询前的活动文档。');
 }
-return {projectUuid:project.uuid,projectName:project.friendlyName||project.name||'',sheetId:page.uuid,sheetName:page.name,coordinateUnit:'10mil',gridSpacing:null,components,wires,obstacles,netlist,source,canvasState}`
+const encodedSource=typeof source==='string'?(${asciiJson.toString()})(source):undefined;
+return {projectUuid:project.uuid,projectName:project.friendlyName||project.name||'',sheetId:page.uuid,sheetName:page.name,coordinateUnit:'10mil',gridSpacing:null,components,wires,obstacles,netlist,encodedSource,canvasState}`
   }
   if (action === 'search') {
     return `const input=JSON.parse(${encodedInput});const items=await eda.lib_Device.search(input.query,undefined,undefined,undefined,input.limit,1);return (items||[]).map(item=>({uuid:item.uuid,libraryUuid:item.libraryUuid,name:item.name,symbolName:item.symbolName,symbolUuid:item.symbolUuid,footprintName:item.footprintName,footprintUuid:item.footprintUuid,manufacturer:item.manufacturer,manufacturerId:item.manufacturerId,supplier:item.supplier,supplierId:item.supplierId,description:item.description}))`
@@ -521,7 +522,7 @@ async function readSnapshot(target: Target, fields?: Array<'components' | 'wires
     wires: Array<Omit<Wire, 'line' | 'paths' | 'bounds'> & { line: number[] | number[][] }>
     obstacles: PrimitiveObstacle[]
     netlist: string
-    source?: string
+    encodedSource?: string
     canvasState?: CanvasReadState
   }>(getOperationScript('context', { ...target, fields, capture, activeOnly, includeCanvasState }), target, { verifiesProject: true }))
   const components = raw.components.map(component => ({ ...component, mirror: component.mirror ?? false, labels: (component.labels ?? []).sort((a, b) => a.id.localeCompare(b.id)), pins: [...component.pins].sort((a, b) => a.number.localeCompare(b.number)) })).sort((a, b) => a.id.localeCompare(b.id))
@@ -531,7 +532,8 @@ async function readSnapshot(target: Target, fields?: Array<'components' | 'wires
     return { ...wire, line, paths, bounds: boundsFromLine(line) }
   }).sort((a, b) => a.id.localeCompare(b.id))
   const obstacles = raw.obstacles.sort((a, b) => a.id.localeCompare(b.id))
-  const { source, ...context } = raw
+  const { encodedSource, ...context } = raw
+  const source = encodedSource === undefined ? undefined : JSON.parse(encodedSource) as string
   const snapshotWithoutHash = { ...context, components, wires, obstacles }
   const canvasRevision = includeCanvasState && source ? createHash('sha256').update(stableBody(documentBody(source, target))).digest('hex') : undefined
   return { ...snapshotWithoutHash, ...(capture && { source }), ...(canvasRevision && { canvasRevision }), hash: getSnapshotHash(snapshotWithoutHash) }
@@ -1674,7 +1676,7 @@ const sdkCleanTab = `const tabState = await edaDocumentTabState({projectUuid:t.p
 
 async function saveSheet(target: Target, source: string, requireCleanTab = false) {
   const script = `${requireCleanTab ? edaDocumentTabStateScript : ''}\n${sheetScript(target, `
-    await unchanged(${JSON.stringify(documentBody(source, target))});
+    await unchanged(${asciiJson(documentBody(source, target))});
     ${requireCleanTab ? sdkCleanTab : ''}
     return await eda.sch_Document.save();`)}`
   if (await queueEasyeda(() => invokeEasyedaCli(script, target, { verifiesProject: true })) !== true) throw new Error('嘉立创 EDA 未确认保存成功。')
@@ -1686,7 +1688,7 @@ function warn(receipt: SheetReceipt, message: string) {
 
 async function assertSdkCanvasWritable(target: Target, baseline?: string) {
   const checkBaseline = baseline === undefined ? 'return true;' : sheetScript(target, `
-    await unchanged(${JSON.stringify(documentBody(baseline, target))});
+    await unchanged(${asciiJson(documentBody(baseline, target))});
     ${sdkCleanTab}
     return true;`)
   await queueEasyeda(() => invokeEasyedaCli(`${edaDocumentTabStateScript}
@@ -1828,14 +1830,14 @@ async function restoreVersion(history: SheetHistory, selected: SheetReceipt, cur
   const { receipt } = entry
   let after: CapturedSheet | undefined
   try {
-    const script = sheetScript(target, `await unchanged(${JSON.stringify(documentBody(current.source, target))});return await manager.setDocumentSource(${JSON.stringify(version.source)});`, true)
+    const script = sheetScript(target, `await unchanged(${asciiJson(documentBody(current.source, target))});return await manager.setDocumentSource(${asciiJson(version.source)});`, true)
     if (await queueEasyeda(() => invokeEasyedaCli(script, target, { verifiesProject: true })) !== true) throw new Error('EDA 未确认写回图页源码。')
     receipt.written = 'all'
     after = await captureSheet(target)
     const missing = after.components.filter(c => c.properties && version.properties?.[c.id] && JSON.stringify(c.properties) !== JSON.stringify(version.properties[c.id]))
     if (missing.length) {
       const patches = missing.map(c => [c.id, version.properties[c.id]])
-      const repair = sheetScript(target, `await unchanged(${JSON.stringify(documentBody(after.source, target))});
+      const repair = sheetScript(target, `await unchanged(${asciiJson(documentBody(after.source, target))});
         for(const [id,otherProperty] of ${JSON.stringify(patches)}){
           await check();if(!await eda.sch_PrimitiveComponent.modify(id,{otherProperty}))throw Error('未能恢复器件属性。');
         }return true;`)

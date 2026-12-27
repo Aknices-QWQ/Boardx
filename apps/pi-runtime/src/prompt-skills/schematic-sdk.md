@@ -15,6 +15,7 @@
 ### 先规划，再写入
 
 1. **逐脚定义连接。** 用 `search_devices` 查立创 C 编号，再用 `query_graph` 的 `libraryObjects: [{type: "device", id, libraryUuid, pins: true}]` 或 SDK `project.resolve_device(lcsc)` 查真实符号引脚。根据器件定义核对电源和极性，列出网络与 `(位号, 引脚号)`。把短局部线、页内公共母线和跨页接口区分开。多页先确定网络由谁驱动、在哪页接收、哪些成员会在后续批次出现；在最终核验前不把还没出现的对端当成已连通。`scope: "schematic"` 会核对所在原理图的全部网络，多页增量通常用 `specified`；对尚未形成的跨页网，先核验已完成的本地电路，待两端都完成后用网表补验完整成员。
+   已核实为当前工程库的器件可用 `project:<器件 UUID>`，同一个标识传给 `project.resolve_device`、`layout.component` 和 `sch.add`；使用的是器件 UUID，不是符号或封装 UUID。离线库查不到料号时先区分本地缓存、在线目录和当前工程库；不能用搜索返回的近似名称代替指定型号。
 2. **安排主路径和辅助区。** 输入、保护/处理和输出按阅读顺序靠拢，配套去耦靠对应供电脚，配置和回流有自己的通道。重复电路采用可对应的器件顺序和方向；留出接口扇出及位号、参数、标题的占用，再按实际边缘收紧器件。不要把主通路分散到整页、用空白填满图纸，或为了机械等距牺牲短直连。
 3. **用现有布局函数确定坐标。** `layout.component(ref, lcsc, rotation=..., mirror=..., visual_text={"top": [...]})` 取得真实几何，预留附加文字；`layout.place(item, at=..., anchor="origin" | "body_center" | "visual_center")` 建立基准。用 `align_y(a.pin(...), b.pin(...), anchor="point", on_grid=True)` 对齐水平直连的引脚（垂直直连用 `align_x`）；排齐器件本体用 `anchor="body_center"`。重复子电路可用 `layout.group(items, direction="horizontal", gap=...)` 整体安排，组内电气对齐用 `cross_anchors`，不要分别拉散组员。检查 `layout.solve()` 的 `positions`、`visual_bounds` 与计划的走线通道；求解无重叠不代表导线或文字已通过。对齐后检查真实端点在栅格上且仍满足预期方向；不要假定不同库件的原点对齐就能直连。
 4. **落点后用真实端点布线。** `sch.add(lcsc, ref=..., at=plan["positions"][ref], rotation=..., mirror=..., key=...)` 与规划采用同一旋转和镜像。用已放置的 `part.pin(引脚号)` 确定端点，避免沿用规划中的估算坐标。同排直连可用 `wire(a, b)`，折线用 `sch.trace(a, ..., b)`，不要让 `wire` 的默认转弯穿入符号。接插件先沿引脚方向拉出，过了位号和长参数的可见外框再转弯；用不同转弯列给邻线留净距。公共母线用一次 `sch.trace_connected`，每条参与路径在 T 点显式断成共享顶点。回流线布在最低支路下方第一个能留出文字净距的网格带，避免为了对称把整个回路拉高；活动页的公共电源/地用原生 `sch.add_net_flag`，不是普通文字。短直连不额外标网名；需要命名的连续组只放一个可读标识，远端同名节点使用短引出，供电/接地独立符号分别朝上/朝下。接口用途靠近对应接口，页标题与区标题各说明一层信息，别重复写相同说明。交叉或接触不能作为电气证据。
@@ -22,6 +23,8 @@
 **每个连续导线组只选一种命名方式。** 如果在母线上接 `add_net_flag` 或用 `add_net_label` 把名字放到指定位置，同一组的 `trace` / `trace_connected` 省略 `net`，否则 EDA 可能额外在线段起点画出一份同名文字。标记锚点必须是该组在 EDA 电气栅格上的端点或显式分支点。标签、地符号和短引线一起按栅格规划，不能只保证器件对齐；`NETOBJECTONGRID` 时核对具体标记和顶点，保留器件的真实引脚坐标。只使用 `net` 命名时，检查原生图上显示的位置。重复地符号用于彼此分开的局部回流组；不在已接地符号的同一组再加 GND 字样。
 
 脚本入口是 `run(project, sch)`；`sch` 已经是目标 `Page`，直接调用 `sch.layout`、`sch.add` 和 `sch.trace`，没有 `sch.page`，也无需另开工程或调用 CLI。先用工作区文件工具保存到 `scripts/schematic/`，再把相对路径和真实 `target` 交给 `schematic_sdk_run`；目录已存在时可随调用附 `source` 新建文件。现有脚本传路径即可。先在脚本内完成器件解析和布局预检，再开始新增图元。纳入 `expectedConnectivity` 的连接应按需求预先确定，不能从写完之后的实际网表反推。未确认、超时或部分执行时先回读，禁止重放或盲目补写。
+
+活动页的脚本执行上限为 120 秒。复杂图页按功能拆成独立脚本，用 `sch.components` 属性取已放置器件（它是列表，不是函数）。器件放置、属性写入和每组导线都可能触发原生操作及读回；先以少量图元测得本机耗时，再据此控制每一批的大小。续画从已保存图页、回执和缺失网络开始，不重复放置已经存在的器件，也不要用换 `key` 的方式跳过未知写入的核对。
 
 需要核验漏接和多接时，使用 `expectedConnectivity.exactNetworks`：`{scope: "specified", networks: [{name: "VBUS", pins: [{designator: "U1", pinNumber: "1"}, ...]}]}`。`specified` 要求所列各网的成员无遗漏或多接；`schematic` 还拒绝该原理图里的其他网。未明确命名的网可以省略 `name`，按引脚集合匹配。
 

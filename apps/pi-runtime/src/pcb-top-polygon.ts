@@ -6,7 +6,7 @@ import { inflateRawSync } from 'node:zlib'
 import { digest } from './design-store.js'
 import { invokeEasyedaCli } from './easyeda-cli.js'
 import type { PcbInspectTarget } from './pcb-inspect.js'
-import type { BottomRectPad, NonPlatedSlot, PouredContour } from './pcb-saved-source.js'
+import type { BottomSmdPad, NonPlatedSlot, PouredContour } from './pcb-saved-source.js'
 
 const maxArchive = 2 * 1024 * 1024
 // A flash origin and its macro vertices are each quantized on the 10 nm export grid.
@@ -128,11 +128,11 @@ export function confirmNonPlatedSlots(archive: Buffer, slots: NonPlatedSlot[]) {
 }
 
 function copperEvidence(source: string) {
-  type Aperture = { polygon?: Point[]; rectangle?: Point; rx: number; ry: number }
+  type Aperture = { polygon?: Point[]; flash?: { shape: 'R' | 'O'; sizeNm: Point }; rx: number; ry: number }
   const macros = new Map<string, Point[]>()
   const apertures = new Map<string, Aperture>()
   const flashes: Point[][] = [], bounds: Box[] = []
-  const rectangles: { centerNm: Point; sizeNm: Point }[] = []
+  const smdFlashes: { centerNm: Point; sizeNm: Point; shape: 'R' | 'O' }[] = []
   let selected: Aperture | undefined
   let format = false, metric = false, last: Point | undefined
   const lines = source.trim().split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('G04'))
@@ -161,7 +161,7 @@ function copperEvidence(source: string) {
       if (/^[CRO]$/.test(aperture[2]!) && (aperture[2] === 'C' ? !aperture[4] : !!aperture[4]) &&
           [width, height].every(size => Number.isFinite(size) && size > 0)) {
         apertures.set(aperture[1]!, { rx: Math.ceil(width * 500_000), ry: Math.ceil(height * 500_000),
-          ...(aperture[2] === 'R' ? { rectangle: [roundNm(aperture[3]!), roundNm(aperture[4]!)] } : {}) }); continue
+          ...(aperture[2] === 'R' || aperture[2] === 'O' ? { flash: { shape: aperture[2], sizeNm: [roundNm(aperture[3]!), roundNm(aperture[4]!)] } } : {}) }); continue
       }
     }
     const choose = /^G54D(\d+)\*$/.exec(line)
@@ -173,7 +173,7 @@ function copperEvidence(source: string) {
       const polygon = selected.polygon.map(([x, y]) => [x! + point[0]!, y! + point[1]!])
       flashes.push(polygon); bounds.push(box(polygon, exportToleranceNm))
     } else if (move[3] === '3') {
-      if (selected.rectangle) rectangles.push({ centerNm: point, sizeNm: selected.rectangle })
+      if (selected.flash) smdFlashes.push({ centerNm: point, ...selected.flash })
       bounds.push(box([point], selected.rx + exportToleranceNm, selected.ry + exportToleranceNm))
     } else if (move[3] === '1') {
       if (!last || selected.polygon) throw new Error('制造铜层线段无法核验。')
@@ -182,20 +182,21 @@ function copperEvidence(source: string) {
     last = point
   }
   if (!metric) throw new Error('制造铜层单位或精度不受支持。')
-  return { flashes, bounds, rectangles }
+  return { flashes, bounds, smdFlashes }
 }
 
-export function confirmBottomRectPads(archive: Buffer, pads: BottomRectPad[]) {
+export function confirmBottomSmdPads<T extends BottomSmdPad>(archive: Buffer, pads: T[]) {
   const [, bottom, pth, npth] = unzipEvidence(archive)
-  const { rectangles } = copperEvidence(bottom!)
+  const { smdFlashes } = copperEvidence(bottom!)
   const drills = [...drillBounds(pth!, 'PLATED'), ...drillBounds(npth!, 'NON_PLATED')]
   const used = new Set<number>()
   for (const pad of pads) {
-    const matches = rectangles.flatMap((flash, index) => (['centerNm', 'sizeNm'] as const).every(key =>
+    const oval = 'kind' in pad
+    const matches = smdFlashes.flatMap((flash, index) => flash.shape === (oval ? 'O' : 'R') && (['centerNm', 'sizeNm'] as const).every(key =>
       pad[key].every((coord, i) => Math.abs(coord - flash[key][i]!) <= exportToleranceNm)) ? [index] : [])
     if (matches.length !== 1 || used.has(matches[0]!) || drills.some(drill =>
       touches(drill, box([pad.centerNm], pad.sizeNm[0]! / 2 + exportToleranceNm, pad.sizeNm[1]! / 2 + exportToleranceNm)))) {
-      throw new Error(`底层 Gerber 矩形焊盘闪绘无法核验：${pad.id}。`)
+      throw new Error(`底层 Gerber ${oval ? '椭圆' : '矩形'}焊盘闪绘无法核验：${pad.id}。`)
     }
     used.add(matches[0]!)
   }

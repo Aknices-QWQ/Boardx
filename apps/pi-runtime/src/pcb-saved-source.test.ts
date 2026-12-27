@@ -253,6 +253,15 @@ test('checks a bottom rectangle against mirrored saved geometry and both pad obs
     sizeNm: [1_016_762, 762_508] }])
   Object.assign(observation.objects.pads.value[0]!, { X: 50 })
   assert.deepEqual((await compare()).differences, [{ category: 'pads', id: 'c1pin', status: 'changed' }])
+
+  await writeFile(pcbPath, saved.replace('"padType":"RECT"', '"padType":"OVAL"'))
+  Object.assign(comp.pads[0]!, { Pad: ['OVAL', 30, 40] })
+  Object.assign(observation.objects.pads.value[0]!, { X: 10, Pad: ['OVAL', 30, 40] })
+  const oval = await compare()
+  assert.equal(oval.parity, 'matched')
+  assert.deepEqual(oval.bottomOvalPads, [{ ...matched.bottomRectPads![0]!, kind: 'oval' }])
+  Object.assign(observation.objects.pads.value[0]!, { Pad: ['RECT', 30, 40, 0] })
+  assert.deepEqual((await compare()).differences, [{ category: 'pads', id: 'c1pin', status: 'changed' }])
 })
 
 test('compares materialized pour islands, independent of ring order and template outline', async t => {

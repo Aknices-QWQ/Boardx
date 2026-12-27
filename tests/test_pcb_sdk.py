@@ -472,6 +472,28 @@ class NonPlatedHoleProjectionTests(unittest.TestCase):
         self.assertTrue(snapshot.parts[0].locked)
         self.assertEqual(project_observation(data, include_bottom_rects=False).parts, ())
 
+    def test_bottom_oval_has_round_ends_and_old_projection_is_replayable(self):
+        data = native_fixture()
+        component = data['objects']['components']['value'][0]
+        component.update(Layer=2, Rotation=90)
+        native = component['pads'][0]
+        native.update(Layer=2, Rotation=90, X=200, Y=110, Pad=['OVAL', 24, 48])
+        snapshot = project_observation(data)
+        scope = Scope('oval', snapshot.outline.outer, (), {'VDD'}, {'Top', 'Bottom'})
+        pad = Board(snapshot, scope).part('C1').pad(native['PadNumber'])
+        self.assertEqual(pad.layer, 'Bottom')
+        self.assertEqual(pad.copper.width, mil(24))
+        self.assertEqual({pad.copper.start, pad.copper.end}, {point(mil(188), mil(110)), point(mil(212), mil(110))})
+        self.assertTrue(pad.copper.contains(point(mil(223), mil(110))))
+        self.assertFalse(pad.copper.contains(point(mil(223), mil(121))))
+        previous = project_observation(data, include_bottom_ovals=False)
+        request = {'target': snapshot.target.to_dict(), 'snapshotKind': 'easyeda-observation', 'snapshot': data,
+                   'scope': {'id': 'oval', 'areaNm': [[0, 0], [10000000, 0], [10000000, 7000000], [0, 7000000]],
+                             'movableParts': [], 'nets': ['VDD'], 'layers': ['Top', 'Bottom']}}
+        replayed, outdated = _board(request, replay_snapshot_id=previous.id)
+        self.assertTrue(outdated)
+        self.assertEqual(replayed.snapshot, previous)
+
     def test_footprint_slot_uses_both_observations_and_keeps_ownership(self):
         data = native_fixture()
         component = data['objects']['components']['value'][0]

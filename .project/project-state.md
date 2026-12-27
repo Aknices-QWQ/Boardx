@@ -28,6 +28,8 @@ Boardx 是基于 Tauri、React、Rust 和 Pi Runtime 的自主硬件设计工作
 
 内置 Agent 的基础系统提示按当前会话工具显示原理图多页 SDK 路径和 PCB 候选／副本实测路径；测试核对了真正发给模型的 system 消息。见 `CHANGE-242`。
 
+`REQ-048`、`REQ-065` 新增[内部 Agent 绘图质量实验](../docs/schematic-collaboration-requirements.md#75-内部-agent-绘图质量实验)：双通道 RC 在提示词迭代前后都通过双网表逐脚核对，复测使用 SDK 引脚对齐，原生区域渲染在实际会话工作。多原理图有后台电路落盘证据，完整协作验收继续按实测缺项推进。见 `CHANGE-271`。
+
 `REQ-069` 已实现 [PCB SDK 本地可信脚本执行](../docs/pcb-sdk-design.md#11-可信脚本执行与独立复验)：`pcb_sdk_run` 读取工作区脚本，在离线快照或缓存嘉立创观察上运行，独立进程检验变更集。实际命令在夹具通过两条路线，在真实历史快照因覆盖不足拒绝候选。见 `CHANGE-234`。
 
 `REQ-068` 已实现 [嘉立创 PCB 只读快照接入](../docs/pcb-sdk-design.md#10-嘉立创活动-pcb-只读接入)：`pcb_inspect` 读取绑定工程的活动 PCB、不切页，支持按 ID 离线回读；真实样板的 50 个原生焊盘中，Python 已投影 39 个（含 16 个 `OVAL`），并在原生试验前拦截跨网接触。投影扩展前的计划可按旧基线回读，试验写入须重新规划。快照不会被标为可写。见 `CHANGE-232`、`CHANGE-246`。

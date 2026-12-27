@@ -667,15 +667,16 @@ test('placement stops on unrelated edits and on changes to assigned numbering', 
   assert.throws(() => placementIsSettled(final, placementState('cap', placementBody('C3', 'gge8')), baseline), /已分配的唯一 ID 发生变化/)
 })
 
-test('schematic PNG capture uses the current-page exporter and restores the tab on failure', async () => {
+test('schematic PNG capture prefers native region rendering, falls back and restores the tab on failure', async () => {
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXC8AAAAASUVORK5CYII=', 'base64')
   let active = 'main'
   let exportPage: string | undefined
-  let exportMode: 'native' | 'legacy' | 'oversized' = 'native'
+  let exportMode: 'region' | 'native' | 'legacy' | 'oversized' = 'region'
   const eda = {
     dmt_Project: { getCurrentProjectInfo: () => ({ uuid: 'project' }) },
     dmt_Schematic: {
       getSchematicPageInfo: () => ({ uuid: 'other', name: 'Other', parentSchematicUuid: 'schematic' }),
+      getSchematicInfo: () => ({ name: 'TestSchematic' }),
       getAllSchematicPagesInfo: () => { throw Error('legacy export') },
     },
     dmt_SelectControl: { getCurrentDocumentInfo: () => ({ uuid: active, tabId: active }) },
@@ -688,6 +689,15 @@ test('schematic PNG capture uses the current-page exporter and restores the tab 
       `sch_Primitive${kind}`, { getAll: () => [], getAllPrimitiveId: () => [] },
     ])),
     sch_Primitive: { getPrimitivesBBox: () => ({ minX: 0, minY: 0, maxX: 1, maxY: 1 }) },
+    sch_Document: {
+      renderRegion: (options: unknown) => {
+        if (exportMode !== 'region') return { ok: false }
+        assert.equal(active, 'other')
+        assert.deepEqual(options, { projectId: 'project', schematicName: 'TestSchematic', pageName: 'Other',
+          region: { minX: -10, minY: -10, maxX: 11, maxY: 11 }, format: 'png', width: 3072 })
+        return { ok: true, value: new Blob([png]) }
+      },
+    },
     sch_ManufactureData: {
       getExportDocumentFile: (_name: string, format: string, _options: unknown, scope: string) => {
         assert.equal(format, 'PNG')
@@ -700,6 +710,13 @@ test('schematic PNG capture uses the current-page exporter and restores the tab 
     },
   }
   const run = new Function('eda', `return (async () => {${schematicImageScript({ projectUuid: 'project', sheetId: 'other' })}})()`)
+  const regionImage = await run(eda)
+  assert.equal(exportPage, undefined)
+  assert.deepEqual(regionImage.bounds, { minX: -10, minY: -10, maxX: 11, maxY: 11 })
+  assert.equal(regionImage.png.data, png.toString('base64'))
+  assert.equal(active, 'main')
+
+  exportMode = 'native'
   const image = await run(eda)
   assert.equal(exportPage, 'other')
   assert.equal(image.png.data, png.toString('base64'))

@@ -143,28 +143,41 @@ function base64(bytes) {
 const metadata = { sheetName: page.name, bounds, components, labels, frames };
 // Reserve room for UTF-8 metadata, base64 expansion and the CLI JSON envelope.
 const byteLimit = Math.floor((3950000 - JSON.stringify(metadata).length * 3) / 4) * 3;
-let singlePage;
-try {
-  const file = await eda.sch_ManufactureData.getExportDocumentFile?.('Boardx-schematic', 'PNG', undefined, 'Current Schematic Page');
-  if (file?.size && file.size <= byteLimit) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    if (bytes.length <= byteLimit) singlePage = bytes;
+async function readPng(file) {
+  if (!file?.size || file.size > byteLimit) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length < 24 || bytes.length > byteLimit || bytes[0] !== 137 || bytes[1] !== 80) return;
+  const header = new DataView(bytes.buffer);
+  const width = header.getUint32(16);
+  const height = header.getUint32(20);
+  if (width && height && width * height <= 40_000_000) return { data: base64(bytes), method: 0 };
+}
+const schematicName = (await eda.dmt_Schematic.getSchematicInfo?.(page.parentSchematicUuid))?.name;
+const region = { minX: bounds.minX - 10, minY: bounds.minY - 10, maxX: bounds.maxX + 10, maxY: bounds.maxY + 10 };
+// The region renderer doesn't start the document export workflow or synchronize other pages.
+let png;
+if (schematicName && eda.sch_Document?.renderRegion) {
+  const aspect = (region.maxY - region.minY) / (region.maxX - region.minX);
+  const width = Math.max(1, Math.min(3072, Math.floor(3072 / aspect)));
+  try {
+    const result = await eda.sch_Document.renderRegion({ projectId: target.projectUuid, schematicName,
+      pageName: page.name, region, format: 'png', width });
+    if (result?.ok) png = await readPng(result.value);
+  } catch {
+    // Older editors may not support the same region-rendering options.
   }
+  if (await activePageId() !== page.uuid) throw new Error('导出期间活动图页已切换，请重试。');
+  if (png) return { ...metadata, bounds: region, png };
+}
+try {
+  png = await readPng(await eda.sch_ManufactureData.getExportDocumentFile?.('Boardx-schematic', 'PNG', undefined, 'Current Schematic Page'));
 } catch {
   // Older editors or unsupported export settings use the legacy export below.
 }
 if (await activePageId() !== page.uuid) throw new Error('导出期间活动图页已切换，请重试。');
-if (singlePage?.length >= 24 && singlePage[0] === 137 && singlePage[1] === 80) {
-  const header = new DataView(singlePage.buffer);
-  const width = header.getUint32(16);
-  const height = header.getUint32(20);
-  if (width && height && width * height <= 40_000_000) {
-    return { ...metadata, png: { data: base64(singlePage), method: 0 } };
-  }
-}
+if (png) return { ...metadata, png };
 
 const pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
-const schematicName = (await eda.dmt_Schematic.getSchematicInfo(page.parentSchematicUuid))?.name;
 for (const width of [4096, 3072, 2048]) {
   const file = await eda.sch_ManufactureData.getPngFile('Boardx-schematic', { width });
   if (!file?.size) throw new Error('嘉立创 EDA 未返回原理图 PNG。');

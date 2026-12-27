@@ -176,7 +176,7 @@ export function buildDesignWorkItemPrompt(workItem: DesignWorkItem, feedback?: s
 
 export function buildDesignQualityGatePrompt(workItem: DesignWorkItem, artifact: string, recoveryReceipts?: unknown[]) {
   const qualityInspection = workItem.stage === 'schematic' && workItem.allowedTools.includes('schematic_operations')
-    ? '按写入回执中的 target 用只读 schematic_operations 的 read_image 读取本次图页，分别检查电气连接、拓扑和图面布局。若本质量模型不支持图片或截图读取失败，明确视觉审查未完成，可继续核对网表。'
+    ? '按写入回执中的 target 用只读 schematic_operations 的 read_image 读取本次图页，传 preserveActiveSheet: true；需要时按位号查看热点。检查主路径是否易追踪、相关器件距离、折返交叉、接口文字与元件属性是否遮挡；退回时指出图页、具体位置及问题。另查实际网表。若模型不支持图片、目标页未激活或截图失败，明确视觉审查未完成，可继续核对已有网表证据。'
     : workItem.stage === 'schematic' ? '仅核对已有证据。实际绘图缺少原生图时明确视觉审查未完成。' : ''
   return [
     '你是本阶段独立质量把关模型。核对输入、工作项验收条件、产物和工具回执。',

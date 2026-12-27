@@ -72,6 +72,10 @@ test('Pi sends selected guides in the next system prompt without putting them in
     assert.match(prompt(0), /reconcile_required.*pcb_history/)
     assert.ok(prompt(1).includes(searchGuide) && !prompt(1).includes(sdkGuide))
     assert.ok(prompt(2).includes(sdkGuide) && prompt(2).includes(pcbGuide))
+    assert.doesNotMatch(prompt(0), /align_y\(left\.pin/)
+    assert.match(prompt(2), /align_y\(left\.pin/)
+    assert.match(prompt(2), /后台不要调用 `add_net_label`/)
+    assert.match(prompt(2), /`hotspot: \{designators:/)
     assert.equal(prompt(2).split(searchGuide).length, 2)
     assert.doesNotMatch(JSON.stringify(manager.getBranch()), /## Boardx 技能：/)
   } finally { first.dispose() }

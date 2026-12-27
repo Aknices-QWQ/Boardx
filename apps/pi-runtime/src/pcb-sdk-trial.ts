@@ -139,8 +139,10 @@ function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: num
   const drill = (id: string, x: unknown, y: unknown, size: number, extra = 0) => {
     if (size <= 0) throw new Error('原生钻孔尺寸无法核验。')
     // Round the bounding radius outward and include center-rounding error.
-    return { id, at: [Math.round(mil(x)), Math.round(mil(y))], radius: Math.ceil(size / 2 + extra) + 1 }
+    const at = [2 * Math.round(mil(x)), 2 * Math.round(mil(y))]
+    return { id, a: at, b: at, radius: Math.ceil(size / 2 + extra) + 1 }
   }
+  const turn = (x: number, y: number, angle: number) => [[x, y], [-y, x], [-x, -y], [y, -x]][(angle / 90 % 4 + 4) % 4]!
   const known = existing.value.map(row => drill(row.PrimitiveId, row.X, row.Y, mil(row.HoleDiameter)))
   for (const pad of pads.value) {
     if (pad.Hole === null) continue
@@ -150,15 +152,31 @@ function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: num
     }
     const radiusBound = Math.max(...hole.slice(1).map(mil))
     const offsetBound = Math.abs(mil(pad.HoleOffsetX)) + Math.abs(mil(pad.HoleOffsetY))
+    if (hole[0] === 'SLOT' && pad.Layer === 12 && pad.Metallization === true && typeof pad.Rotation === 'number' &&
+        typeof pad.HoleRotation === 'number' && pad.Rotation % 90 === 0 && pad.HoleRotation % 90 === 0) {
+      const width = mil(hole[1]), length = mil(hole[2])
+      if (width <= 0 || length <= width) throw new Error('原生槽孔尺寸无法核验。')
+      const [ox, oy] = turn(mil(pad.HoleOffsetX), mil(pad.HoleOffsetY), pad.Rotation)
+      const [dx, dy] = turn(Math.round(length - width), 0, pad.Rotation + pad.HoleRotation)
+      const x = Math.round(2 * (mil(pad.X) + ox!)), y = Math.round(2 * (mil(pad.Y) + oy!))
+      // Canvas pad centers are rounded to a tenth of a mil. Enlarge the drill
+      // by 0.1 mil radially, including the diagonal center and endpoint error.
+      known.push({ id: pad.PrimitiveId, a: [x - dx!, y - dy!], b: [x + dx!, y + dy!], radius: Math.ceil(width / 2) + 2_540 })
+      continue
+    }
     known.push(drill(pad.PrimitiveId, pad.X, pad.Y, radiusBound, offsetBound))
   }
   for (const via of vias) {
     for (const other of known) {
-      const dx = BigInt(via.atNm[0] - other.at[0]), dy = BigInt(via.atNm[1] - other.at[1])
+      const delta = via.atNm.map((coord, i) => {
+        const lo = Math.min(other.a[i]!, other.b[i]!), hi = Math.max(other.a[i]!, other.b[i]!)
+        return BigInt(Math.max(lo - 2 * coord, 2 * coord - hi, 0))
+      })
       const min = BigInt(via.drillNm + 2 * (other.radius + spacing))
-      if (4n * (dx * dx + dy * dy) <= min * min) throw new Error(`通孔钻孔间距不足：${via.id} / ${other.id}。`)
+      if (delta[0]! ** 2n + delta[1]! ** 2n <= min * min) throw new Error(`通孔钻孔间距不足：${via.id} / ${other.id}。`)
     }
-    known.push({ id: via.id, at: via.atNm, radius: Math.ceil(via.drillNm / 2) })
+    const at = via.atNm.map(coord => 2 * coord)
+    known.push({ id: via.id, a: at, b: at, radius: Math.ceil(via.drillNm / 2) })
   }
 }
 function unchangedObjects(data: Observation) {

@@ -6,7 +6,8 @@ import { invokeEasyedaCli } from './easyeda-cli.js'
 import type { PcbInspectTarget } from './pcb-inspect.js'
 
 type Connection = { partId: string; padNumber: string }
-type Terminal = { id: string; net: string; layer: number; foundLines: string[]; drillDiameter?: number }
+type Terminal = { id: string; net: string; layer: number; foundLines: string[]; drillDiameter?: number;
+  slot?: { width: number; length: number; rotation: number; offset: number[] } }
 type Copper = { id: string; kind: 'line'; layer: number } | { id: string; kind: 'throughVia' | 'throughPad' }
 type Node = Copper & { neighbors: string[] }
 type Capture = { terminals: [Terminal, Terminal]; nodes: Node[]; reasons: string[] }
@@ -39,40 +40,66 @@ async function capture() {
   const nm=value=>BigInt(Math.sign(value)*Math.round(Math.abs(value)*25400));
   const lineGeometry=item=>[item.getState_StartX(),item.getState_StartY(),item.getState_EndX(),item.getState_EndY(),item.getState_LineWidth()];
   const validLine=g=>g.every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) && g[4]>0 && (g[0]!==g[2] || g[1]!==g[3]);
+  const observedError=nm(0.3); // Bound tenth-mil center/land rounding and drill endpoint quantization.
+  const quarter=angle=>((angle/90)%4+4)%4;
+  const turn=(x,y,angle)=>[[x,y],[-y,x],[-x,-y],[y,-x]][quarter(angle)];
+  function capsule(x,y,angle,length,width) {
+    const [dx,dy]=turn(length-width,0n,angle);
+    return {a:[2n*x-dx,2n*y-dy],b:[2n*x+dx,2n*y+dy],radius:width};
+  }
+  function distanceSq([x,y], {a,b}) {
+    const clamp=(v,l,r)=>v<l?l:v>r?r:v;
+    const [lx,rx]=a[0]<=b[0]?[a[0],b[0]]:[b[0],a[0]], [by,ty]=a[1]<=b[1]?[a[1],b[1]]:[b[1],a[1]];
+    return (x-clamp(x,lx,rx))**2n+(y-clamp(y,by,ty))**2n;
+  }
+  function opening(plated) {
+    const [x,y,rotation,,hole,slot]=plated;
+    if (!slot) return capsule(nm(x),nm(y),0,nm(hole[1]),nm(hole[1]));
+    const [dx,dy]=turn(nm(slot.offset[0]),nm(slot.offset[1]),rotation);
+    return capsule(nm(x)+dx,nm(y)+dy,rotation+slot.rotation,nm(slot.length),nm(slot.width));
+  }
   function platedPad(item) {
     const hole=item.getState_Hole?.(), pad=item.getState_Pad?.(), special=item.getState_SpecialPad?.();
     const x=item.getState_X?.(), y=item.getState_Y?.(), rotation=item.getState_Rotation?.();
     if (!twoLayer || item.getState_Layer?.()!==12 || item.getState_Metallization?.()!==true ||
-        item.getState_HoleOffsetX?.()!==0 || item.getState_HoleOffsetY?.()!==0 || !Array.isArray(special) || special.length ||
-        !Array.isArray(hole) || hole.length!==2 || hole[0]!=='ROUND' || !Array.isArray(pad) ||
+        !Array.isArray(special) || special.length || !Array.isArray(hole) || !Array.isArray(pad) ||
         !Number.isFinite(rotation) || ![x,y,hole[1],pad[1],pad[2]].every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) ||
         hole[1]<=0 || Math.min(pad[1],pad[2])<=hole[1]) return null;
     const [shape,width,height,radius]=pad;
+    const offset=[item.getState_HoleOffsetX?.(),item.getState_HoleOffsetY?.()];
+    if (hole[0]==='SLOT' && hole.length===3 && shape==='OVAL' && pad.length===3 && width!==height && rotation%90===0) {
+      const angle=item.getState_HoleRotation?.();
+      if (!Number.isFinite(angle) || angle%90!==0 || ![hole[2],...offset].every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) ||
+          hole[2]<=hole[1]) return null;
+      const plated=[x,y,rotation,pad,hole,{width:hole[1],length:hole[2],rotation:angle,offset}];
+      const cut=opening(plated), land=capsule(nm(x),nm(y),rotation+(height>width?90:0),nm(Math.max(width,height)),nm(Math.min(width,height)));
+      const allowed=land.radius-cut.radius-observedError;
+      return allowed>0n && [cut.a,cut.b].every(p=>distanceSq(p,land)<allowed**2n) ? plated : null;
+    }
+    if (hole.length!==2 || hole[0]!=='ROUND' || offset.some(value=>value!==0)) return null;
     if (!(shape==='ELLIPSE' && pad.length===3 && width===height ||
           shape==='RECT' && pad.length===4 && radius===0 && rotation%90===0)) return null;
     return [x,y,rotation,pad,hole];
   }
   function outsideOpening(line, plated) {
-    const [x,y,,,hole]=plated;
     const [x1,y1,x2,y2,width]=line.map(nm);
-    const limit=nm(hole[1])-width;
+    const cut=opening(plated);
+    const limit=cut.radius-width+(plated[5]?observedError:0n);
     if (limit<=0n) return true;
-    return [[x1,y1],[x2,y2]].some(([px,py])=>4n*((px-nm(x))**2n+(py-nm(y))**2n)>=limit**2n);
+    return [[2n*x1,2n*y1],[2n*x2,2n*y2]].some(p=>distanceSq(p,cut)>=limit**2n);
   }
   // The renderer does not always return pad adjacency for a drawn line.
   // A line from the center to outside the opening must cross a complete annulus.
   function crossesCenteredAnnulus(line, plated) {
-    const [x,y,,shape,hole]=plated;
+    const [x,y,,shape,,slot]=plated;
     if (!validLine(line)) return false;
     const cx=nm(x), cy=nm(y), [x1,y1,x2,y2]=line.map(nm);
     const start=x1===cx && y1===cy, end=x2===cx && y2===cy;
     if (start===end) return false;
-    // Allow for the native tenth-mil pad center and copper quantization.
-    const observedError=nm(0.3);
-    const holeLimit=nm(hole[1])+observedError;
-    if (nm(Math.min(shape[1],shape[2]))<=holeLimit) return false;
-    const dx=(start ? x2 : x1)-cx, dy=(start ? y2 : y1)-cy;
-    return 4n*(dx*dx+dy*dy)>holeLimit**2n;
+    const cut=opening(plated), at=[2n*cx,2n*cy];
+    if (!slot && nm(Math.min(shape[1],shape[2]))<=cut.radius+observedError) return false;
+    if (cut.radius<=observedError || distanceSq(at,cut)>=(cut.radius-observedError)**2n) return false;
+    return distanceSq(start ? [2n*x2,2n*y2] : [2n*x1,2n*y1],cut)>(cut.radius+observedError)**2n;
   }
   const barrelPins=new Map();
   let barrelPads;
@@ -181,11 +208,11 @@ async function capture() {
     const plated=platedPad(pin);
     if (typeof p.id!=='string' || typeof p.net!=='string' || !p.net ||
         !plated && (![1,2].includes(p.layer) || pin.getState_Hole()!=null)) {
-      throw Error('连通核对要求有网名的单层贴片焊盘或受支持的圆形镀通孔焊盘。');
+      throw Error('连通核对要求有网名的单层贴片焊盘或受支持的镀通孔焊盘。');
     }
     const contact=plated ? {...p,kind:'throughPad',plated} : p;
     const adjacent=[...await pin.getConnectedPrimitives(false)];
-    padData.push({...p,...(plated ? {drillDiameter:plated[4][1]} : {}),
+    padData.push({...p,...(plated ? plated[5] ? {slot:plated[5]} : {drillDiameter:plated[4][1]} : {}),
       foundLines:[...new Set(adjacent.map(item=>identify(item,p.net,contact)).filter(Boolean))].sort()});
   }
   if (padData[0].id === padData[1].id) throw Error('两个端点对应同一个焊盘。');

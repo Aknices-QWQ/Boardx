@@ -8,10 +8,11 @@ import { dirname, join } from 'node:path'
 
 type Target = { projectUuid: string; pcbUuid: string }
 type Row = Record<string, unknown>
-const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads'] as const
+const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots'] as const
 type Category = typeof observedKeys[number]
 type Comparable = Record<Category, Map<string, unknown>>
-const maps = (): Comparable => ({ components: new Map(), pads: new Map(), lines: new Map(), polylines: new Map(), vias: new Map(), throughPads: new Map() })
+const maps = (): Comparable => ({ components: new Map(), pads: new Map(), lines: new Map(), polylines: new Map(), vias: new Map(),
+  throughPads: new Map(), platedSlots: new Map() })
 
 function record(value: unknown): Row {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('PCB 记录结构无法核验。')
@@ -75,18 +76,32 @@ function plainThroughPad(shape: unknown, drill: unknown, x: unknown, y: unknown,
     kind === 'RECT' ? angle(rotation) % 180_000_000 : 0]
 }
 
+function platedSlot(shape: unknown, hole: unknown[], x: unknown, y: unknown, rotation: unknown, holeRotation: unknown,
+  offsetX: unknown, offsetY: unknown) {
+  if (!Array.isArray(shape) || shape.length !== 3 || shape[0] !== 'OVAL' || hole.length !== 3) return
+  const landRotation = angle(rotation)
+  // Both native APIs store the slot angle and offset relative to the land.
+  const slotRotation = (angle(holeRotation) + landRotation) % 360_000_000
+  const [width, length] = hole.slice(1).map(nm)
+  if (landRotation % 90_000_000 || slotRotation % 90_000_000 || width! <= 0 || length! <= width! ||
+      Math.min(nm(shape[1]), nm(shape[2])) <= width!) return
+  return [units(x, 10), units(y, 10), units(shape[1], 10), units(shape[2], 10), landRotation % 180_000_000,
+    width, length, slotRotation % 180_000_000, nm(offsetX), nm(offsetY)]
+}
+
 function canvasThroughPad(item: Row) {
-  if (item.Layer !== 12 || item.Metallization !== true || item.HoleOffsetX !== 0 || item.HoleOffsetY !== 0 ||
-      !Array.isArray(item.Hole) || item.Hole.length !== 2 || item.Hole[0] !== 'ROUND' ||
+  if (item.Layer !== 12 || item.Metallization !== true || !Array.isArray(item.Hole) ||
       !Array.isArray(item.SpecialPad) || item.SpecialPad.length !== 0) return
-  return plainThroughPad(item.Pad, item.Hole[1], item.X, item.Y, item.Rotation)
+  if (item.Hole[0] === 'SLOT') return platedSlot(item.Pad, item.Hole, item.X, item.Y, item.Rotation, item.HoleRotation, item.HoleOffsetX, item.HoleOffsetY)
+  if (item.Hole.length === 2 && item.Hole[0] === 'ROUND' && item.HoleOffsetX === 0 && item.HoleOffsetY === 0) {
+    return plainThroughPad(item.Pad, item.Hole[1], item.X, item.Y, item.Rotation)
+  }
 }
 
 function savedThroughPad(pad: Row, pose: number[]) {
   const hole = pad.hole as Row | null | undefined
   const land = pad.defaultPad as Row | null | undefined
-  if (pad.layerId !== 12 || pad.padType !== 'NORMAL' || pad.plated !== true || hole?.holeType !== 'ROUND' ||
-      hole.width !== hole.height || pad.padOffsetX !== 0 || pad.padOffsetY !== 0 || !land ||
+  if (pad.layerId !== 12 || pad.padType !== 'NORMAL' || pad.plated !== true || !hole || !land ||
       !Array.isArray(pad.specialPad) || pad.specialPad.length !== 0) return
   const [layer, x, y, rotation] = pose as [number, number, number, number]
   if (layer !== 1 || rotation % 90_000_000) return
@@ -94,8 +109,16 @@ function savedThroughPad(pad: Row, pose: number[]) {
   const offsets = [[dx, dy], [-dy, dx], [-dx, -dy], [dy, -dx]]
   const [rx, ry] = offsets[rotation / 90_000_000]!
   const shape = [land.padType, land.width, land.height, ...(land.padType === 'RECT' ? [land.radius] : [])]
-  return plainThroughPad(shape, hole.width, (x + rx!) / 25_400, (y + ry!) / 25_400,
-    (angle(pad.padAngle) + rotation) / 1_000_000)
+  const position = [(x + rx!) / 25_400, (y + ry!) / 25_400, (angle(pad.padAngle) + rotation) / 1_000_000] as const
+  if (hole.holeType === 'SLOT') {
+    // The footprint stores length in width; the canvas exposes [minor, major].
+    const geometry = platedSlot(shape, ['SLOT', hole.height, hole.width], ...position,
+      pad.relativeAngle, pad.padOffsetX, pad.padOffsetY)
+    if (geometry) return { category: 'platedSlots' as const, geometry }
+  } else if (hole.holeType === 'ROUND' && hole.width === hole.height && pad.padOffsetX === 0 && pad.padOffsetY === 0) {
+    const geometry = plainThroughPad(shape, hole.width, ...position)
+    if (geometry) return { category: 'throughPads' as const, geometry }
+  }
 }
 
 function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId: string) {
@@ -185,7 +208,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     const pad = typeof footprintId === 'string' ? footprints.get(footprintId)?.get(pin) as Row | undefined : undefined
     if (!pose || !pad || pad.num !== number) continue
     const geometry = savedThroughPad(pad, pose)
-    if (geometry) put(board.throughPads, id, geometry)
+    if (geometry) put(board[geometry.category], id, geometry.geometry)
   }
   for (const [id, pose] of board.components) board.components.set(id, [designators.get(id) ?? null, pose])
   return { saved: board, unsupportedVias }
@@ -251,7 +274,7 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   }
   const objects = record(live.objects)
   const unobserved: Category[] = []
-  const rows = (kind: Exclude<Category, 'throughPads'>): Row[] => {
+  const rows = (kind: Exclude<Category, 'throughPads' | 'platedSlots'>): Row[] => {
     const category = objects[kind] as { status?: unknown; value?: unknown } | undefined
     if (category?.status === 'observed' && Array.isArray(category.value)) return category.value.map(record)
     unobserved.push(kind)
@@ -282,13 +305,17 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
     if (topOwners.has(text(pad.ParentComponentPrimitiveId))) {
       const geometry = canvasThroughPad(pad)
       const globalGeometry = canvasThroughPad(row)
-      if (JSON.stringify(geometry) !== JSON.stringify(globalGeometry)) {
-        if (!unobserved.includes('throughPads')) unobserved.push('throughPads')
-      } else if (geometry) put(actual.throughPads, row.PrimitiveId, geometry)
+      const kind = (item: Row): 'platedSlots' | 'throughPads' => Array.isArray(item.Hole) && item.Hole[0] === 'SLOT' ? 'platedSlots' : 'throughPads'
+      const expected = kind(pad), reported = kind(row)
+      if (JSON.stringify(geometry) !== JSON.stringify(globalGeometry) || expected !== reported) {
+        for (const key of [expected, reported]) if (!unobserved.includes(key)) unobserved.push(key)
+      } else if (geometry) put(actual[expected], row.PrimitiveId, geometry)
     }
   }
   if (owned.size !== actual.pads.size && !unobserved.includes('pads')) unobserved.push('pads')
-  if (saved.throughPads.size && unobserved.includes('pads') && !unobserved.includes('throughPads')) unobserved.push('throughPads')
+  for (const key of ['throughPads', 'platedSlots'] as const) {
+    if (saved[key].size && unobserved.includes('pads') && !unobserved.includes(key)) unobserved.push(key)
+  }
   for (const row of rows('lines')) put(actual.lines, row.PrimitiveId, trace(row.Layer, row.Net, row.LineWidth, row.StartX, row.StartY, row.EndX, row.EndY))
   for (const row of rows('polylines')) {
     if (integer(row.Layer) === 11) put(actual.polylines, row.PrimitiveId, polyline(row.Layer, row.Net, row.LineWidth, row.path))
@@ -315,8 +342,8 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   return { target, pcbName: title, boardName, draftState: live.draftState, sourceRevision, manifestRevision, boardRevision,
     parity: differences.length ? 'different' : unobserved.length ? 'unknown' : 'matched',
     checked: Object.fromEntries(observedKeys.filter(kind => !unobserved.includes(kind) &&
-      (kind !== 'throughPads' || saved[kind].size || actual[kind].size)).map(kind => [kind, { saved: saved[kind].size, canvas: actual[kind].size }])),
+      (kind !== 'throughPads' && kind !== 'platedSlots' || saved[kind].size || actual[kind].size)).map(kind => [kind, { saved: saved[kind].size, canvas: actual[kind].size }])),
     unobserved, differenceCount: differences.length, differences: differences.slice(0, 30),
-    limits: ['padNetsAndConcentricRoundPlatedPadGeometryOnly', 'padCanvasCopperAndCentersAtTenthMil', 'straightLinesOnly',
+    limits: ['padNetsAndSupportedPlatedPadGeometryOnly', 'padCanvasCopperAndCentersAtTenthMil', 'straightLinesOnly',
       'boardOutlinePolylinesOnly', 'plainThroughViaGeometryOnly', 'nativeDrcNotRun', 'notWriteAuthorization'] }
 }

@@ -129,6 +129,31 @@ test('reports changes to a plain through via and leaves unsupported via records 
   assert.deepEqual(exemptInnerLayer.unobserved, ['vias'])
 })
 
+test('compares saved plated slot axes and signed offsets after a quarter-turn', async t => {
+  const { compare, pcbPath, source, observation } = await fixture(t)
+  const footprint = line('PAD', { layerId: 12, num: '1', padType: 'NORMAL', centerX: -100, centerY: 0, padAngle: 0, relativeAngle: 90,
+    plated: true, hole: { holeType: 'SLOT', width: 59.055, height: 31.496 }, padOffsetX: -0.006, padOffsetY: -0.003,
+    defaultPad: { padType: 'OVAL', width: 47.244, height: 78.74 }, specialPad: [] }, 'pin')
+  const attr = line('ATTR', { parentId: 'c1', key: 'Footprint', value: 'library' })
+  const saved = source.replace(line('COMPONENT', { x: 900 }, 'c1'), footprint).replace(
+    line('ATTR', { parentId: 'c1', key: 'Designator', value: 'C1' }), `${attr}|\r\n${line('ATTR', { parentId: 'c1', key: 'Designator', value: 'C1' })}`)
+  await writeFile(pcbPath, saved)
+  const pad = observation.objects.components.value[0]!.pads[0]!
+  const globalPad = observation.objects.pads.value[0]!
+  const native = { Layer: 12, Metallization: true, Hole: ['SLOT', 31.496, 59.055], HoleOffsetX: -0.006, HoleOffsetY: -0.003, HoleRotation: 90,
+    SpecialPad: [], Pad: ['OVAL', 47.2, 78.7], X: 30, Y: -67.6, Rotation: 270 }
+  Object.assign(pad, native)
+  Object.assign(globalPad, native)
+  const same = await compare()
+  assert.equal(same.parity, 'matched')
+  assert.deepEqual(same.checked.platedSlots, { saved: 1, canvas: 1 })
+  for (const changed of [{ HoleRotation: 0 }, { HoleOffsetX: 0.006 }, { Hole: ['SLOT', 31.496, 56] }, { Pad: ['OVAL', 48, 78.7] }]) {
+    Object.assign(pad, native, changed)
+    Object.assign(globalPad, native, changed)
+    assert.deepEqual((await compare()).differences, [{ category: 'platedSlots', id: 'c1pin', status: 'changed' }])
+  }
+})
+
 test('rejects concurrent board or manifest changes and a file with the wrong PCB identity', async t => {
   const { compare, projectPath, pcbPath, source, manifest, observation } = await fixture(t)
   await assert.rejects(compare(async () => {

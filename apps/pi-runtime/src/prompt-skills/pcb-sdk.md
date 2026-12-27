@@ -18,6 +18,7 @@ def run(project, pcb):
 - 用仅包含 `target` 和 `planId` 的 `pcb_sdk_run` 重新验证缓存候选。用 `{target, planId, trial: true}` 在当前文件夹工程的临时副本中做真实 CLI/EDA 试验；它不写源工程。只在回执 `status: "verified_on_copy"` 时报告该候选在副本上已保存、复开核验通过。`readyForWrite: false` 仍成立；目前没有 SDK 候选提交到用户 PCB 的工具。
 - 若旧计划的重验结果为 `projectionOutdated: true`，用同一 `snapshotId` 重新规划再试验，不能用旧的 `planId` 写入副本。
 - 两层板上已建模的圆形镀通孔焊盘可用 `pad.through` 与 `pad.drill_diameter`（纳米）识别。走线必须实际接触铜环；同网名或落在钻孔里不会构成连通。原生连通回执的 `throughPadIds` 列出路径中的跨层焊盘。
+- 已建模的镀铜槽孔同样返回 `pad.through`；`pad.slot_width` 是孔宽（纳米），`pad.slot_endpoints` 是槽孔中心线的两个板坐标。槽孔外铜与开孔分别参与核对，不以包围圆替代槽轴。
 - `verified_on_copy` 结果中的 `artifactId` 可用 `pcb_sdk_run {target, planId, publish:{artifactId,directory}}` 发布到工作区的全新目录，已有目录不覆盖。回执为 `published_copy` 才报告已发布。回执丢失时用同一请求加 `checkOnly:true`，或传 `{target,publicationId}` 只读核对。副本发布不提交原板。
 
 - `pcb_inspect` 的 `compareSchematic: true` 与 PCB 快照 `snapshotId` 一起使用。需要对应原理图页处于活动状态，用其实时网表比对 PCB 缓存的焊盘网络。

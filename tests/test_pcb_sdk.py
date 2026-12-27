@@ -364,6 +364,43 @@ class ThroughViaTests(unittest.TestCase):
 
 
 class PlatedPadTests(unittest.TestCase):
+    def test_offset_slot_keeps_its_opening_and_direction_on_both_layers(self):
+        data = native_fixture()
+        c = data["objects"]["components"]["value"][0]
+        c["pads"][1].update(Layer=12, Metallization=True, Hole=["SLOT", 30, 60], HoleOffsetX=2, HoleOffsetY=-1,
+                            HoleRotation=90, Pad=["OVAL", 46, 80], X=200, Y=110, Rotation=0)
+        snapshot = project_observation(data)
+        legacy = project_observation(data, include_slots=False)
+        request = {"snapshot": data, "snapshotKind": "easyeda-observation", "target": data["target"],
+                   "scope": {"id": "legacy", "areaNm": [[0, 0], [1, 0], [0, 1]],
+                             "movableParts": [], "nets": [], "layers": ["Top"]}}
+        self.assertTrue(_board(request, replay_snapshot_id=legacy.id)[1])
+        board = Board(BoardSnapshot.from_dict(snapshot.to_dict()), Scope("slot", snapshot.outline.outer, (), {"VDD"}, {"Top", "Bottom"}))
+        slot = board.part("C1").pad("2")
+        q = lambda x, y: point(mil(x), mil(y))
+        self.assertEqual(slot.slot_endpoints, (q(202, 94), q(202, 124)))
+        self.assertEqual(slot.slot_width, mil(30))
+        self.assertIsNone(slot.drill_diameter)
+        self.assertIn('mask="url(#slot-', board.render(layer="Bottom"))
+
+        ring = board.fork("annulus")
+        ring.trace(net="VDD", layer="Top", width=mil(5), points=[q(140, 110), slot.center])
+        ring.trace(net="VDD", layer="Bottom", width=mil(5), points=[slot.center, q(260, 110)])
+        ring.require_connection("c.1", "c.2")
+        self.assertFalse(any(i.status == "fail" for i in ring.check().issues))
+        empty = board.fork("inside the slot")
+        empty.trace(net="VDD", layer="Top", width=mil(5), points=[q(202, 98), q(202, 120)])
+        empty.require_connection("c.1", "c.2")
+        self.assertTrue({"CONNECTION_OPEN", "COPPER_INSIDE_PAD_DRILL"} <= codes(empty.check()))
+
+        for x, expected in ((225, True), (237, False)):
+            with self.subTest(x=x):
+                clearance = board.fork("drill spacing must use the slot axis")
+                clearance.through_via(net="VDD", at=q(x, 109), drill=mil(10), diameter=mil(20))
+                with_rules = Board(replace(board.snapshot, rules=Rules("fixture", mil(5), 0, 0, mil(5), mil(2), mil(5))), board.scope)
+                variant = replace(clearance.change_set(), base_snapshot_id=with_rules.snapshot.id, base_revision=with_rules.snapshot.revision)
+                self.assertEqual("PAD_DRILL_SPACING" in codes(with_rules.verify(variant)), expected)
+
     def test_annular_land_connects_both_layers_without_filling_the_drill(self):
         base = fixture()
         local = at(0, 0)

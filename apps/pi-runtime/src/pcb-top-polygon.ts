@@ -6,7 +6,7 @@ import { inflateRawSync } from 'node:zlib'
 import { digest } from './design-store.js'
 import { invokeEasyedaCli } from './easyeda-cli.js'
 import type { PcbInspectTarget } from './pcb-inspect.js'
-import type { PouredContour } from './pcb-saved-source.js'
+import type { NonPlatedSlot, PouredContour } from './pcb-saved-source.js'
 
 const maxArchive = 2 * 1024 * 1024
 // A flash origin and its macro vertices are each quantized on the 10 nm export grid.
@@ -75,30 +75,56 @@ const box = (points: Point[], rx = 0, ry = rx): Box => [Math.min(...points.map(p
   Math.min(...points.map(p => p[1]!)) - ry, Math.max(...points.map(p => p[0]!)) + rx, Math.max(...points.map(p => p[1]!)) + ry]
 const touches = (a: Box, b: Box) => a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 
-function drillBounds(source: string, plating: string) {
+function drillCuts(source: string, plating: string) {
   const lines = source.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean)
   if (lines[0] !== `;TYPE=${plating}` || lines.at(-1) !== 'M30') throw new Error('钻孔制造格式无法核验。')
   const diameters = new Map<string, number>()
-  const results: Box[] = []
-  let radius: number | undefined
+  const results: { points: Point[]; widthNm: number }[] = []
+  let widthNm: number | undefined
   let header = 0
   for (const line of lines.slice(0, -1)) {
     if (line.startsWith(';')) continue
     if (line === ['M48', 'METRIC,LZ,0000.00000', '%', 'G05', 'G90'][header]) { header++; continue }
     const definition = /^T(\d{2})C(\d{1,3}\.\d{1,5})$/.exec(line)
     if (header === 2 && definition && !diameters.has(definition[1]!) && Number(definition[2]) > 0) {
-      diameters.set(definition[1]!, Math.ceil(Number(definition[2]) * 500_000)); continue
+      diameters.set(definition[1]!, roundNm(definition[2]!)); continue
     }
     const tool = /^T(\d{2})$/.exec(line)
-    if (header === 5 && tool && diameters.has(tool[1]!)) { radius = diameters.get(tool[1]!); continue }
+    if (header === 5 && tool && diameters.has(tool[1]!)) { widthNm = diameters.get(tool[1]!); continue }
     const cut = new RegExp(`^${drillPoint}(?:G85${drillPoint})?$`).exec(line)
-    if (header !== 5 || radius === undefined || !cut) throw new Error('钻孔制造指令无法核验。')
+    if (header !== 5 || widthNm === undefined || !cut) throw new Error('钻孔制造指令无法核验。')
     const points = [[roundNm(cut[1]!), roundNm(cut[2]!)]]
     if (cut[3]) points.push([roundNm(cut[3]), roundNm(cut[4]!)])
-    results.push(box(points, radius + exportToleranceNm))
+    results.push({ points, widthNm })
   }
   if (header !== 5) throw new Error('缺少可核对的钻孔制造文件。')
   return results
+}
+
+const drillBox = ({ points, widthNm }: ReturnType<typeof drillCuts>[number]) => box(points, Math.ceil(widthNm / 2) + exportToleranceNm)
+
+function drillBounds(source: string, plating: string) {
+  return drillCuts(source, plating).map(drillBox)
+}
+
+export function confirmNonPlatedSlots(archive: Buffer, slots: NonPlatedSlot[]) {
+  const [, , pth, npth] = unzipEvidence(archive)
+  const plated = drillBounds(pth!, 'PLATED')
+  const unplated = drillCuts(npth!, 'NON_PLATED')
+  const used = new Set<number>()
+  const verified = slots.map(slot => {
+    const points = [slot.startNm, slot.endNm]
+    const close = (a: Point, b: Point) => a.every((coord, i) => Math.abs(coord - b[i]!) <= exportToleranceNm)
+    const matches = unplated.flatMap((cut, i) => cut.points.length === 2 && Math.abs(cut.widthNm - slot.widthNm) <= exportToleranceNm &&
+      (close(points[0]!, cut.points[0]!) && close(points[1]!, cut.points[1]!) ||
+       close(points[0]!, cut.points[1]!) && close(points[1]!, cut.points[0]!)) ? [i] : [])
+    if (matches.length !== 1 || used.has(matches[0]!) || plated.some(bounds => touches(bounds, drillBox({ points, widthNm: slot.widthNm })))) {
+      throw new Error(`制造钻孔文件无法独立核验非镀槽孔：${slot.id}。`)
+    }
+    used.add(matches[0]!)
+    return slot
+  })
+  return { exportDigest: digest(archive), slots: verified }
 }
 
 function copperEvidence(source: string) {

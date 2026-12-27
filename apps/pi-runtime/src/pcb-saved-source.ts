@@ -10,6 +10,8 @@ type Target = { projectUuid: string; pcbUuid: string }
 type Row = Record<string, unknown>
 export type PlacementIdentityTarget = { deviceUuid: string; libraryUuid: string; x: number; y: number; rotation?: number; layer: number }
 export type PouredContour = { id: string; ownerId: string; net: string; layer: number; contourNm: number[][]; edgeWidthNm: number }
+export type NonPlatedSlot = { id: string; startNm: number[]; endNm: number[]; widthNm: number }
+type SlotRecord = Omit<NonPlatedSlot, 'id'> & { number: string; landNm: number; locked: boolean }
 const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'] as const
 const optionalGeometry = new Set<string>(['throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'])
 type Category = typeof observedKeys[number]
@@ -72,23 +74,37 @@ function roundNonPlatedHole(x: unknown, y: unknown, drill: unknown, land: unknow
   if (hole > 0 && outer > 0 && typeof locked === 'boolean') return [text(number), nm(x), nm(y), hole, outer, locked]
 }
 
+function slottedNonPlatedHole(x: unknown, y: unknown, width: unknown, length: unknown, land: unknown,
+  rotation: unknown, holeRotation: unknown, number: unknown, locked: unknown): SlotRecord | undefined {
+  const widthNm = nm(width), landNm = nm(land), span = nm(length) - widthNm
+  const padAngle = angle(rotation), slotAngle = (padAngle + angle(holeRotation)) % 180_000_000
+  if (padAngle % 90_000_000 || slotAngle % 90_000_000 || widthNm <= 0 || landNm <= 0 || landNm > widthNm ||
+      span <= 0 || span % 2 || typeof locked !== 'boolean') return
+  const cx = nm(x), cy = nm(y)
+  const dx = slotAngle === 0 ? span / 2 : 0, dy = slotAngle === 0 ? 0 : span / 2
+  return { startNm: [cx - dx, cy - dy], endNm: [cx + dx, cy + dy], widthNm, number: text(number), landNm, locked }
+}
+
 function savedNonPlatedHole(row: Row) {
   const hole = row.hole as Row | undefined
   const land = row.defaultPad as Row | undefined
   if (row.layerId !== 12 || row.plated !== false || row.netName !== '' || row.padType !== 'NORMAL' ||
       row.padOffsetX !== 0 || row.padOffsetY !== 0 || !Array.isArray(row.specialPad) || row.specialPad.length ||
-      !Array.isArray(row.unusedInnerLayers) || row.unusedInnerLayers.length ||
-      hole?.holeType !== 'ROUND' || hole.width !== hole.height || land?.padType !== 'ELLIPSE' || land.width !== land.height) return
-  return roundNonPlatedHole(row.centerX, row.centerY, hole.width, land.width, row.num, row.locked)
+      !Array.isArray(row.unusedInnerLayers) || row.unusedInnerLayers.length || land?.padType !== 'ELLIPSE' || land.width !== land.height) return
+  if (hole?.holeType === 'ROUND' && hole.width === hole.height) return roundNonPlatedHole(row.centerX, row.centerY, hole.width, land.width, row.num, row.locked)
+  if (hole?.holeType === 'SLOT') return slottedNonPlatedHole(row.centerX, row.centerY, hole.height, hole.width, land.width,
+    row.padAngle, row.relativeAngle, row.num, row.locked)
 }
 
 function canvasNonPlatedHole(row: Row) {
   const { Hole: hole, Pad: land } = row
   if (row.ParentComponentPrimitiveId !== null || row.Layer !== 12 || row.Metallization !== false || row.Net !== '' ||
       row.HoleOffsetX !== 0 || row.HoleOffsetY !== 0 || !Array.isArray(row.SpecialPad) || row.SpecialPad.length ||
-      !Array.isArray(hole) || hole.length !== 2 || hole[0] !== 'ROUND' ||
+      !Array.isArray(hole) ||
       !Array.isArray(land) || land.length !== 3 || land[0] !== 'ELLIPSE' || land[1] !== land[2]) return
-  return roundNonPlatedHole(row.X, row.Y, hole[1], land[1], row.PadNumber, row.PrimitiveLock)
+  if (hole[0] === 'ROUND' && hole.length === 2) return roundNonPlatedHole(row.X, row.Y, hole[1], land[1], row.PadNumber, row.PrimitiveLock)
+  if (hole[0] === 'SLOT' && hole.length === 3) return slottedNonPlatedHole(row.X, row.Y, hole[1], hole[2], land[1],
+    row.Rotation, row.HoleRotation, row.PadNumber, row.PrimitiveLock)
 }
 
 function plainThroughPad(shape: unknown, drill: unknown, x: unknown, y: unknown, rotation: unknown) {
@@ -562,8 +578,16 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
       else if (JSON.stringify(before.get(id)) !== JSON.stringify(after.get(id))) differences.push({ category, id, status: 'changed' })
     }
   }
+  const nonPlatedSlots: NonPlatedSlot[] = []
+  for (const [id, value] of saved.nonPlatedHoles) {
+    if (Array.isArray(value)) continue // Round openings use the existing tuple representation.
+    const { startNm, endNm, widthNm } = value as SlotRecord
+    nonPlatedSlots.push({ id, startNm, endNm, widthNm })
+  }
+  nonPlatedSlots.sort((a, b) => a.id.localeCompare(b.id))
   signal?.throwIfAborted()
   return { target, pcbName: title, boardName, draftState: live.draftState, sourceRevision, manifestRevision, boardRevision,
+    ...(nonPlatedSlots.length ? { nonPlatedSlots } : {}),
     ...(placementIdentity ? { placementIdentity } : {}),
     ...(checkTopPolygons ? { topPolygonContours } : {}),
     ...(checkPouredCopper ? { pouredContours } : {}),

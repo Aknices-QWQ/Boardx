@@ -177,6 +177,27 @@ test('reconciles a standalone round NPTH independently of electrical pad invento
   assert.deepEqual((await compare()).differences, [{ category: 'nonPlatedHoles', id: 'mount', status: 'savedOnly' }])
 })
 
+test('reconciles a standalone non-plated slot with the native dimensional and rotation conventions', async t => {
+  const { compare, pcbPath, source, observation } = await fixture(t)
+  const record = line('PAD', { layerId: 12, padType: 'NORMAL', plated: false, num: 'MS1', netName: '',
+    centerX: 130, centerY: -55, padAngle: 90, relativeAngle: 0, hole: { holeType: 'SLOT', width: 60, height: 20 },
+    defaultPad: { padType: 'ELLIPSE', width: 7, height: 7 }, padOffsetX: 0, padOffsetY: 0,
+    locked: false, unusedInnerLayers: [], specialPad: [] }, 'slot')
+  await writeFile(pcbPath, `${source}|\r\n${record}`)
+  const live = { PrimitiveId: 'slot', ParentComponentPrimitiveId: null, PadNumber: 'MS1', Net: '', Rotation: 90, HoleRotation: 0,
+    Layer: 12, Metallization: false, X: 130, Y: -55, Hole: ['SLOT', 20, 60], Pad: ['ELLIPSE', 7, 7],
+    HoleOffsetX: 0, HoleOffsetY: 0, SpecialPad: [], PrimitiveLock: false }
+  observation.objects.pads.value.push(live)
+  const matched = await compare()
+  assert.equal(matched.parity, 'matched')
+  assert.deepEqual(matched.nonPlatedSlots, [{ id: 'slot', startNm: [3_302_000, -1_905_000], endNm: [3_302_000, -889_000], widthNm: 508_000 }])
+  live.HoleRotation = 90
+  assert.deepEqual((await compare()).differences, [{ category: 'nonPlatedHoles', id: 'slot', status: 'changed' }])
+  live.HoleRotation = 0
+  live.Pad = ['ELLIPSE', 30, 30]
+  assert.deepEqual((await compare()).differences, [{ category: 'nonPlatedHoles', id: 'slot', status: 'savedOnly' }])
+})
+
 test('compares materialized pour islands, independent of ring order and template outline', async t => {
   const { projectPath, pcbPath, source, observation } = await fixture(t)
   const path = [10, -10, 'L', 20, -10, 20, -20, 10, -20, 10, -10]

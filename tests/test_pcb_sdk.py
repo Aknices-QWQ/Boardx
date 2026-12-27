@@ -382,6 +382,19 @@ class ThroughViaTests(unittest.TestCase):
             draft.through_via(net="VDD", at=at(offset, 12), drill=mm(".3"), diameter=mm(".6"))
             self.assertEqual(codes(draft.check()), expected)
 
+    def test_non_plated_slot_uses_the_rounded_end_for_clearance_without_a_barrel(self):
+        hole = NonPlatedHole('slot', Stroke(at('10.6', 12), at('11.4', 12), mm('.6')))
+        snapshot = replace(self.board.snapshot, non_plated_holes=(hole,))
+        board = Board(BoardSnapshot.from_dict(snapshot.to_dict()), self.board.scope)
+        self.assertEqual(board.snapshot, snapshot)
+        issues = self.route(board, with_via=False).check().issues
+        self.assertIn('CONNECTION_OPEN', {issue.code for issue in issues})
+        self.assertEqual({issue.layer for issue in issues if issue.code == 'COPPER_NPTH_OVERLAP'}, {'Top', 'Bottom'})
+        for x, expected in (('12.05', {'NPTH_DRILL_SPACING'}), ('12.15', set())):
+            draft = board.fork('near the rounded end')
+            draft.through_via(net='VDD', at=at(x, 12), drill=mm('.3'), diameter=mm('.6'))
+            self.assertEqual(codes(draft.check()), expected)
+
 
 class PouredCopperTests(unittest.TestCase):
     def test_fixed_pour_proves_same_net_contact_but_excludes_the_void(self):
@@ -407,6 +420,25 @@ class PouredCopperTests(unittest.TestCase):
 
 
 class NonPlatedHoleProjectionTests(unittest.TestCase):
+    def test_native_slot_projects_width_major_axis_and_only_an_opening(self):
+        data = native_fixture()
+        row = {'PrimitiveId': 'slot', 'ParentComponentPrimitiveId': None, 'PadNumber': 'MS', 'Net': '', 'Layer': 12,
+               'Hole': ['SLOT', 20, 60], 'Pad': ['ELLIPSE', 7, 7], 'SpecialPad': [], 'Metallization': False,
+               'X': 200, 'Y': 110, 'Rotation': 90, 'HoleRotation': 0, 'HoleOffsetX': 0, 'HoleOffsetY': 0, 'PrimitiveLock': False}
+        data['objects']['pads'] = {'status': 'observed', 'value': [row]}
+        projected = project_observation(data)
+        self.assertEqual(projected.non_plated_holes, (NonPlatedHole('slot', Stroke(point(mil(200), mil(90)),
+                                                                                point(mil(200), mil(130)), mil(20))),))
+        previous = project_observation(data, include_npth_slots=False)
+        request = {'target': projected.target.to_dict(), 'snapshotKind': 'easyeda-observation', 'snapshot': data,
+                   'scope': {'id': 'slot', 'areaNm': [[0, 0], [10000000, 0], [10000000, 7000000], [0, 7000000]],
+                             'movableParts': [], 'nets': ['VDD'], 'layers': ['Top', 'Bottom']}}
+        board, outdated = _board(request, replay_snapshot_id=previous.id)
+        self.assertEqual(board.snapshot, previous)
+        self.assertTrue(outdated)
+        row['Pad'] = ['ELLIPSE', 21, 21]
+        self.assertEqual(project_observation(data).non_plated_holes, ())
+
     def test_native_round_hole_projects_as_an_opening_on_both_layers_not_a_pad_or_via(self):
         data = native_fixture()
         row = {"PrimitiveId": "mount", "ParentComponentPrimitiveId": None, "PadNumber": "MH1", "Net": "",

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { deflateRawSync } from 'node:zlib'
-import { confirmPouredCopper, confirmSolidTopPolygons } from './pcb-top-polygon.js'
+import { confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons } from './pcb-top-polygon.js'
 
 function archive(files: Record<string, string>) {
   const local = [], directory = []
@@ -65,4 +65,18 @@ test('independent Gerber pour proof requires both a dark region and the matching
   assert.deepEqual(confirmPouredCopper(evidence(pour(''), ''), expected).islands, [])
   assert.deepEqual(confirmPouredCopper(evidence(pour('G54D10*\n' + ring).replace('0.2032', '0.1524'), ''), expected).islands, [])
   assert.throws(() => confirmPouredCopper(evidence(pour('G54D10*\n' + ring).replace('G36*', '%LPC*%\nG36*'), ''), expected), /覆铜输出格式/)
+})
+
+test('non-plated slot proof requires one matching routed cut and no overlapping plated drill', () => {
+  const slot = { id: 'slot', startNm: [1_000_000, 2_000_000], endNm: [2_000_000, 2_000_000], widthNm: 300_000 }
+  const cut = 'X2.0Y2.0G85X1.0Y2.0\n'
+  const proof = (nonPlated: string, plated = 'X4.0Y4.0\n') => archive({
+    'Gerber_TopLayer.GTL': layer + 'M02*\n', 'Gerber_BottomLayer.GBL': layer + 'M02*\n',
+    'Drill_PTH_Through.DRL': drill('PLATED', plated), 'Drill_NPTH_Through.DRL': drill('NON_PLATED', nonPlated),
+  })
+  assert.deepEqual(confirmNonPlatedSlots(proof(cut), [slot]).slots, [slot])
+  assert.throws(() => confirmNonPlatedSlots(proof('X2.0Y2.0G85X2.0Y1.0\n'), [slot]), /槽孔/)
+  assert.throws(() => confirmNonPlatedSlots(proof(cut + cut), [slot]), /槽孔/)
+  assert.throws(() => confirmNonPlatedSlots(proof(cut, 'X1.5Y2.0\n'), [slot]), /槽孔/)
+  assert.throws(() => confirmNonPlatedSlots(proof(cut), [{ ...slot, widthNm: 400_000 }]), /槽孔/)
 })

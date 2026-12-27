@@ -12,8 +12,8 @@ import { Value } from '@sinclair/typebox/value'
 import { invokeEasyedaCli, withOfflinePcbTrial } from './easyeda-cli.js'
 import { inspectPcbConnection, rectangularPour } from './pcb-connectivity.js'
 import { inspectEasyedaPcb, readPcbObservation, summarizeDrc, topPolygonTerminals, type PcbInspectTarget } from './pcb-inspect.js'
-import { compareSavedPcb, matchRepouredContours, type PouredContour } from './pcb-saved-source.js'
-import { confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
+import { compareSavedPcb, matchRepouredContours, type NonPlatedSlot, type PouredContour } from './pcb-saved-source.js'
+import { confirmNonPlatedSlots, confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
 import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
 
@@ -128,7 +128,7 @@ const sizes=vias.map(via=>{
 return {holeSpacingNm,sizes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
 }
 
-function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: number, solidTopPolygons: Set<string>) {
+function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: number, solidTopPolygons: Set<string>, slots: NonPlatedSlot[]) {
   const { pads, vias: existing } = before.objects
   if (pads.status !== 'observed' || existing.status !== 'observed' || !Array.isArray(pads.value) || !Array.isArray(existing.value)) {
     throw new Error('通孔试验缺少焊盘与过孔钻孔清单。')
@@ -145,8 +145,15 @@ function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: num
   }
   const turn = (x: number, y: number, angle: number) => [[x, y], [-y, x], [-x, -y], [y, -x]][(angle / 90 % 4 + 4) % 4]!
   const known = existing.value.map(row => drill(row.PrimitiveId, row.X, row.Y, mil(row.HoleDiameter)))
+  const slotById = new Map(slots.map(slot => [slot.id, slot]))
   for (const pad of pads.value) {
     if (pad.Hole === null || solidTopPolygons.has(pad.PrimitiveId)) continue
+    const slot = slotById.get(pad.PrimitiveId)
+    if (slot) {
+      known.push({ id: slot.id, a: slot.startNm.map(value => 2 * value), b: slot.endNm.map(value => 2 * value),
+        radius: Math.ceil(slot.widthNm / 2) + 1 })
+      continue
+    }
     const hole = pad.Hole
     if (!Array.isArray(hole) || !(hole[0] === 'ROUND' && hole.length === 2 || hole[0] === 'SLOT' && hole.length === 3)) {
       throw new Error('通孔试验不能核对未知的焊盘钻孔。')
@@ -362,6 +369,15 @@ async function verifyPouredArtwork(target: PcbInspectTarget, observation: Observ
   return result
 }
 
+async function verifySlotArtwork(target: PcbInspectTarget, observation: Observation, slots: NonPlatedSlot[], signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  const result = confirmNonPlatedSlots(await exportPcbManufacturingArchive(target), slots)
+  if (unchangedObjects(await inspectEasyedaPcb(target, signal)) !== unchangedObjects(observation)) {
+    throw new Error('试验 PCB 在非镀槽孔制造导出期间发生变化。')
+  }
+  return result
+}
+
 export async function runPcbSdkTrial(workspace: string, sourcePath: string, target: PcbInspectTarget, planId: string, signal?: AbortSignal) {
   signal?.throwIfAborted()
   const plan = await verifyRecordedPlan(await realpath(workspace), target, planId, signal)
@@ -416,7 +432,8 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
     if (copied.manifestRevision !== baseline.manifestRevision || copied.boardRevision !== baseline.boardRevision) {
       throw new Error('复制前后源工程的保存版本不同，不运行试验。')
     }
-    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, pours, () => { trialWriteAttempted = true }, signal)
+    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, pours, baseline.nonPlatedSlots ?? [],
+      () => { trialWriteAttempted = true }, signal)
     await assertSourceUnchanged()
     const evidence = { planId, candidateId: candidate.candidateId, sourceTarget: target, trialTarget, trialManifest: dest,
       status: 'verified_on_copy', sourceUnchanged: true, trialWriteAttempted, ...checked, readyForWrite: false }
@@ -435,7 +452,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
 }
 
 async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed: Observation, patch: typeof patchSchema.static,
-  vias: ThroughVia[], pours: PouredContour[], onWrite: () => void, signal?: AbortSignal) {
+   vias: ThroughVia[], pours: PouredContour[], slots: NonPlatedSlot[], onWrite: () => void, signal?: AbortSignal) {
   signal?.throwIfAborted()
   const topPolygons = topPolygonTerminals(observed)
   const checked = await withOfflinePcbTrial(dest, trialTarget, async () => {
@@ -445,7 +462,8 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     if (!baselineDrc || baselineDrc.status === 'unknown') throw new Error('试验副本未取得完整原生 DRC 基线。')
     const trackConstraints = await readTrackConstraints(trialTarget, patch.operations)
     const viaConstraints = vias.length ? await readViaConstraints(trialTarget, vias) : undefined
-    if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm, new Set(topPolygons.map(pad => pad.id)))
+    if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm, new Set(topPolygons.map(pad => pad.id)), slots)
+    const slotArtwork = slots.length ? await verifySlotArtwork(trialTarget, before, slots, signal) : undefined
     signal?.throwIfAborted()
     onWrite()
     const groupId = await trialGroup(trialTarget, 'begin')
@@ -491,16 +509,18 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     if (staged.repour && JSON.stringify(saved.pouredContours?.sort((a, b) => a.id.localeCompare(b.id))) !== JSON.stringify(staged.repour.contours)) {
       throw new Error('试验保存的覆铜与制造核验结果不一致。')
     }
-    return { applied, saved, groupId, ...staged, committedCanvas, drc: committedDrc, trackConstraints, viaConstraints }
+    if (slots.length && JSON.stringify(saved.nonPlatedSlots) !== JSON.stringify(slots)) throw new Error('保存后的非镀槽孔与基线不同。')
+    return { applied, saved, groupId, ...staged, committedCanvas, drc: committedDrc, trackConstraints, viaConstraints, slotArtwork }
   })
   signal?.throwIfAborted()
   const reopened = await withOfflinePcbTrial(dest, trialTarget, async () => {
-    const canvas = await inspectEasyedaPcb(trialTarget, signal, undefined, !!checked.repour)
+    const canvas = await inspectEasyedaPcb(trialTarget, signal, undefined, !!checked.repour || slots.length > 0)
     if (unchangedObjects(canvas) !== unchangedObjects(checked.observation)) throw new Error('试验副本重开后原生状态不同。')
     const saved = await compareSavedPcb(dest, trialTarget, async () => canvas, signal)
     if (saved.parity !== 'matched' || saved.sourceRevision !== checked.saved.sourceRevision) throw new Error('试验副本重开后保存版本不同。')
     const artwork = checked.repour ? await verifyPouredArtwork(trialTarget, canvas, checked.repour.contours, signal) : undefined
-    if (checked.repour) {
+    const slotArtwork = slots.length ? await verifySlotArtwork(trialTarget, canvas, slots, signal) : undefined
+    if (checked.repour || slots.length) {
       const replayDrc = summarizeDrc(canvas, checked.committedCanvas)
       if (!replayDrc || !('removedCount' in replayDrc) || replayDrc.difference !== 'no_new_violations' || replayDrc.removedCount !== 0) {
         throw new Error('试验副本重开后 DRC 与保存时不同。')
@@ -512,11 +532,12 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
         throw new Error('试验副本重开后未能重现铜路径。')
       }
     }
-    return { revision: saved.sourceRevision, artwork }
+    return { revision: saved.sourceRevision, artwork, slotArtwork }
   })
   return { reopened: reopened.revision, applied: checked.applied, saved: checked.saved, drc: checked.drc, connections: checked.connections.map(row => row.proof),
     ...(checked.repour ? { repour: { islands: checked.repour.contours, currentToOriginalIds: [...checked.repour.ids],
       stagedArtwork: checked.repour.artwork, reopenedArtwork: reopened.artwork, rawDrc: checked.repour.rawDrc } } : {}),
+    ...(checked.slotArtwork ? { nonPlatedSlotArtwork: { before: checked.slotArtwork, reopened: reopened.slotArtwork } } : {}),
     nativeCommandGroup: { groupId: checked.groupId, status: 'committed' }, trackConstraints: checked.trackConstraints,
     viaConstraints: checked.viaConstraints }
 }

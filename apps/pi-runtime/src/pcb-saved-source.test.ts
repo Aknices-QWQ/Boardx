@@ -129,6 +129,27 @@ test('reports changes to a plain through via and leaves unsupported via records 
   assert.deepEqual(exemptInnerLayer.unobserved, ['vias'])
 })
 
+test('reconciles a standalone round NPTH independently of electrical pad inventory', async t => {
+  const { compare, pcbPath, source, observation } = await fixture(t)
+  const record = line('PAD', { layerId: 12, padType: 'NORMAL', plated: false, num: 'MH1', netName: '',
+    centerX: 130, centerY: -55, hole: { holeType: 'ROUND', width: 30, height: 30 },
+    defaultPad: { padType: 'ELLIPSE', width: 60, height: 60 }, padOffsetX: 0, padOffsetY: 0,
+    locked: false, unusedInnerLayers: [], specialPad: [] }, 'mount')
+  await writeFile(pcbPath, `${source}|\r\n${record}`)
+  const live = { PrimitiveId: 'mount', ParentComponentPrimitiveId: null, PadNumber: 'MH1', Net: '',
+    Layer: 12, Metallization: false, X: 130, Y: -55, Hole: ['ROUND', 30], Pad: ['ELLIPSE', 60, 60],
+    HoleOffsetX: 0, HoleOffsetY: 0, SpecialPad: [], PrimitiveLock: false }
+  observation.objects.pads.value.push(live)
+  const matched = await compare()
+  assert.equal(matched.parity, 'matched')
+  assert.deepEqual(matched.checked.pads, { saved: 1, canvas: 1 })
+  assert.deepEqual(matched.checked.nonPlatedHoles, { saved: 1, canvas: 1 })
+  live.Hole[1] = 31
+  assert.deepEqual((await compare()).differences, [{ category: 'nonPlatedHoles', id: 'mount', status: 'changed' }])
+  live.Metallization = true
+  assert.deepEqual((await compare()).differences, [{ category: 'nonPlatedHoles', id: 'mount', status: 'savedOnly' }])
+})
+
 test('compares saved plated slot axes and signed offsets after a quarter-turn', async t => {
   const { compare, pcbPath, source, observation } = await fixture(t)
   const footprint = line('PAD', { layerId: 12, num: '1', padType: 'NORMAL', centerX: -100, centerY: 0, padAngle: 0, relativeAngle: 90,

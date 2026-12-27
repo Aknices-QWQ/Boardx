@@ -8,11 +8,12 @@ import { dirname, join } from 'node:path'
 
 type Target = { projectUuid: string; pcbUuid: string }
 type Row = Record<string, unknown>
-const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots'] as const
+const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots', 'nonPlatedHoles'] as const
+const optionalGeometry = new Set<string>(['throughPads', 'platedSlots', 'nonPlatedHoles'])
 type Category = typeof observedKeys[number]
 type Comparable = Record<Category, Map<string, unknown>>
 const maps = (): Comparable => ({ components: new Map(), pads: new Map(), lines: new Map(), polylines: new Map(), vias: new Map(),
-  throughPads: new Map(), platedSlots: new Map() })
+  throughPads: new Map(), platedSlots: new Map(), nonPlatedHoles: new Map() })
 
 function record(value: unknown): Row {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('PCB 记录结构无法核验。')
@@ -62,6 +63,30 @@ function throughVia(name: unknown, x: unknown, y: unknown, hole: unknown, diamet
   const outer = nm(diameter)
   if (drill <= 0 || outer <= drill || typeof locked !== 'boolean') throw new Error('PCB 通孔尺寸或锁定状态无法核验。')
   return [net(name), nm(x), nm(y), drill, outer, locked]
+}
+
+function roundNonPlatedHole(x: unknown, y: unknown, drill: unknown, land: unknown, number: unknown, locked: unknown) {
+  const hole = nm(drill), outer = nm(land)
+  if (hole > 0 && outer > 0 && typeof locked === 'boolean') return [text(number), nm(x), nm(y), hole, outer, locked]
+}
+
+function savedNonPlatedHole(row: Row) {
+  const hole = row.hole as Row | undefined
+  const land = row.defaultPad as Row | undefined
+  if (row.layerId !== 12 || row.plated !== false || row.netName !== '' || row.padType !== 'NORMAL' ||
+      row.padOffsetX !== 0 || row.padOffsetY !== 0 || !Array.isArray(row.specialPad) || row.specialPad.length ||
+      !Array.isArray(row.unusedInnerLayers) || row.unusedInnerLayers.length ||
+      hole?.holeType !== 'ROUND' || hole.width !== hole.height || land?.padType !== 'ELLIPSE' || land.width !== land.height) return
+  return roundNonPlatedHole(row.centerX, row.centerY, hole.width, land.width, row.num, row.locked)
+}
+
+function canvasNonPlatedHole(row: Row) {
+  const { Hole: hole, Pad: land } = row
+  if (row.ParentComponentPrimitiveId !== null || row.Layer !== 12 || row.Metallization !== false || row.Net !== '' ||
+      row.HoleOffsetX !== 0 || row.HoleOffsetY !== 0 || !Array.isArray(row.SpecialPad) || row.SpecialPad.length ||
+      !Array.isArray(hole) || hole.length !== 2 || hole[0] !== 'ROUND' ||
+      !Array.isArray(land) || land.length !== 3 || land[0] !== 'ELLIPSE' || land[1] !== land[2]) return
+  return roundNonPlatedHole(row.X, row.Y, hole[1], land[1], row.PadNumber, row.PrimitiveLock)
 }
 
 function plainThroughPad(shape: unknown, drill: unknown, x: unknown, y: unknown, rotation: unknown) {
@@ -174,6 +199,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   let inBoard = false
   let footprint: Map<string, unknown> | undefined
   let unsupportedVias = false
+  let unsupportedNpth = false
   const lines = source.trimEnd().split(/\r?\n/)
   for (const [index, line] of lines.entries()) {
     if (!line.trim()) continue
@@ -222,6 +248,13 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
           padLinks.push({ id, owner: text(owner), number: text(number), pin: text(pad) })
           break
         }
+        case 'PAD': {
+          const row = body()
+          const hole = savedNonPlatedHole(row)
+          if (hole) put(board.nonPlatedHoles, header.id, hole)
+          else if (row.layerId === 12 && row.plated === false) unsupportedNpth = true
+          break
+        }
         case 'LINE': {
           const row = body()
           put(board.lines, header.id, trace(row.layerId, row.netName, row.width, row.startX, row.startY, row.endX, row.endY))
@@ -262,7 +295,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     if (geometry) put(board[geometry.category], id, geometry.geometry)
   }
   for (const [id, pose] of board.components) board.components.set(id, [designators.get(id) ?? null, pose])
-  return { saved: board, unsupportedVias, solidTopPolygons }
+  return { saved: board, unsupportedVias, unsupportedNpth, solidTopPolygons }
 }
 
 async function fileBytes(file: string, limit: number) {
@@ -317,7 +350,7 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
 }
 
 export async function compareSavedPcb(projectPath: string, target: Target, capture: () => Promise<unknown>, signal?: AbortSignal, checkTopPolygons = false) {
-  const { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, saved, unsupportedVias, solidTopPolygons } =
+  const { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, saved, unsupportedVias, unsupportedNpth, solidTopPolygons } =
     await readSavedPcbBaseline(projectPath, target, capture, checkTopPolygons, signal)
   const live = record(observation)
   const identity = record(live.target)
@@ -327,13 +360,15 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   }
   const objects = record(live.objects)
   const unobserved: Category[] = []
-  const rows = (kind: Exclude<Category, 'throughPads' | 'platedSlots'>): Row[] => {
+  const rows = (kind: Exclude<Category, 'throughPads' | 'platedSlots' | 'nonPlatedHoles'>): Row[] => {
     const category = objects[kind] as { status?: unknown; value?: unknown } | undefined
     if (category?.status === 'observed' && Array.isArray(category.value)) return category.value.map(record)
     unobserved.push(kind)
     return []
   }
   const actual = maps()
+  const padRows = rows('pads')
+  if (unsupportedNpth || unobserved.includes('pads')) unobserved.push('nonPlatedHoles')
   const owned = new Map<string, Row>()
   const topPolygonContours: { id: string; contourNm: number[][] }[] = []
   const topOwners = new Set<string>()
@@ -349,8 +384,16 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
       owned.set(text(pad.PrimitiveId), pad)
     }
   }
-  for (const row of rows('pads')) {
+  for (const row of padRows) {
     const pad = owned.get(text(row.PrimitiveId))
+    if (!pad) {
+      const hole = canvasNonPlatedHole(row)
+      if (hole) {
+        put(actual.nonPlatedHoles, row.PrimitiveId, hole)
+        continue
+      }
+      if (saved.nonPlatedHoles.has(text(row.PrimitiveId))) continue // Report the absent supported geometry below.
+    }
     if (!pad || pad.PadNumber !== row.PadNumber || net(pad.Net) !== net(row.Net)) {
       if (!unobserved.includes('pads')) unobserved.push('pads')
       continue
@@ -406,8 +449,8 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
     ...(checkTopPolygons ? { topPolygonContours } : {}),
     parity: differences.length ? 'different' : unobserved.length ? 'unknown' : 'matched',
     checked: Object.fromEntries(observedKeys.filter(kind => !unobserved.includes(kind) &&
-      (kind !== 'throughPads' && kind !== 'platedSlots' || saved[kind].size || actual[kind].size)).map(kind => [kind, { saved: saved[kind].size, canvas: actual[kind].size }])),
+      (!optionalGeometry.has(kind) || saved[kind].size || actual[kind].size)).map(kind => [kind, { saved: saved[kind].size, canvas: actual[kind].size }])),
     unobserved, differenceCount: differences.length, differences: differences.slice(0, 30),
-    limits: ['padNetsAndSupportedPlatedPadGeometryOnly', 'padCanvasCopperAndCentersAtTenthMil', 'straightLinesOnly',
+    limits: ['padNetsAndSupportedDrilledPadGeometryOnly', 'padCanvasCopperAndCentersAtTenthMil', 'straightLinesOnly',
       'boardOutlinePolylinesOnly', 'plainThroughViaGeometryOnly', 'nativeDrcNotRun', 'notWriteAuthorization'] }
 }

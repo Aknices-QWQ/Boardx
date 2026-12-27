@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "src-tauri/resources/python/Lib/site-packages"))
 
 from pcb import (  # noqa: E402
     Board, BoardKey, BoardSnapshot, Candidate, ChangeSet, Coverage, Disk, Keepout,
-    Layers, Outline, Pad, Part, Polygon, Project, Report, Rules, Scope, Stroke, ThroughVia, Track,
+    Layers, NonPlatedHole, Outline, Pad, Part, Polygon, Project, Report, Rules, Scope, Stroke, ThroughVia, Track,
     deg, mil, mm, point,
 )
 from pcb.easyeda import project_observation  # noqa: E402
@@ -361,6 +361,56 @@ class ThroughViaTests(unittest.TestCase):
         draft = self.route(board)
         draft.trace(net="VDD", layer="Top", width=mm(".02"), points=[at("10.99", 12), at("11.01", 12)])
         self.assertIn("COPPER_INSIDE_VIA_DRILL", codes(draft.check()))
+
+    def test_non_plated_hole_keeps_coincident_copper_on_opposite_layers_disconnected(self):
+        for land in (None, mm("1.2")):
+            with self.subTest(land=land):
+                hole = NonPlatedHole('mount', Disk(self.pivot, mm(".6")), land)
+                snapshot = replace(self.board.snapshot, non_plated_holes=(hole,))
+                board = Board(BoardSnapshot.from_dict(snapshot.to_dict()), self.board.scope)
+                issues = self.route(board, with_via=False).check().issues
+                self.assertIn("CONNECTION_OPEN", {issue.code for issue in issues})
+                self.assertEqual({issue.layer for issue in issues if issue.code == "COPPER_NPTH_OVERLAP"}, {"Top", "Bottom"})
+                if land is not None:
+                    ring_contact = direct(board, [at('10.3', 12), at('10.55', 12)], width='.1')
+                    self.assertIn("COPPER_SHORT", codes(ring_contact.check()))
+                    self.assertNotIn("COPPER_NPTH_OVERLAP", codes(ring_contact.check()))
+        hole = NonPlatedHole('mount', Disk(self.pivot, mm(".6")))
+        board = Board(replace(self.board.snapshot, non_plated_holes=(hole,)), self.board.scope)
+        for offset, expected in (("11.65", {"NPTH_DRILL_SPACING"}), ("11.8", set())):
+            draft = board.fork("near the mount")
+            draft.through_via(net="VDD", at=at(offset, 12), drill=mm(".3"), diameter=mm(".6"))
+            self.assertEqual(codes(draft.check()), expected)
+
+
+class NonPlatedHoleProjectionTests(unittest.TestCase):
+    def test_native_round_hole_projects_as_an_opening_on_both_layers_not_a_pad_or_via(self):
+        data = native_fixture()
+        row = {"PrimitiveId": "mount", "ParentComponentPrimitiveId": None, "PadNumber": "MH1", "Net": "",
+               "Layer": 12, "Hole": ["ROUND", 30], "Pad": ["ELLIPSE", 30, 30], "SpecialPad": [], "Metallization": False,
+               "X": 200, "Y": 110, "HoleOffsetX": 0, "HoleOffsetY": 0, "PrimitiveLock": False}
+        data['objects']['pads'] = {"status": "observed", "value": [row]}
+        snapshot = project_observation(data)
+        earlier = project_observation(data, include_npth=False)
+        self.assertEqual(earlier.non_plated_holes, ())
+        request = {"target": snapshot.target.to_dict(), "snapshotKind": "easyeda-observation", "snapshot": data,
+                   "scope": {"id": "npth", "areaNm": [[0, 0], [10000000, 0], [10000000, 7000000], [0, 7000000]],
+                             "movableParts": [], "nets": ["VDD"], "layers": ["Top", "Bottom"]}}
+        replayed, outdated = _board(request, replay_snapshot_id=earlier.id)
+        self.assertEqual(replayed.snapshot, earlier)
+        self.assertTrue(outdated)
+        self.assertEqual(snapshot.vias, ())
+        self.assertEqual(snapshot.non_plated_holes[0].opening, Disk(point(mil(200), mil(110)), mil(30)))
+        self.assertIsNone(snapshot.non_plated_holes[0].land_diameter)
+        board = Board(snapshot, Scope('npth', snapshot.outline.outer, (), {'VDD'}, {'Top', 'Bottom'}))
+        for layer in board.layers.copper:
+            hits = board.region(rectangle(5, '2.7', '5.1', '2.8'), layer=layer)
+            self.assertEqual([(hit.id, hit.kind, hit.net) for hit in hits], [('mount', 'non_plated_hole', None)])
+            self.assertIn('data-kind="non_plated_hole"', board.render(layer=layer))
+        row['Pad'] = ['ELLIPSE', 60, 60]
+        self.assertEqual(project_observation(data).non_plated_holes[0].land_diameter, mil(60))
+        row['Metallization'] = True
+        self.assertEqual(project_observation(data).non_plated_holes, ())
 
 
 class PlatedPadTests(unittest.TestCase):

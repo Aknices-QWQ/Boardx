@@ -3,9 +3,11 @@
 面向 LLM 生成原理图的相对布局与正交走线 SDK。Python 3.10+，纯标准库，可直接运行生成 SVG。
 
 ```bash
-python schematic_layout.py          # 生成 schematic_layout_demo.svg
+python schematic_layout.py          # 生成 docs/assets/schematic_layout_demo.svg
 python tests/test_schematic_layout.py -v
 ```
+
+![相对布局 SDK 生成的 LDO 示例](assets/schematic_layout_demo.svg)
 
 内置运行时副本：`boardx.schematic_layout`（`import boardx.schematic_layout as sl`）。
 

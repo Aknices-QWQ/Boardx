@@ -58,7 +58,7 @@ On Windows, run `npm run temporal:start` with Temporal CLI on PATH or in `%LOCAL
 3. LangGraph multi-agent design collaboration.
 4. Temporal durable workflows for long-running designs.
 
-See [docs/architecture.md](docs/architecture.md) for component boundaries and the planned integration model.
+See the [documentation index](docs/README.md) for architecture, SDK guides, and hardware design examples. [Architecture](docs/architecture.md) describes component boundaries and the integration model.
 
 ## Schematic simulation (Windows)
 

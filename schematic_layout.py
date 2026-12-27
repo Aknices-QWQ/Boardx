@@ -1934,7 +1934,8 @@ def demo() -> Layout:
 
 if __name__ == "__main__":
     demo_layout = demo()
-    out_path = Path("schematic_layout_demo.svg")
+    out_path = Path(__file__).resolve().parent / "docs" / "assets" / "schematic_layout_demo.svg"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     demo_layout.svg(out_path)
     report = demo_layout.check()
     print(f"wrote {out_path} ({len(demo_layout.components)} components, {len(demo_layout.wires)} wires)")

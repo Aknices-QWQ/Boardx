@@ -6,11 +6,11 @@ import { createHash } from 'node:crypto'
 import { open, realpath } from 'node:fs/promises'
 import { relative } from 'node:path'
 import { readSavedPcbAnalysis } from '../apps/pi-runtime/src/pcb-saved-source.ts'
-import { confirmThroughViaArtwork, confirmViaReferenceArtwork } from '../apps/pi-runtime/src/pcb-top-polygon.ts'
+import { confirmThroughViaArtwork, confirmViaOuterWindow, confirmViaReferenceArtwork } from '../apps/pi-runtime/src/pcb-top-polygon.ts'
 
-const [, , manifest, pcbUuid, viaId, archivePath, capturePath, ...extra] = process.argv
+const [, , manifest, pcbUuid, viaId, archivePath, capturePath, settingsPath, ...extra] = process.argv
 if (!capturePath || extra.length) {
-  throw new Error('Usage: sipi_via_evidence.mjs <manifest.eprj3> <pcbUuid> <viaId> <manufacturing.zip> <reopen-capture.json>')
+  throw new Error('Usage: sipi_via_evidence.mjs <manifest.eprj3> <pcbUuid> <viaId> <manufacturing.zip> <reopen-capture.json> [solver-settings.json]')
 }
 
 async function boundedRead(path, limit) {
@@ -33,8 +33,10 @@ async function boundedRead(path, limit) {
 }
 
 const nm = mils => Math.round(mils * 25400)
+const meters = valueNm => valueNm * 1e-9
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 const saved = await readSavedPcbAnalysis(manifest, pcbUuid, undefined, undefined, true)
-const { target, pcbName, stackup, objects, referencePours } = saved.observation
+const { target, pcbName, stackup, objects, referencePours, viaPadstacks } = saved.observation
 const captureBytes = await boundedRead(capturePath, 4 * 1024 ** 2)
 const capture = JSON.parse(captureBytes.toString('utf8'))
 if (capture.revision !== saved.sourceRevision || typeof capture.archive !== 'string' ||
@@ -43,8 +45,8 @@ if (capture.revision !== saved.sourceRevision || typeof capture.archive !== 'str
   throw new Error('The saved revision, selected via and manufacturing ZIP must match the independent reopen capture.')
 }
 
-const via = objects.vias.value?.find(via => via.PrimitiveId === viaId)
-if (!via || !via.Net || stackup.status !== 'observed' || stackup.value.unit !== 'mil') {
+const via = viaPadstacks?.find(via => via.id === viaId)
+if (!via || !via.net || stackup.status !== 'observed' || stackup.value.unit !== 'mil') {
   throw new Error('The saved revision lacks a supported ordinary through-via or a physical stack in native mils.')
 }
 const layers = stackup.value.layers.filter(row => row.kind === 'copper' || row.kind === 'dielectric')
@@ -59,8 +61,8 @@ if (copper[0] !== 1 || copper.at(-1) !== 2 || enabled.length !== copper.length |
   throw new Error('The active copper layers and the ordered saved physical stack do not agree.')
 }
 
-const centerNm = [nm(via.X), nm(via.Y)]
-const launches = objects.lines.value.filter(line => [1, 2].includes(line.Layer) && line.Net === via.Net)
+const { centerNm } = via
+const launches = objects.lines.value.filter(line => [1, 2].includes(line.Layer) && line.Net === via.net)
   .map(line => ({ id: line.PrimitiveId, layer: line.Layer, pointsNm: [[nm(line.StartX), nm(line.StartY)], [nm(line.EndX), nm(line.EndY)]],
     widthNm: nm(line.LineWidth) }))
   .filter(line => line.pointsNm.some(point => String(point) === String(centerNm)))
@@ -69,11 +71,11 @@ if ([1, 2].some(layer => launches.filter(line => line.layer === layer).length !=
   throw new Error('The independent reopen path must identify exactly one saved straight via launch on each outer layer.')
 }
 
-const archive = await boundedRead(archivePath, 2 * 1024 ** 2)
-const viaShape = { id: viaId, centerNm, holeNm: nm(via.HoleDiameter), landNm: nm(via.Diameter) }
-const artwork = confirmThroughViaArtwork(archive, viaShape, launches)
+const archiveLimit = 8 * 1024 ** 2
+const archive = await boundedRead(archivePath, archiveLimit)
+const artwork = confirmThroughViaArtwork(archive, via, launches)
 if ((capture.exportDigest && capture.exportDigest !== artwork.exportDigest) ||
-    !(await boundedRead(archivePath, 2 * 1024 ** 2)).equals(archive) ||
+    !(await boundedRead(archivePath, archiveLimit)).equals(archive) ||
     !(await boundedRead(capturePath, 4 * 1024 ** 2)).equals(captureBytes) ||
     (await readSavedPcbAnalysis(manifest, pcbUuid)).sourceRevision !== saved.sourceRevision) {
   throw new Error('Evidence digest mismatch or input change during audit.')
@@ -84,7 +86,9 @@ let antipad = { status: 'not_applicable_no_inner_copper_layer' }
 let returnGeometry = { status: 'no_shared_internal_reference', reason: 'Two outer copper layers and no internal reference copper.' }
 let requestedPorts = { model: 'openems_through_via', status: 'inapplicable',
   reason: 'Opposite-face microstrip ports require a common internal reference conductor and its local antipad.' }
+let solverRequest
 const inner = copper.slice(1, -1)
+if (settingsPath && !inner.length) throw new Error('Cannot prepare a solver request without an audited shared inner reference.')
 if (inner.length) {
   const setup = capture.multilayer
   if (capture.exportDigest !== artwork.exportDigest || !setup || !Array.isArray(setup.innerCopperMembers) ||
@@ -94,10 +98,13 @@ if (inner.length) {
     throw new Error('Multilayer audit requires an exact archive digest, complete inner layer/member mapping, a saved reference pour, window and explicit port offset.')
   }
   const plane = referencePours?.find(row => row.id === setup.reference.pourId && row.layer === setup.reference.layerId && row.net === setup.reference.net)
-  if (!plane || plane.net === via.Net || !inner.includes(plane.layer)) {
+  if (!plane || plane.net === via.net || !inner.includes(plane.layer)) {
     throw new Error('The selected reference must match a supported materialized inner pour and be on a different net from the via.')
   }
-  const evidence = confirmViaReferenceArtwork(archive, viaShape, plane, setup.windowNm, setup.innerCopperMembers)
+  const evidence = confirmViaReferenceArtwork(archive, via, plane, setup.windowNm, setup.innerCopperMembers)
+  if (via.unusedInnerLayerIds.includes(plane.layer) && evidence.layers.some(row => row.status === 'reference' && row.innerLand !== null)) {
+    throw new Error('Manufacturing artwork contains an inner land that the saved via marks unused.')
+  }
   const [top, bottom] = [1, 2].map(layer => launches.find(line => line.layer === layer))
   const direction = ({ pointsNm }) => pointsNm.find(point => String(point) !== String(centerNm)).map((value, i) => value - centerNm[i])
   const a = direction(top), b = direction(bottom)
@@ -121,17 +128,70 @@ if (inner.length) {
   requestedPorts = { model: 'openems_through_via', status: 'geometry_checked_model_pending',
     measurementCentersNm, referenceLayer: plane.layer, referenceNet: plane.net,
     reason: 'The audit does not construct or launch a full-wave model. Establish local model and material applicability first.' }
+
+  if (settingsPath) {
+    const settingsBytes = await boundedRead(settingsPath, 32 * 1024)
+    const settings = JSON.parse(settingsBytes.toString('utf8'))
+    const positive = value => Number.isFinite(value) && value > 0
+    if (settings.approximation !== 'lossless_pec_no_mask' || ![settings.materialSource, settings.barrelSource].every(value =>
+      typeof value === 'string' && value.trim() && value.length <= 256) ||
+      ![settings.barrelOuterDiameterM, settings.er, settings.referenceOhm, settings.absoluteSTolerance].every(positive) ||
+      !Array.isArray(settings.bandHz) || settings.bandHz.length !== 2 || !settings.bandHz.every(positive) || settings.bandHz[0] >= settings.bandHz[1]) {
+      throw new Error('Solver preparation requires explicit material/barrel sources, dimensions, band, reference, tolerance and lossless PEC/no-mask acknowledgment.')
+    }
+    const referenceIndex = layers.findIndex(row => row.layerId === plane.layer)
+    const dielectricHeight = rows => rows.filter(row => row.kind === 'dielectric').reduce((total, row) => total + nm(row.thickness), 0)
+    const h = dielectricHeight(layers.slice(0, referenceIndex))
+    const otherH = dielectricHeight(layers.slice(referenceIndex + 1))
+    const media = layers.filter(row => row.kind === 'dielectric')
+    if (!h || h !== otherH || media.some(row => !row.material || row.material !== media[0].material ||
+      !positive(row.permittivity) || row.permittivity !== media[0].permittivity)) {
+      throw new Error('The solver requires symmetric nominal dielectric heights with one homogeneous saved material.')
+    }
+    const aperture = centerNm[0] - hole[0]
+    if (top.widthNm !== bottom.widthNm || [centerNm[1] - hole[1], hole[2] - centerNm[0], hole[3] - centerNm[1]].some(edge => edge !== aperture) ||
+      evidence.layers.some(row => row.status === 'reference' && row.innerLand !== null)) {
+      throw new Error('The solver requires equal-width launches and a centered square antipad without an inner signal land.')
+    }
+    const boardOutline = objects.polylines.value
+    const outline = boardOutline?.length === 1 ? boardOutline[0] : null
+    const points = outline ? [outline.path[0], outline.path[1], ...outline.path.slice(3)].map(nm) : []
+    if (!outline || points.length !== 10 || points[0] !== points[8] || points[1] !== points[9]) {
+      throw new Error('The solver requires one saved rectangular board outline and no cutouts.')
+    }
+    const contourNm = Array.from({ length: 4 }, (_, i) => points.slice(i * 2, i * 2 + 2))
+    const outer = confirmViaOuterWindow(archive, via, launches, { id: outline.PrimitiveId, contourNm }, window)
+    const auditHalf = i => Math.min(centerNm[i] - window[i], window[i + 2] - centerNm[i])
+    const xAxisBoard = [0, 0]
+    xAxisBoard[axis] = -Math.sign(a[axis])
+    solverRequest = { method: 'openems_through_via', model: {
+      source: 'Saved PCB and same-revision manufacturing artwork; lossless PEC approximation with explicit materials and barrel input',
+      dielectricHeightEachM: meters(h), traceWidthM: meters(top.widthNm), landDiameterM: meters(via.landNm),
+      barrelOuterDiameterM: settings.barrelOuterDiameterM, antipadSideM: meters(2 * aperture), referencePlaneOffsetM: meters(offset),
+      er: settings.er, referenceOhm: settings.referenceOhm, bandHz: settings.bandHz, absoluteSTolerance: settings.absoluteSTolerance,
+      boardEvidence: { target, viaId, boardRevision: saved.boardRevision, manifestRevision: saved.manifestRevision, sourceRevision: saved.sourceRevision,
+        archiveDigest: artwork.exportDigest, captureDigest: sha256(captureBytes), settingsDigest: sha256(settingsBytes),
+        outer, reference: evidence.reference, layerArtwork: [...artwork.layers.map(({ layer, artworkDigest }) => ({ layer, artworkDigest })), ...evidence.layers],
+        drillArtworkDigest: artwork.platedDrillDigest, nominalDrillDiameterM: meters(via.holeNm), launchIds: [top.id, bottom.id],
+        viaCenterNm: centerNm, measurementCentersNm, xAxisBoard, windowNm: window,
+        materialAssumptions: { approximation: settings.approximation, materialSource: settings.materialSource, barrelSource: settings.barrelSource },
+        verifiedWindowHalfExtentsM: [meters(auditHalf(axis)), meters(auditHalf(1 - axis))],
+        verifiedLaunchLengthsM: [meters(Math.abs(a[axis])), meters(Math.abs(b[axis]))],
+      },
+    } }
+    requestedPorts = { ...requestedPorts, status: 'request_prepared', reason: 'Solver still must validate the full domain and run all phases.' }
+  }
 }
 
 console.log(JSON.stringify({
   method: 'saved_through_via_evidence', status, solverRuns: 0,
   source: { target, pcbName, manifestRevision: saved.manifestRevision, boardRevision: saved.boardRevision,
-    sourceRevision: saved.sourceRevision, captureDigest: createHash('sha256').update(captureBytes).digest('hex'),
+    sourceRevision: saved.sourceRevision, captureDigest: sha256(captureBytes),
     archivePath: relative(process.cwd(), archivePath), archiveLink: capture.exportDigest ? 'historical_digest_and_path' : 'historical_path_current_digest' },
-  via: { id: viaId, net: via.Net, centerNm }, artwork,
+  via: { id: viaId, net: via.net, centerNm, unusedInnerLayerIds: via.unusedInnerLayerIds }, artwork,
   physicalStack: layers.map(row => ({ layerId: row.layerId, type: row.layerType, zIndex: row.zIndex,
     thicknessNm: nm(row.thickness), material: row.material, nominalEr: row.permittivity })),
-  antipad, returnGeometry, requestedPorts,
+  antipad, returnGeometry, requestedPorts, solverRequest,
   limits: ['Drawings and drill programming, not a measured finished hole or plating thickness.',
     'Gerber has no electrical net identity. Launch nets are taken from the saved model after geometric cross-check.',
     'This audit does not claim that every outer-layer conductor is part of an RF return path.'],

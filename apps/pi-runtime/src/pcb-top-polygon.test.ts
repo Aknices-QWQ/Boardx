@@ -80,7 +80,8 @@ test('ordinary via artwork requires a unique plated hole and both matching round
   assert.throws(() => confirmThroughViaArtwork(evidence(land, land, hole), via, [trace]), /接入走线/)
 })
 
-const planeOutline = [[-6, -4], [6, -4], [6, 4], [-6, 4]]
+const planeOutline = [[-13, -6], [13, -6], [13, 6], [-13, 6]]
+const boardOutline = [[-14, -7], [14, -7], [14, 7], [-14, 7]]
 const planeOpening = [[-.7, -.7], [.7, -.7], [.7, .7], [-.7, .7]]
 const copperRegion = (ring: number[][]) => 'G36*\n' + [...ring, ring[0]!].map(([x, y], index) =>
   `G01X${Math.round(x! * 100_000)}Y${Math.round(y! * 100_000)}D0${index ? 1 : 2}*\n`).join('') + 'G37*\n'
@@ -90,10 +91,11 @@ const gnd = { id: 'island', ownerId: 'gnd-pour', layer: 15, net: 'GND',
 const innerMembers = [{ layer: 15, name: 'Gerber_Inner1.G1' }, { layer: 16, name: 'Gerber_Inner2.G2' }]
 const localWindow: [number, number, number, number] = [-3e6, -2e6, 3e6, 2e6]
 const viaLand = '%ADD10C,0.6*%\nG54D10*\nG01X0Y0D03*\n'
-const launchArtwork = (end: number) => '%ADD11C,0.2*%\nG54D11*\nG01X0Y0D02*\n' + `G01X${end * 100_000}Y0D01*\n`
+const launchArtwork = (end: number) => '%ADD11C,0.3*%\nG54D11*\nG01X0Y0D02*\n' + `G01X${end * 100_000}Y0D01*\n`
 const multilayerArtwork = (reference = planeArtwork, inner2 = '', drillHits = 'X0.0Y0.0\n') => archive({
-  'Gerber_TopLayer.GTL': layer + viaLand + launchArtwork(-4) + 'M02*\n',
-  'Gerber_BottomLayer.GBL': layer + viaLand + launchArtwork(4) + 'M02*\n',
+  'Gerber_TopLayer.GTL': layer + viaLand + launchArtwork(-10) + 'M02*\n',
+  'Gerber_BottomLayer.GBL': layer + viaLand + launchArtwork(10) + 'M02*\n',
+  'Gerber_BoardOutlineLayer.GKO': layer + '%ADD10C,0.1*%\nG54D10*\n' + copperRegion(boardOutline).replace(/G3[67]\*\n/g, '') + 'M02*\n',
   [innerMembers[0]!.name]: layer + reference + 'M02*\n', [innerMembers[1]!.name]: layer + inner2 + 'M02*\n',
   'Drill_PTH_Through.DRL': drill('PLATED', drillHits), 'Drill_NPTH_Through.DRL': drill('NON_PLATED', 'X8.0Y8.0\n'),
 })
@@ -112,7 +114,7 @@ test('inner artwork audits a matched plane, clear antipad, optional land and loc
   assert.throws(() => audit(multilayerArtwork(planeArtwork + viaLand + 'G01X100000Y0D03*\n')), /其它图形/)
   assert.throws(() => audit(multilayerArtwork(planeArtwork, viaLand)), /额外铜/)
   assert.throws(() => audit(multilayerArtwork(planeArtwork, '', 'X0.0Y0.0\nX2.0Y0.0\n')), /其它钻孔/)
-  assert.throws(() => confirmViaReferenceArtwork(multilayerArtwork(), via, gnd, [-5e6, -5e6, 5e6, 5e6], innerMembers), /正交矩形铜面/)
+  assert.throws(() => confirmViaReferenceArtwork(multilayerArtwork(), via, gnd, [-5e6, -7e6, 5e6, 7e6], innerMembers), /正交矩形铜面/)
 })
 
 test('multilayer via audit CLI binds the saved stack and native path to exact archive bytes and port positions', async t => {
@@ -131,11 +133,13 @@ test('multilayer via audit CLI binds the saved stack and native path to exact ar
   }
   await writeFile(board, [rec('DOCHEAD', { docType: 'PCB', uuid: 'board' }), rec('META', { title: 'PCB1', board: 'group' }),
     ...stack.flatMap(([layerId, layerType], zIndex) => [rec('LAYER', { layerId, layerType, use: layerType !== 'SUBSTRATE' }, JSON.stringify(['LAYER', layerId])),
-      rec('LAYER_PHYS', { thickness: layerType === 'SUBSTRATE' ? 15 : 1.38, zIndex }, JSON.stringify(['LAYER_PHYS', layerId]))]),
+      rec('LAYER_PHYS', { thickness: layerType === 'SUBSTRATE' ? mil(layerId === 361 ? .4 : .2) : 1.38, zIndex,
+        material: layerType === 'SUBSTRATE' ? 'test laminate' : null, permittivity: layerType === 'SUBSTRATE' ? 4.2 : null }, JSON.stringify(['LAYER_PHYS', layerId]))]),
+    rec('POLY', { layerId: 11, netName: '', width: mil(.1), path: nativeRing(boardOutline).map(value => typeof value === 'number' ? value * 10 : value) }, 'outline'),
     rec('VIA', { viaType: 'NORMAL', ruleName: '', unusedInnerLayers: [], centerX: 0, centerY: 0, holeDiameter: mil(.3), viaDiameter: mil(.6),
       netName: 'SIG', locked: false }, 'via'),
-    ...[1, 2].map(layerId => rec('LINE', { layerId, netName: 'SIG', startX: 0, startY: 0, endX: mil(layerId === 1 ? -4 : 4), endY: 0,
-      width: mil(.2) }, `lead${layerId}`)),
+    ...[1, 2].map(layerId => rec('LINE', { layerId, netName: 'SIG', startX: 0, startY: 0, endX: mil(layerId === 1 ? -10 : 10), endY: 0,
+      width: mil(.3) }, `lead${layerId}`)), '{"type":"LINE","id":"deleted","ticket":10}|||',
     rec('POUR', { layerId: 15, netName: 'GND', pourType: { pourType: 'SOLID' } }, gnd.ownerId),
     rec('POURED', { pourFill: [{ id: gnd.id, fill: true, strokeWidth: 0, path: [nativeRing(planeOutline), nativeRing(planeOpening)] }] },
       JSON.stringify(['POURED', gnd.ownerId])),
@@ -146,10 +150,11 @@ test('multilayer via audit CLI binds the saved stack and native path to exact ar
   await writeFile(zip, manufacturing)
   const record = { revision: source.sourceRevision, archive: zip, exportDigest: createHash('sha256').update(manufacturing).digest('hex'),
     path: [{ kind: 'line', id: 'lead1', layer: 1 }, { kind: 'throughVia', id: 'via' }, { kind: 'line', id: 'lead2', layer: 2 }],
-    multilayer: { innerCopperMembers: innerMembers, reference: { layerId: 15, pourId: gnd.id, net: 'GND' }, windowNm: localWindow, portOffsetNm: 2e6 } }
+    multilayer: { innerCopperMembers: innerMembers, reference: { layerId: 15, pourId: gnd.id, net: 'GND' },
+      windowNm: [-9e6, -4e6, 9e6, 4e6], portOffsetNm: 2e6 } }
   const script = fileURLToPath(new URL('../../../tests/sipi_via_evidence.mjs', import.meta.url))
   const loader = new URL('../node_modules/tsx/dist/loader.mjs', import.meta.url).href
-  const audit = () => spawnSync(process.execPath, ['--import', loader, script, manifest, 'board', 'via', zip, capture], { encoding: 'utf8' })
+  const audit = (...extra: string[]) => spawnSync(process.execPath, ['--import', loader, script, manifest, 'board', 'via', zip, capture, ...extra], { encoding: 'utf8' })
   await writeFile(capture, JSON.stringify(record))
   const output = audit()
   assert.equal(output.status, 0, output.stderr)
@@ -159,6 +164,17 @@ test('multilayer via audit CLI binds the saved stack and native path to exact ar
   assert.equal(data.source.boardRevision, source.boardRevision)
   assert.deepEqual(data.requestedPorts.measurementCentersNm, [[-2e6, 0], [2e6, 0]])
   assert.equal(data.requestedPorts.referenceLayer, 15)
+  const settings = join(root, 'solver.json')
+  await writeFile(settings, JSON.stringify({ approximation: 'lossless_pec_no_mask', materialSource: 'synthetic laminate', barrelSource: 'synthetic barrel',
+    barrelOuterDiameterM: .0004, er: 4.2, referenceOhm: 50, bandHz: [3e9, 15e9], absoluteSTolerance: .08 }))
+  const prepared = audit(settings)
+  assert.equal(prepared.status, 0, prepared.stderr)
+  const { solverRequest } = JSON.parse(prepared.stdout)
+  assert.equal(solverRequest.method, 'openems_through_via')
+  assert.equal(solverRequest.model.dielectricHeightEachM, .0004)
+  assert.equal(solverRequest.model.boardEvidence.outer.outlineId, 'outline')
+  assert.equal(solverRequest.model.boardEvidence.archiveDigest, record.exportDigest)
+  assert.deepEqual(solverRequest.model.boardEvidence.verifiedLaunchLengthsM, [.01, .01])
   await writeFile(capture, JSON.stringify({ ...record, exportDigest: 'wrong' }))
   assert.match(audit().stderr, /Evidence digest mismatch/)
   await writeFile(capture, JSON.stringify({ ...record, multilayer: { ...record.multilayer, innerCopperMembers: innerMembers.slice(0, 1) } }))

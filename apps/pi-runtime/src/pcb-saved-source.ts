@@ -60,8 +60,10 @@ function trace(layer: unknown, name: unknown, width: unknown, startX: unknown, s
   return [integer(layer), net(name), nm(width), ...(first ? [start, end] : [end, start])]
 }
 
+const straightPolyline = (path: unknown): path is unknown[] => Array.isArray(path) && path.length >= 5 && path[2] === 'L' && path.length % 2 === 1
+
 function polyline(layer: unknown, name: unknown, width: unknown, path: unknown) {
-  if (!Array.isArray(path) || path.length < 5 || path[2] !== 'L' || path.length % 2 !== 1) {
+  if (!straightPolyline(path)) {
     throw new Error('板框折线路径不是受支持的单一直线点列。')
   }
   const points = [path[0], path[1], ...path.slice(3)].map(nm)
@@ -263,7 +265,9 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   const pourResults = new Map<string, unknown>()
   const layerDefinitions = new Map<number, Row>()
   const layerProperties = new Map<number, Row>()
+  const viaPadstacks: { id: string; net: string; centerNm: number[]; holeNm: number; landNm: number; unusedInnerLayerIds: number[] }[] = []
   let savedArcCount = 0
+  let unsupportedOutline = false
   let docFound = false
   let metaFound = false
   let inBoard = false
@@ -271,6 +275,8 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   let footprintUuid: string | undefined
   let unsupportedVias = false
   let unsupportedNpth = false
+  const deleted = new Set<string>()
+  const active = new Set<string>()
   const lines = source.trimEnd().split(/\r?\n/)
   for (const [index, line] of lines.entries()) {
     if (!line.trim()) continue
@@ -311,6 +317,17 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
       const { layerId } = body()
       if (layerId === 1 || layerId === 2 || header.type === 'VIA') footprintsWithUnsupportedCopper.add(footprintUuid)
     } else if (inBoard) {
+      if (readPhysical && ['LINE', 'COMPONENT', 'ATTR'].includes(String(header.type))) {
+        const key = JSON.stringify([header.type, text(header.id)])
+        const empty = line.slice(sep) === '|||'
+        if (empty && Number.isSafeInteger(header.ticket) && Number(header.ticket) > 0) {
+          if (active.has(key) || deleted.has(key)) throw new Error('保存版 PCB 同一对象同时出现空记录与活动记录。')
+          deleted.add(key)
+          continue
+        }
+        if (deleted.has(key)) throw new Error('保存版 PCB 同一对象同时出现空记录与活动记录。')
+        active.add(key)
+      }
       switch (header.type) {
         case 'LAYER':
         case 'LAYER_PHYS': {
@@ -372,11 +389,20 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
         }
         case 'POLY': {
           const row = body()
+          if (readPhysical && row.layerId === 11 && !straightPolyline(row.path)) {
+            unsupportedOutline = true
+            break
+          }
           if (row.layerId === 11) put(board.polylines, header.id, polyline(row.layerId, row.netName, row.width, row.path))
           break
         }
         case 'VIA': {
           const row = body()
+          if (readPhysical && row.viaType === 'NORMAL' && row.ruleName === '' &&
+              Array.isArray(row.unusedInnerLayers) && row.unusedInnerLayers.every(Number.isSafeInteger)) {
+            viaPadstacks.push({ id: text(header.id), net: net(row.netName), centerNm: [nm(row.centerX), nm(row.centerY)],
+              holeNm: nm(row.holeDiameter), landNm: nm(row.viaDiameter), unusedInnerLayerIds: row.unusedInnerLayers })
+          }
           if (row.viaType !== 'NORMAL' || row.ruleName !== '' || !Array.isArray(row.unusedInnerLayers) || row.unusedInnerLayers.length) {
             unsupportedVias = true
             break
@@ -465,7 +491,8 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     }
   }
   for (const { id, owner, number, pin, emptyRecord } of padLinks) {
-    if (emptyRecord && !board.nonPlatedHoles.has(id)) throw new Error('保存版仅允许已核验封装非镀槽孔的空网络记录。')
+    if (readPhysical && emptyRecord && deleted.has(JSON.stringify(['COMPONENT', owner]))) continue
+    if (emptyRecord && !board.nonPlatedHoles.has(id) && !readPhysical) throw new Error('保存版仅允许已核验封装非镀槽孔的空网络记录。')
     const footprintId = componentFootprints.get(owner)
     const pose = board.components.get(owner) as number[] | undefined
     const pad = typeof footprintId === 'string' ? footprints.get(footprintId)?.get(pin) as Row | undefined : undefined
@@ -511,7 +538,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     }
   }
   return { saved: board, unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints,
-    ...(readPhysical && { layerDefinitions, layerProperties, savedArcCount }),
+    ...(readPhysical && { layerDefinitions, layerProperties, viaPadstacks, savedArcCount, unsupportedOutline }),
     bottomRectPads, bottomOvalPads, embeddedTracks: embeddedTracks.sort((a, b) => a.id.localeCompare(b.id)),
     footprintFills: footprintFills.sort((a, b) => a.id.localeCompare(b.id)),
     unsupportedFootprintCopper: [...componentFootprints.values()].some(id => typeof id === 'string' && footprintsWithUnsupportedCopper.has(id)) }
@@ -648,12 +675,13 @@ export async function readSavedPcbAnalysis(manifest: string, pcbUuid: string, bo
   return { manifestRevision: data.manifestRevision, boardRevision: data.boardRevision, sourceRevision: data.sourceRevision,
     observation: { schemaVersion: 1, source: 'saved', units: 'mil', target, pcbName: data.title, boardName: data.boardName,
       stackup: layers.length ? observed({ layers, unit: 'mil', enabledCopperLayerIds }) : unknown,
-      ...(includeReferencePours && { referencePours }),
-      objects: { lines: observed(lines), polylines: observed(polylines), vias: data.unsupportedVias ? unknown : observed(vias),
+      ...(includeReferencePours && { referencePours, viaPadstacks: data.viaPadstacks }),
+      objects: { lines: observed(lines), polylines: data.unsupportedOutline ? unknown : observed(polylines), vias: data.unsupportedVias ? unknown : observed(vias),
         arcs: data.savedArcCount ? unknown : observed([]), pads: unknown, components: unknown, regions: unknown,
         fills: unknown, pours: unknown, poured: unknown },
       limits: ['saved-file only; canvas, draft, manufactured copper and DRC not checked',
-        ...(data.savedArcCount ? ['saved arcs not projected'] : []), ...(data.unsupportedVias ? ['saved vias include unsupported stack geometry'] : [])] },
+        ...(data.savedArcCount ? ['saved arcs not projected'] : []), ...(data.unsupportedOutline ? ['saved outline uses unsupported path primitives'] : []),
+        ...(data.unsupportedVias ? ['saved vias include unsupported stack geometry'] : [])] },
   }
 }
 

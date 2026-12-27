@@ -46,6 +46,12 @@ class SignalIntegrity(unittest.TestCase):
                 run("openems_through_via", {**model, "antipadSideM": model["landDiameterM"]}, fullwave_directory=output)
             with self.assertRaisesRegex(ValueError, "reference plane"):
                 run("openems_through_via", {**model, "referencePlaneOffsetM": .0006}, fullwave_directory=output)
+            evidence = {"verifiedWindowHalfExtentsM": [.012, .003], "verifiedLaunchLengthsM": [.012, .012]}
+            with self.assertRaisesRegex(ValueError, "expanded openEMS domain"):
+                run("openems_through_via", {**model, "boardEvidence": evidence}, fullwave_directory=output)
+            evidence = {"verifiedWindowHalfExtentsM": [.012, .005], "verifiedLaunchLengthsM": [.009, .012]}
+            with self.assertRaisesRegex(ValueError, "verified launches"):
+                run("openems_through_via", {**model, "boardEvidence": evidence}, fullwave_directory=output)
             self.assertFalse(output.exists())
 
     def test_hammerstad_air_and_cross_library_value(self):

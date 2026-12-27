@@ -9,6 +9,7 @@ import type { PcbInspectTarget } from './pcb-inspect.js'
 import { rectangleBounds, type BottomSmdPad, type FootprintFill, type FootprintTrack, type NonPlatedSlot, type PouredContour } from './pcb-saved-source.js'
 
 const maxArchive = 2 * 1024 * 1024
+const maxLocalArchive = 8 * 1024 * 1024
 // A flash origin and its macro vertices are each quantized on the 10 nm export grid.
 const exportToleranceNm = 20
 const members = ['Gerber_TopLayer.GTL', 'Gerber_BottomLayer.GBL', 'Drill_PTH_Through.DRL', 'Drill_NPTH_Through.DRL'] as const
@@ -36,7 +37,7 @@ return btoa(bytes);`, { projectUuid: target.projectUuid, documentId: target.pcbU
 
 function unzipEvidence(archive: Buffer, requested: readonly string[] = members) {
   const invalid = () => new Error('无法核对嘉立创制造包的 ZIP 目录。')
-  if (archive.length < 22 || archive.length > maxArchive) throw invalid()
+  if (archive.length < 22 || archive.length > maxLocalArchive) throw invalid()
   const end = archive.length - 22
   if (archive.readUInt32LE(end) !== 0x06054b50 || archive.readUInt32LE(end + 4) !== 0 || archive.readUInt16LE(end + 20) !== 0) throw invalid()
   const count = archive.readUInt16LE(end + 10)
@@ -130,7 +131,8 @@ export function confirmNonPlatedSlots(archive: Buffer, slots: NonPlatedSlot[]) {
 }
 
 type RoundFlash = { centerNm: Point; diameterNm: number }
-type CopperOperation = { bounds: Box; contourNm?: Point[]; clear?: boolean; roundFlash?: RoundFlash }
+type CopperOperation = { bounds: Box; contourNm?: Point[]; clear?: boolean; roundFlash?: RoundFlash;
+  stroke?: { pointsNm: Point[]; widthNm: number } }
 
 function copperEvidence(source: string, allowClearRegions = false) {
   type Aperture = { polygon?: Point[]; flash?: { shape: 'R' | 'O'; sizeNm: Point }; circleNm?: number; rx: number; ry: number }
@@ -204,8 +206,9 @@ function copperEvidence(source: string, allowClearRegions = false) {
       operations.push({ bounds: box([point], selected.rx + exportToleranceNm, selected.ry + exportToleranceNm), roundFlash })
     } else if (move[3] === '1') {
       if (!last || selected.polygon) throw new Error('制造铜层线段无法核验。')
-      if (selected.circleNm) tracks.push({ pointsNm: [last, point], widthNm: selected.circleNm })
-      operations.push({ bounds: box([last, point], selected.rx + exportToleranceNm, selected.ry + exportToleranceNm) })
+      const stroke = selected.circleNm ? { pointsNm: [last, point], widthNm: selected.circleNm } : undefined
+      if (stroke) tracks.push(stroke)
+      operations.push({ bounds: box([last, point], selected.rx + exportToleranceNm, selected.ry + exportToleranceNm), stroke })
     }
     last = point
   }
@@ -255,6 +258,31 @@ type ReferencePour = { id: string; ownerId: string; layer: number; net: string; 
 // A strict containment margin keeps equality/quantization from turning a copper edge into covered area.
 const contains = (outer: Box, inner: Box) => inner[0] > outer[0] + exportToleranceNm && inner[1] > outer[1] + exportToleranceNm &&
   inner[2] < outer[2] - exportToleranceNm && inner[3] < outer[3] - exportToleranceNm
+
+/** Check the supported local crop against outer artwork and the independently exported board edge. */
+export function confirmViaOuterWindow(archive: Buffer, via: ViaArtworkTarget, traces: LaunchArtworkTarget[],
+  outline: Contour, windowNm: Box) {
+  const outlineMember = 'Gerber_BoardOutlineLayer.GKO'
+  const [top, bottom, edge] = unzipEvidence(archive, [...members.slice(0, 2), outlineMember])
+  const outlineBoundsNm = rectangleBounds(outline.contourNm) as Box | undefined
+  if (!outlineBoundsNm || !contains(outlineBoundsNm, windowNm)) throw new Error('The audited window is outside the saved rectangular board outline.')
+  const { operations, tracks } = copperEvidence(edge!)
+  if (operations.length !== 4 || tracks.length !== 4 || outline.contourNm.some((p, i, points) => {
+    const q = points[(i + 1) % points.length]!
+    return tracks.filter(({ pointsNm: [a, b] }) => close(p, a!) && close(q, b!) || close(p, b!) && close(q, a!)).length !== 1
+  })) throw new Error('The manufacturing outline must match the saved rectangle without cutouts.')
+  for (const [i, text] of [top!, bottom!].entries()) {
+    const local = copperEvidence(text).operations.filter(op => touches(op.bounds, windowNm))
+    const trace = traces.find(row => row.layer === i + 1)
+    if (!trace || local.length !== 2 ||
+        local.filter(op => op.roundFlash && close(op.roundFlash.centerNm, via.centerNm) &&
+          Math.abs(op.roundFlash.diameterNm - via.landNm) <= exportToleranceNm).length !== 1 ||
+        local.filter(op => op.stroke && matchesStroke(trace, op.stroke)).length !== 1) {
+      throw new Error(`Outer copper layer ${i + 1} has geometry in the window beyond the verified land and launch.`)
+    }
+  }
+  return { outlineId: outline.id, outlineBoundsNm, artworkDigest: digest(Buffer.from(edge!)) }
+}
 
 /** Verify a rectangular plane with one clear rectangular opening and an optional concentric land.
  * The selected window must be free of all other inner artwork and other drilled objects. */

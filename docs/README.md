@@ -6,6 +6,7 @@
 - [原理图多人协作需求](schematic-collaboration-requirements.md)
 - [原理图相对布局 SDK](schematic-layout-sdk.md)
 - [SCH Agent 开发阶段持续改进系统](sch-agent-dev-improvement.md)
+  - [数据、接口与验收契约](sch-agent-dev-contract.md)
 - [PCB SDK 设计与验收](pcb-sdk-design.md)
 
 ## 硬件设计案例

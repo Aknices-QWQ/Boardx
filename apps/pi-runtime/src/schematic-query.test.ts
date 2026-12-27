@@ -4,11 +4,12 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createCanvas, loadImage } from '@napi-rs/canvas'
 import { decode } from '@toon-format/toon'
 import { Value } from '@sinclair/typebox/value'
 import { getCurrentEasyedaProjectViaCli, invokeEasyedaCli, withEasyedaSdkProject, withEasyedaTaskContext } from './easyeda-cli.js'
 import { edaDocumentTabStateScript } from './easyeda-document-state.js'
-import { schematicImageScript } from './easyeda-schematic-image.js'
+import { createSchematicImageResult, schematicImageScript } from './easyeda-schematic-image.js'
 import { applyBatchEnd, createSchematicTool, createSchematicWriteTool, getOperationScript, makeApplyBatchScript, makeApplyScript, MAX_APPLY_BATCH_OPERATIONS, planSchematicGroupMove, recoveryHash, validateBatchResponse, verifyAppliedOperations, wireCoversPath, wirePaths } from './easyeda-schematic.js'
 import { placementIsSettled, placementSettlingScript, placementState } from './schematic-history.js'
 import { compareJlcSchematicMembership, parseProtel2, verifyExactSchematicNetworks } from './schematic-netlist.js'
@@ -694,6 +695,7 @@ test('placement stops on unrelated edits and on changes to assigned numbering', 
 test('schematic PNG capture prefers native region rendering, falls back and restores the tab on failure', async () => {
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXC8AAAAASUVORK5CYII=', 'base64')
   let active = 'main'
+  let opened = 0
   let exportPage: string | undefined
   let exportMode: 'region' | 'native' | 'legacy' | 'oversized' = 'region'
   const eda = {
@@ -706,7 +708,7 @@ test('schematic PNG capture prefers native region rendering, falls back and rest
     dmt_SelectControl: { getCurrentDocumentInfo: () => ({ uuid: active, tabId: active }) },
     dmt_EditorControl: {
       getSplitScreenTree: () => ({ tabs: [] }),
-      openDocument: (id: string) => id,
+      openDocument: (id: string) => { opened++; return id },
       activateDocument: (id: string) => { active = id; return true },
     },
     ...Object.fromEntries(['Component', 'Wire', 'Rectangle', 'Text', 'Circle', 'Arc', 'Polygon', 'Bus', 'Object'].map(kind => [
@@ -733,6 +735,10 @@ test('schematic PNG capture prefers native region rendering, falls back and rest
       },
     },
   }
+  const activeOnly = new Function('eda', `return (async () => {${schematicImageScript({ projectUuid: 'project', sheetId: 'other' }, true)}})()`)
+  await assert.rejects(activeOnly(eda), /活动图页已切换/)
+  assert.equal(opened, 0)
+  assert.equal(active, 'main')
   const run = new Function('eda', `return (async () => {${schematicImageScript({ projectUuid: 'project', sheetId: 'other' })}})()`)
   const regionImage = await run(eda)
   assert.equal(exportPage, undefined)
@@ -753,6 +759,34 @@ test('schematic PNG capture prefers native region rendering, falls back and rest
   exportMode = 'legacy'
   await assert.rejects(run(eda), /legacy export/)
   assert.equal(active, 'main')
+})
+
+test('schematic hotspot keeps source-pixel offsets even when the overview was scaled', async () => {
+  const source = createCanvas(1600, 800)
+  const draw = source.getContext('2d')
+  draw.fillStyle = '#ff0000'
+  draw.fillRect(0, 0, 1600, 800)
+  // Page coordinates x [-25, 25], y [5, 55] in a Y-up page with negative origin.
+  draw.fillStyle = '#0000ff'
+  draw.fillRect(200, 200, 400, 400)
+  const sheet = {
+    sheetName: 'Fixture', bounds: { minX: -50, minY: -20, maxX: 150, maxY: 80 },
+    components: [], labels: [], frames: [], png: { method: 0 as const, data: source.toBuffer('image/png').toString('base64') },
+  }
+  const target = { projectUuid: 'project', sheetId: 'sheet' }
+  const overview = createSchematicImageResult(sheet, target)
+  assert.deepEqual([overview.details.width, overview.details.height], [1400, 700])
+  const rectangle = { x: 0.125, y: 0.25, width: 0.25, height: 0.5 }
+  const crop = createSchematicImageResult(sheet, target, { rectangle })
+  assert.deepEqual(crop.details.hotspot?.rectangle, rectangle)
+  assert.deepEqual([crop.details.sourceWidth, crop.details.sourceHeight, crop.details.width, crop.details.height], [1600, 800, 400, 400])
+  const image = crop.content.find(part => part.type === 'image')
+  assert.ok(image)
+  const bitmap = await loadImage(Buffer.from(image.data, 'base64'))
+  const captured = createCanvas(400, 400).getContext('2d')
+  captured.drawImage(bitmap, 0, 0)
+  assert.deepEqual([...captured.getImageData(0, 0, 1, 1).data], [0, 0, 255, 255])
+  assert.deepEqual([...captured.getImageData(399, 399, 1, 1).data], [0, 0, 255, 255])
 })
 
 const applyTarget = { projectUuid: 'project', sheetId: 'main' }

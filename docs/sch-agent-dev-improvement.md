@@ -4,6 +4,8 @@
 
 **推荐：在 Pi Runtime 增加独立的本地 DEV 执行记录，直接关联聊天、模型请求、工具、原生回执和图页版本。** Boardx 聊天负责提交反馈和选取图面证据；Coding Agent 通过本机 CLI 按问题查询小范围证据，通过隔离测试验证改动。首个交付目标是：从某个工具卡输入一句话，重启后仍能用反馈 ID 找到当时发出的模型请求、该工具的输入输出及其有据可查的图页状态，无须重跑模型。
 
+[P0 本地验证记录](#18-p0-本地验证记录)已补充：主聊天、复核、压缩和两层重试的捕获边界不同；图面阶段仍需实机验证原生选择和版本一致性。
+
 ## 1. 目标与边界
 
 - 主要使用者和最终图面评审者是开发者。反馈可以只有一句话，可以在回复、某步、某个图页版本或一组选区提交；一次执行可有多条反馈。使用者无需选择根因或撰写报告。
@@ -110,7 +112,7 @@ flowchart TD
 | 采集点 | 记录内容与要求 |
 | --- | --- |
 | 请求入口、询问、人工干预 | 在会话运行前记录 `runId`、用户文本、模式、工作区指纹/项目绑定、旧聊天回填来源及上次相关运行；记录停止请求与实际中止、断连、插入提交/实际进入上下文、询问答复和命令批准。环境只用允许列表。用户在外部 EDA 的编辑若只有版差，标 `external_or_unknown`，没有时间/来源证据则不归因给人工、编辑器或模型。 |
-| 构造及发出模型请求 | 每次尝试有 `requestId`，角色为 `primary`、`review` 或 `compaction`，关联 Pi 轮次及重试；在 Prompt 片段装配处标来源（Pi 基础、产品策略、工作区资源、技能、恢复/历史、工具指引等），在 `context_with_system` 之后和 provider 完成末端变换处记录结果。主会话沿用现有 `onPayload` 包装，先 await 原 hook、取 `transformed ?? payload`，继续原图片观察并原样返回原 hook 的结果；记录允许的可读消息、工具 schema/顺序、缓存字段、模型、温度、输出预算、reasoning effort 等可见参数，未暴露的区分 `unknown`。此处称 `provider_payload_observed`，仅证明客户端观察到的候选发送内容；已收到响应/请求 ID 是不同证据。兼容 API 的服务器截断、隐藏注入和内部分词均不可见。 |
+| 构造及发出模型请求 | 每次逻辑模型调用有 `requestId`，角色为 `primary`、`review` 或 `compaction`，关联 Pi 轮次及重试；在 Prompt 片段装配处标来源（Pi 基础、产品策略、工作区资源、技能、恢复/历史、工具指引等），在 `context_with_system` 之后和 provider 完成末端变换处记录结果。主会话沿用现有 `onPayload` 包装，先 await 原 hook、取 `transformed ?? payload`，继续原图片观察并原样返回原 hook 的结果；记录允许的可读消息、工具 schema/顺序、缓存字段、模型、温度、输出预算、reasoning effort 等可见参数，未暴露的区分 `unknown`。此处称 `provider_payload_observed`，仅证明客户端观察到的候选发送内容；已收到响应/请求 ID 是不同证据。兼容 API 的服务器截断、隐藏注入和内部分词均不可见。 |
 | 其他模型调用与上下文变化 | 对直接 `completeSimple` 单独封装同一 observer；复用 Pi 的压缩/重试事件及 SessionManager 的保留边界和摘要引用，抓压缩前消息 ID 范围、摘要、`firstKeptEntryId`、压缩原因（若有）、压缩后实际下一请求及 usage。用本地 mock 和 pinned Pi 逐一核对 Responses/Completions、自动及显式压缩、重试、图像、流失败与质量模型：若某条压缩或 SDK 内部重试不经过接缝，记录旁路覆盖缺口，不根据源文件重建“已发出请求”。尝试分叉用显式请求作用域关联，不能取一个全局或会话级「最后请求」推断并发关系。 |
 | 模型结果、成本 | 完整公开助手文本、公开工具调用/ID、结束原因、公开错误、实际配对的 usage 与耗时；每种协议归一化 `input/output/cacheRead/cacheWrite`、可用的费用并保留字段定义，`null` 与 0 分开，内含的推理 token 预算/计数按提供商语义展示，不重复相加，不采集思维文本、`thinkingSignature`、加密 reasoning 或可续接 opaque 内容。首 token、请求总时长、重试次数、工具排队/运行时间可分别算。 |
 | 工具分发和执行 | 从 Pi 公开事件取请求参数，在实际执行前补充验证后的有效参数/默认值及失败阶段；类比 `formatToolResult` 前存有上限的原始结构，与模型投影、最终请求部件分别关联，不以卡片文本替代。工具注册生成版本化描述符 `{name, action?, origin, sourcePath?, exportedSymbol?, schemaRef, instructionRef, implementationRevision}`；内建、MCP 动态工具使用同一 envelope，未知来源标外部且不伪造源码链接。子操作仅重点采样（正交路径、实际 CLI 调用、批次、渲染、脚本错误等），不为每个 Python 方法引入日志依赖。执行前被拒/仅工具 update/结束回执缺失均是不同状态。 |
@@ -182,7 +184,7 @@ type SchDevEvent = {
 | 实体与主键 | 内容、关系与索引 |
 | --- | --- |
 | `runs(run_id)` / `manifests(manifest_id)` | 本地 Boardx 项目标识、`conversation_id`、`reply_id`、可选前台恢复 ID、原任务 ref、起止、停止原因、版本清单、总量/缺口计数；索引 `(project_id, started_at, run_id)`、`(conversation_id, reply_id)`。`experiment_id`、`case_id`、variant/attempt 可选。 |
-| `events(run_id, seq)` / `requests(request_id)` | 事件唯一 `event_id`、type、parent、关联字段、捕获状态和引用。请求表按 run/attempt/role 连接出站负载、结果、模型/参数、分段大小及 usage；按 `(run_id, type, seq)`、`(run_id, request_id)`、`(run_id, tool_call_id)` 和 `batch_id` 找时间窗或跨 run 补验。工具指标可聚合自事件，不引入独立时序数据库。 |
+| `events(run_id, seq)` / `requests(request_id)` | 事件唯一 `event_id`、type、parent、关联字段、捕获状态和引用。请求表按 run/attempt/role 连接出站负载、结果、模型/参数、分段大小及 usage。一次 Pi 模型调用对应一个 `request_id`；provider 重发同一载荷时共享 `request_id`，另记可观测 `transport_attempt`，Agent 级重试重新分配 `request_id`。按 `(run_id, type, seq)`、`(run_id, request_id)`、`(run_id, tool_call_id)` 和 `batch_id` 找时间窗或跨 run 补验。工具指标可聚合自事件，不引入独立时序数据库。 |
 | `sheet_versions(version_id)` / `version_links` | 记录 EDA 三元组、来源（`live_canvas`、`saved_file`、`derived`）、源摘要/内容引用、时间、已知覆盖、坐标约定、图像/几何/网表引用，`observed` 与 `saved` 分记。`version_links` 关联 run/seq、batch、状态前后，以及可核验的相邻版本、实际差异、血缘或外部未知。用 `(project_id, sheet_id, revision)` 保证按目标查，不以墙钟给任意历史跨页快照强加同一时刻。 |
 | `feedback(feedback_id)` / `feedback_links` | `project_id`、`run_id`、用户原文、创建时间、状态 `open/investigating/needs_evidence/resolved/closed`；关联 `event_range`、`tool`、`receipt`、`sheet_version/object/region`、附件、已有用例和实验，支持追加调查记录。由 `source=developer/detector` 与 `triage=unconfirmed/confirmed` 区分主动线索和已核实问题；重复项链接主反馈而不删除原证据。索引 `(project_id, status, created_at)`、`run_id`、对象/回执 ID；正文相似检索仅对限定项目/时间的候选执行。 |
 | `artifacts(scope, digest)` / `artifact_refs` | 脱敏后的内容字节、类型、原始/存储尺寸、压缩格式、可用性、保留类别及引用者；用于去重、校验和按项目回收。SQLite 仅存索引、轻消息和小摘要；对文件只允许服务端解析登记过的 ID，不接受任意路径或存储键猜测。图页业务摘要/恢复哈希保留独立命名，不拿证据文件内容摘要代作写入前置版本。 |
@@ -374,3 +376,37 @@ boardx-sch runs stats --project <id> --last 10 --group route,action,errorClass
 | 反馈权限、备份与项目生命周期 | 确认运行期诊断根的独立访问、解绑/移除项目后的读权限、可见反馈与导出的最小信息；聊天备份与原生历史语义独立。先实测沙箱之外的可信 SDK 工作区脚本和诊断目录的权限边界，不能把目录约定当 OS 沙箱。 |
 
 优先用同一纵向用例验证：运行一轮指定图页修改，在工具卡写一句反馈，停止 Runtime，仅凭反馈 ID 读到当时的请求、操作回执与前后状态（或可解释的缺口），用同样初态在隔离夹具证实一个原因。只有这个流程稳定，才值得增加更复杂的画布接入、主动挖掘和实验自动化。
+
+## 18. P0 本地验证记录
+
+验证环境：Windows、Node 24.13.0、仓库锁定的 Pi 1.8.0。模型探针使用生产 `createBoardxResourceLoader`、独立临时配置及真实 Pi adapter，替换的只有 `fetch` 响应；虚构 `.invalid` endpoint 不进行网络请求。图面探针使用本地 mock EDA 和合成像素图。复跑命令（从 `apps/pi-runtime` 执行）：
+
+```powershell
+node --import tsx --test src/sch-dev-capture.test.ts src/schematic-query.test.ts src/prompt-skills.test.ts src/toon-tool-results.test.ts
+```
+
+### 模型请求、用量与重试
+
+| 路径 | 已验证的行为 | P1 接入结论 |
+| --- | --- | --- |
+| Completions、Responses 主聊天 | [`sch-dev-capture.test.ts`](../apps/pi-runtime/src/sch-dev-capture.test.ts) 断言两种协议在原 hook 之后的 `session.agent.onPayload` 与 mock `fetch` 实际收到的 JSON 相等。包括系统 Prompt、工具声明、Responses `strict:false`、工具文本 TOON 及图像；Pi 消息保留原始 JSON。`observeChatImages` 只在图片实际进入请求后展示，屏蔽图像时原工具结果仍有图片。动态技能按需生效继续由 [`prompt-skills.test.ts`](../apps/pi-runtime/src/prompt-skills.test.ts#L28) 验证。 | 在 ModelRuntime 调用处传递当前执行作用域，包装现有 `onPayload` 时先执行原变换、观察结果且原样返回。不用工具卡猜测请求，也不把工具产生的图像视为模型看到了图像。 |
+| 直接质量复核 | `ModelRuntime.completeSimple` 可用调用级 `onPayload`；捕获体与模拟 Responses 请求一致，同一 Pi 会话的事件和 `onPayload` 均没有这次调用。 | 在 `design_checkpoint` 路径显式带复核角色、父工具和项目；不把复核的 Token 合并到主请求条目。 |
+| 手动及阈值压缩 | 两类压缩都有 Pi `compaction_start/end`、保留边界和摘要；测试的分割轮次每次压缩分别发出历史和该轮前缀两份请求，都经过 `ModelRuntime.streamSimple`，都未通过 `session.agent.onPayload`。压缩后的下一模型请求含持久化摘要。 | `compaction` 步骤与模型 `request` 是一对多；按显式压缩作用域绑定，不能只靠同会话最后一个请求。P1 可先保存压缩事件、摘要及保留边界，捕获不到分支摘要/旁路时标部分覆盖，避免拦截共享 runtime 错配另一会话。 |
+| 两层重试与传输失败 | 在两种协议中注入 HTTP `429` 后恢复：provider 层 2 次 HTTP、1 次载荷观察、无 `auto_retry`；Pi Agent 层 2 次模型载荷观察且有 `auto_retry_start/end`。两种都能从 `onResponse` 看见 `429 → 200`。模拟连接失败时有载荷与发送尝试，无 HTTP 状态。 | `onPayload` 建请求，`onResponse` 只提取可见状态与允许的标识；HTTP 无状态时不能补造响应或完整重试计数。观测协议适配层即可起步，P1 不需要保存请求头或全局包装网络调用。 |
+| 用量缺失 | 探针注入 31 输入（其中缓存命中 7）、5 输出，Pi 给 `input=24, cacheRead=7, totalTokens=36`。流未报告 usage 或无响应时，Pi 的助手结果可以仍含全零默认结构。 | 不能用 `usage` 对象存在与否判断是否计量；优先保留 provider 用量是否可观测的标记，只有 Pi 值时记录来源并标注全零不确定。测试关闭了 cache warming；Pi `CacheWarmer` 源码有另发模型请求及 `cache_warm` 使用记录，这条路径与其他 transport 仍须纳入覆盖审计。 |
+
+### 图页与脚本证据边界
+
+- `captureSheet` 已能提供经目标核验的原生 `source`、几何及网表；`finishBatch` 接收前态和已观察后态，`applySchematicSdkScript` 在保存前回读，原生保存状态和观察到的后态应分别存。建议 P1 在这些现有调用点消费同批数据，冲突回读标部分可信；不为诊断再加一轮 CLI。后台 `runBackgroundSchematic` 的 `readBoundSavedSheet` 提供守卫过的前后字节、保存修订、语义新增；核验早晚有独立回执，因此可以保存 file-only 状态并延迟关联验证结果。
+- Python `SheetAdapter.invoke` 可发只含子操作名、摘要、进度与耗时的记录；现有 `progress.json` 只在后台写入时保留 `settled` 和已确认新增图元，不是通用动作轨迹。准备脚本分支已按**实际编译的字节**验证 `scriptRevision`；普通路径 `runpy.run_path` 不能用 TypeScript 侧“执行前另读一遍”的摘要冒充实际加载内容。P1 可记录普通脚本路径和覆盖未知，需精确脚本身份时再在 Python 加载边界单独验证导入语义和依赖覆盖。
+- `schematicImageScript(target, true)` 在非目标活动页拒绝，mock 证明不会调用 `openDocument`。但选中页有临时彩框时，现有导出脚本可能临时移除再恢复标记；`activeOnly` 只约束切页，并不保证无画布 UI 变化。DEV 自动画面采集首版复用已生成的已有图；新增主动抓图限定在能验证不切页、不改变标记、不触发同步的分支，其余保留截图或几何证据。已测合成图 1600×800、带负原点的 Y 向上坐标、1400×700 缩略图和同源 400×400 裁剪，裁剪仍以源像素计算。实机原生选区、图片→对象映射（含 DPI、符号旋转/镜像）、并发人工修改与草稿仍待验证。
+
+### 性能基线（本机合成采样）
+
+| 工作负载 | 方法 | 观察结果 |
+| --- | --- | --- |
+| 无诊断记录器的 Pi 会话 | In-memory 会话、真实 Completions adapter 和 mock `fetch`；10 轮各 10 项合成工具，单项 8 KiB 纯文本，11 次模型请求；排除会话初始化与前 2 次热身，8 次采样。 | `session.prompt()` 总时长中位数 **146 ms**（131–200 ms）；仅给 P1 录制开/关对照用。 |
+| SQLite 240 条事件写入 | 临时数据库，`WAL` + `synchronous=FULL`、主键和类型索引；每条约 0.6 KiB。分别测试每条事务与 32 条一批，每组 10 次，另热身 1 次。 | 每条事务组中位数 **127 ms**（108–138 ms）；32 条一批 **7.6 ms**（6.1–38.7 ms）。批写值得保留；同步逐事件落盘不适合作为诊断热路径。 |
+| SQLite 游标查询 | 100,320 条事件，按 run、类型和 seq 索引选 20 条，热读 1,000 次。 | 查询 p50 **0.30 ms**、p95 **0.64 ms**。只含 SQL 及行读取，未计 API、图像、缓存冷启动或并发写。 |
+
+这些是基线和实现取舍证据，不代表 recorder、worker、blob 压缩或真实 EDA 的时延已验收。P1 的最小闭环可以用已验证的模型、工具和图页回执接缝推进；P2 的原生选区和实时抓图继续保留上述实机门槛。

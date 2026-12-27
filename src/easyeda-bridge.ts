@@ -1,65 +1,48 @@
-type BridgeHealth = { service: string; edaConnected: boolean }
-type BridgeResponse<T> = { success?: boolean; result?: T; error?: string }
+import type { EasyedaOpenDecision, EasyedaOpenResult } from '../shared/easyeda-project-opening'
 
-async function findConnectedBridge(): Promise<string> {
-  for (let port = 49620; port <= 49629; port += 1) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(500) })
-      if (!response.ok) continue
-      const health = await response.json() as BridgeHealth
-      if (health.service === 'easyeda-bridge' && health.edaConnected) return `http://127.0.0.1:${port}`
-    } catch {
-      // Try the next port in the bridge's documented range.
-    }
+const API_BASE = import.meta.env.VITE_AGENT_API ?? 'http://127.0.0.1:4180'
+type CliErrorBody = { error?: string }
+
+async function runtimeRequest<T>(path: string, init?: RequestInit, timeout = 70_000): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+      signal: AbortSignal.timeout(timeout),
+    })
+  } catch {
+    throw new Error('无法连接 Boardx Runtime，无法通过官方 CLI 访问嘉立创 EDA。请确认 Boardx Runtime 已启动。')
   }
-  throw new Error('嘉立创EDA未连接。请打开嘉立创EDA并确认 API Gateway 扩展已连接。')
+  const body = await response.json().catch(() => ({})) as T & CliErrorBody
+  if (!response.ok) throw new Error(body.error || '嘉立创 EDA CLI 工程操作失败。')
+  return body
 }
 
-export async function getCurrentEasyedaProject(): Promise<{ uuid: string; name: string }> {
-  const bridge = await findConnectedBridge()
-  const response = await fetch(`${bridge}/execute`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code: 'return await eda.dmt_Project.getCurrentProjectInfo();' }),
-    signal: AbortSignal.timeout(15000),
-  })
-  const body = await response.json() as BridgeResponse<{ uuid?: string; friendlyName?: string; name?: string }>
-  if (!response.ok || !body.success || !body.result?.uuid) {
-    throw new Error(body.error ?? '无法读取当前嘉立创EDA工程。')
-  }
-  return { uuid: body.result.uuid, name: body.result.friendlyName || body.result.name || '未命名工程' }
+export async function getCurrentEasyedaProject(windowTitle?: string): Promise<{ uuid: string; name: string }> {
+  const query = windowTitle ? `?${new URLSearchParams({ windowTitle })}` : ''
+  return runtimeRequest<{ uuid: string; name: string }>(`/api/easyeda/current-project${query}`)
 }
 
-export async function openEasyedaProject(projectUuid: string): Promise<void> {
-  const bridge = await findConnectedBridge()
-  const code = `return await eda.dmt_Project.openProject(${JSON.stringify(projectUuid)});`
-  const response = await fetch(`${bridge}/execute`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code }),
-    signal: AbortSignal.timeout(30000),
-  })
-  const body = await response.json() as BridgeResponse<boolean>
-  if (!response.ok || !body.success || body.result !== true) {
-    throw new Error(body.error ?? '嘉立创EDA未能打开关联工程。')
+export async function openEasyedaProject(projectUuid: string, decision?: EasyedaOpenDecision, restoring = false, preferredTitle?: string) {
+  return runtimeRequest<EasyedaOpenResult>('/api/easyeda/open-project', {
+    method: 'POST', body: JSON.stringify({ projectUuid, decision, restoring, preferredTitle }),
+  }, 180_000)
+}
+
+export type EasyedaWorkspaceProject = { uuid: string; name: string; teamName: string | null; folderName: string | null }
+export type EasyedaWorkspaceProjectList = { workspaceName: string; projects: EasyedaWorkspaceProject[] }
+
+export async function listEasyedaWorkspaceProjects(): Promise<EasyedaWorkspaceProjectList> {
+  const body = await runtimeRequest<Partial<EasyedaWorkspaceProjectList>>('/api/easyeda/projects', undefined, 120_000)
+  return {
+    workspaceName: body.workspaceName || '当前工作空间',
+    projects: Array.isArray(body.projects) ? body.projects.filter((project) => Boolean(project?.uuid)) : [],
   }
 }
 
 export async function createEasyedaProject(name: string): Promise<string> {
-  const bridge = await findConnectedBridge()
-  const code = `const uuid = await eda.dmt_Project.createProject(${JSON.stringify(name)}); if (!uuid) return undefined; await new Promise(resolve => setTimeout(resolve, 1500)); return uuid;`
-  const response = await fetch(`${bridge}/execute`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code }),
-    signal: AbortSignal.timeout(45000),
-  })
-  const body = await response.json() as BridgeResponse<string>
-  if (!response.ok || !body.success) {
-    throw new Error(body.error ?? '嘉立创EDA创建工程失败。')
-  }
-  if (!body.result) {
-    throw new Error('嘉立创EDA未创建工程。名称可能重复，或当前账号没有创建权限。')
-  }
-  return body.result
+  const result = await runtimeRequest<{ uuid?: string }>('/api/easyeda/create-project', { method: 'POST', body: JSON.stringify({ name }) })
+  if (!result.uuid) throw new Error('嘉立创 EDA 未创建工程。名称可能重复，或当前账号没有创建权限。')
+  return result.uuid
 }

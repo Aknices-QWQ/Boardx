@@ -47,3 +47,13 @@ export async function readChatImage(id: string) {
     request.onerror = () => reject(request.error)
   })
 }
+
+export async function saveChatImageBlob(id: string, image: Blob) {
+  const db = await openDatabase()
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(storeName, 'readwrite')
+    transaction.oncomplete = () => resolve()
+    transaction.onabort = () => reject(transaction.error)
+    transaction.objectStore(storeName).put(image, id)
+  })
+}

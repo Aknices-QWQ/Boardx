@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { maxQuestionAnswerLength, maxQuestionSupplementLength, questionSupplementPrompt, type UserQuestionAnswer, type UserQuestionRequest, type UserQuestionResult } from '../shared/user-question'
+import { maxQuestionAnswerLength, maxQuestionSupplementLength, type UserQuestionAnswer, type UserQuestionRequest, type UserQuestionResult } from '../shared/user-question'
+import { ChatError, ChatQuestion } from './ChatQuestion'
 
 export function WorkflowQuestionForm({
   request,
@@ -51,75 +52,17 @@ export function WorkflowQuestionForm({
     }
   }
 
-  return <section className="chat-question workflow-question" aria-live="polite">
-    <div className="chat-question-heading">
-      <strong>{question?.title ?? questionSupplementPrompt}</strong>
-      <span>{isSupplement ? '补充说明' : `${step + 1} / ${request.questions.length}`}</span>
-    </div>
-    {!isSupplement && question.type === 'text' && <input
-      type="text"
-      value={typeof answer === 'string' ? answer : ''}
-      maxLength={maxQuestionAnswerLength}
-      disabled={disabled || submitting}
-      onChange={(event) => updateAnswer(event.currentTarget.value)}
-      aria-label={question.title}
-    />}
-    {!isSupplement && question.type !== 'text' && <fieldset className="chat-question-options" disabled={disabled || submitting}>
-      {question.options.map((option) => {
-        const selection = answer && typeof answer !== 'string' ? answer : { selected: [] as string[] }
-        return <label key={option}>
-          <input
-            type={question.type === 'single' ? 'radio' : 'checkbox'}
-            checked={selection.selected.includes(option)}
-            onChange={(event) => updateAnswer({
-              ...selection,
-              selected: question.type === 'single'
-                ? [option]
-                : event.currentTarget.checked ? [...selection.selected, option] : selection.selected.filter((item) => item !== option),
-              other: question.type === 'single' ? undefined : selection.other,
-            })}
-          />
-          <span>{option}</span>
-        </label>
-      })}
-      <label>
-        <input
-          type={question.type === 'single' ? 'radio' : 'checkbox'}
-          checked={Boolean(answer && typeof answer !== 'string' && answer.other !== undefined)}
-          onChange={(event) => {
-            const selection = answer && typeof answer !== 'string' ? answer : { selected: [] as string[] }
-            updateAnswer({
-              ...selection,
-              selected: question.type === 'single' && event.currentTarget.checked ? [] : selection.selected,
-              other: event.currentTarget.checked ? '' : undefined,
-            })
-          }}
-        />
-        <span>其他，自行填写</span>
-      </label>
-      {typeof answer !== 'string' && answer.other !== undefined && <input
-        type="text"
-        value={answer.other}
-        maxLength={maxQuestionAnswerLength}
-        disabled={disabled || submitting}
-        onChange={(event) => updateAnswer({ ...answer, other: event.currentTarget.value })}
-        aria-label="其他答案"
-      />}
-    </fieldset>}
-    {isSupplement && <textarea
-      value={supplement}
-      maxLength={maxQuestionSupplementLength}
-      disabled={disabled || submitting}
-      onChange={(event) => setSupplement(event.currentTarget.value)}
-      placeholder="补充说明（可留空）"
-      aria-label={questionSupplementPrompt}
-      rows={2}
-    />}
-    {submitError && <div className="chat-error" role="alert">{submitError}</div>}
-    <div className="chat-composer-actions">
-      {step > 0 && <button className="chat-composer-action" type="button" disabled={disabled || submitting} onClick={() => setStep((current) => current - 1)}>上一步</button>}
+  return <section className="workflow-question">
+    <ChatQuestion request={request} answers={answers} step={step} supplement={supplement}
+      disabled={disabled || submitting} onChange={updateAnswer} onSupplement={setSupplement} />
+    {submitError && <ChatError title="回答提交失败" message={submitError} onDismiss={() => setSubmitError('')} />}
+    <div className="question-actions">
+      {step > 0 && <button className="chat-composer-action" type="button" disabled={disabled || submitting} onClick={() => {
+        setSubmitError('')
+        setStep(current => current - 1)
+      }}>上一步</button>}
       <button className="send-button" type="button" disabled={disabled || submitting || !valid} onClick={() => void advance()}>
-        {submitting ? '正在提交…' : isSupplement ? '提交答复并继续' : '下一题'}
+        {submitting ? '提交中…' : isSupplement ? '提交回答' : step + 1 === request.questions.length ? '核对回答' : '下一题'}
       </button>
     </div>
   </section>

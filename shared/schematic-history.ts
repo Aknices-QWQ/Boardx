@@ -19,5 +19,14 @@ export type SheetReceipt = {
   recoveryHash: string
   afterRecoveryHash?: string
   warning?: string
+  background?: boolean
+  pendingVerification?: boolean
+  reverted?: boolean
+  drc?: { status: 'passed' | 'issues' | 'unavailable'; errors?: number; warnings?: number }
 }
-export type SheetAction = 'list' | 'before' | 'locate' | 'keep' | 'undo' | 'restore'
+export type SheetAction = 'list' | 'before' | 'locate' | 'keep' | 'undo' | 'restore' | 'verify'
+export type SheetReviewGroup = {
+  title: string
+  sheetName: string
+  items: { receiptId: string; index: number; kind: SheetMark['kind']; label: string }[]
+}

@@ -1,65 +1,69 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, isTauri } from '@tauri-apps/api/core'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   Activity,
-  ArrowDownToLine,
+  ArrowDown,
   ArrowUpRight,
   Bot,
   Check,
   ChevronDown,
-  CircleHelp,
+  CircleAlert,
+  CircuitBoard,
   Cpu,
-  Code2,
+  Download,
+  History,
   FileText,
   FlaskConical,
   Layers3,
-  Link2,
   Microchip,
-  MoreHorizontal,
   PanelLeft,
   Plus,
   FolderOpen,
+  RefreshCw,
   Send,
   Settings2,
   ShieldCheck,
   Square,
-  Unlink,
+  Usb,
+  Upload,
   Workflow,
   X,
   Zap,
 } from 'lucide-react'
 import './App.css'
-import ModelSettings from './ModelSettings'
+import circuitArtwork from './assets/project-board.svg'
+import ModelSettings, { refreshActiveModelProxy } from './ModelSettings'
 import ResearchSettings from './ResearchSettings'
 import LcscSettings from './LcscSettings'
 import NetworkSettings from './NetworkSettings'
 import { useResearchBrowser } from './research-browser'
 import SchematicReview from './SchematicReview'
-import DesignMemory from './DesignMemory'
 import { schematicReviewEnabled } from '../shared/schematic-review'
-import { readChatImage, saveChatImage } from './chat-image-store'
-import { ChatQuestion, QuestionAnswerSummary } from './ChatQuestion'
-import { maxQuestionAnswerLength, maxQuestionSupplementLength, questionAnswerText, questionSupplementPrompt, type UserQuestionAnswer, type UserQuestionRequest, type UserQuestionResponse, type UserQuestionResult } from '../shared/user-question'
+import { readChatImage, saveChatImage, saveChatImageBlob } from './chat-image-store'
+import { ChatError, ChatQuestion, QuestionAnswerSummary } from './ChatQuestion'
+import { maxQuestionAnswerLength, questionAnswerText, type UserQuestionAnswer, type UserQuestionRequest, type UserQuestionResponse, type UserQuestionResult } from '../shared/user-question'
 import type { DrawingMode, SheetReceipt } from '../shared/schematic-history.js'
-import { createEasyedaProject, getCurrentEasyedaProject, openEasyedaProject } from './easyeda-bridge'
-import { createProject, createSession, readActiveProjectId, readActiveSessionId, readProjects, saveActiveProjectId, saveActiveSessionId, saveProjects, type BoardxProject, type ChatTimelineItem, type DesignModelMetric, type DesignSession, type DesignStageCheckpoint, type DesignStages, type Run, type ToolActivity } from './project-store'
+import { createEasyedaProject, getCurrentEasyedaProject, listEasyedaWorkspaceProjects, openEasyedaProject, type EasyedaWorkspaceProject, type EasyedaWorkspaceProjectList } from './easyeda-bridge'
+import type { EasyedaOpenDecision, EasyedaOpenResult } from '../shared/easyeda-project-opening'
+import { createProject, createSession, hasBoundEdaProject, isBoardxProjectRecord, isProjectJoined, readActiveProjectId, readActiveSessionId, readProjects, saveActiveProjectId, saveActiveSessionId, saveProjects, settleRunningActivities, type BoardxProject, type ChatTimelineItem, type DesignModelMetric, type DesignSession, type DesignStageCheckpoint, type DesignStages, type Run, type ToolActivity } from './project-store'
 import { WorkflowQuestionForm } from './WorkflowQuestionForm'
+import { EdaWindowLink, offlineEdaMessage, useEdaWindowLink } from './EdaWindowLink'
 type CommandRequest = { id: string; program: string; args: string[]; cwd: string; workspacePath: string; timeoutMs: number; createdAt: number }
 type CommandExecutionResult = { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }
 type ApprovalMode = 'manual' | 'auto_safe' | 'allow_all'
 type TaskStreamEvent =
   | { type: 'started'; workspace: string }
+  | { type: 'design_run'; runId: string; resumed: boolean }
   | { type: 'agent_ready' }
   | { type: 'inserted'; text: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_start'; activity: ToolActivity }
   | { type: 'tool_update'; id: string; result: string; modelResult?: string }
   | { type: 'tool_end'; activity: ToolActivity }
-  | { type: 'workflow_started'; workflowId: string; task: string }
-  | { type: 'workflow_start_failed'; error: string }
+  | { type: 'design_checkpoint'; checkpoint: DesignStageCheckpoint }
   | { type: 'model_image'; activityId: string; mimeType?: string; data?: string }
   | { type: 'user_question'; request: UserQuestionRequest }
   | ({ type: 'user_question_closed'; id: string } & ({ status: 'answered'; result: UserQuestionResult } | { status: 'cancelled' }))
@@ -71,14 +75,19 @@ type TaskStreamEvent =
 type LiveTask = { text: string; activities: ToolActivity[]; timeline: ChatTimelineItem[] }
 type QueuedMessage = { id: string; text: string; drawingMode: DrawingMode }
 type MessageQueue = { messages: QueuedMessage[]; paused: boolean }
+type ProjectEdaStatus = { state: 'checking' | 'matched' | 'mismatch' | 'unbound' | 'error'; detail?: string }
 type QuestionDraft = {
   request: UserQuestionRequest
   step: number
   answers: UserQuestionAnswer[]
   supplement: string
-  submitting: boolean
+  submitting?: 'answer' | 'cancel'
+  error?: { title: string; message: string }
 }
 type ChatReply = LiveTask & {
+  controller: AbortController
+  checkpoints: DesignStageCheckpoint[]
+  designRunId?: string
   id: string
   sessionId: string
   prompt: string
@@ -97,18 +106,18 @@ const maximumFontScale = 150
 const fontScaleStep = 5
 const drawingLabels = { normal: '普通', yolo: 'YOLO', sleep: 'Sleep' }
 
-const stages = [
-  { label: '需求分析', detail: 'Pi Runtime', icon: Bot, state: 'ready' },
-  { label: '器件选型', detail: '阶段 2', icon: Microchip, state: 'planned' },
-  { label: '原理图', detail: '阶段 2', icon: Workflow, state: 'planned' },
-  { label: '仿真验证', detail: '阶段 2', icon: FlaskConical, state: 'planned' },
-  { label: 'PCB 布局', detail: '阶段 2', icon: Layers3, state: 'planned' },
+const designSteps = [
+  { key: 'requirements', icon: Bot },
+  { key: 'components', icon: Microchip },
+  { key: 'schematic', icon: Workflow },
+  { key: 'simulation', icon: FlaskConical },
+  { key: 'pcb', icon: Layers3 },
 ]
 
 const starterPrompts = [
-  '为一个 5V 输入、3.3V 输出的 1A 降压电源整理设计约束和验证清单',
-  '分析一个基于 ESP32-C3 的低功耗环境传感器节点架构',
-  '生成 USB-C 供电输入级的器件选型要求与保护方案',
+  { icon: Zap, title: '降压电源', description: '5 V 转 3.3 V · 1 A 设计与验证', prompt: '为一个 5V 输入、3.3V 输出的 1A 降压电源整理设计约束和验证清单' },
+  { icon: Microchip, title: '低功耗传感器', description: 'ESP32-C3 环境监测节点架构', prompt: '分析一个基于 ESP32-C3 的低功耗环境传感器节点架构' },
+  { icon: Usb, title: 'USB-C 供电', description: '输入级器件选型与保护方案', prompt: '生成 USB-C 供电输入级的器件选型要求与保护方案' },
 ]
 
 function App() {
@@ -118,19 +127,64 @@ function App() {
   const [activeReply, setActiveReply] = useState<ChatReply | null>(null)
   const replyRef = useRef<ChatReply | null>(null)
   const [apiReady, setApiReady] = useState<boolean | null>(null)
-  const [edaWindowLinked, setEdaWindowLinked] = useState<boolean | null>(null)
+  const edaWindowLink = useEdaWindowLink()
+  const { edaOffline } = edaWindowLink
+  const edaMode = edaWindowLink.status.mode
   const [projects, setProjects] = useState<BoardxProject[]>(readProjects)
   const [activeProjectId, setActiveProjectId] = useState(readActiveProjectId)
   const [activeSessionId, setActiveSessionId] = useState(readActiveSessionId)
   const [showProjectMenu, setShowProjectMenu] = useState(false)
   const [projectBusy, setProjectBusy] = useState(false)
   const [projectError, setProjectError] = useState('')
+  const [projectStoreReady, setProjectStoreReady] = useState(!isTauri())
+  const [projectStoreError, setProjectStoreError] = useState('')
+  const projectStoreLoadStarted = useRef(false)
+  const projectSaveQueue = useRef(Promise.resolve())
+  const projectBackupInput = useRef<HTMLInputElement>(null)
+  const [projectEdaStatus, setProjectEdaStatus] = useState<Record<string, ProjectEdaStatus>>({})
+  const [showEdaProjectPicker, setShowEdaProjectPicker] = useState(false)
+  const [edaSavePrompt, setEdaSavePrompt] = useState<(Extract<EasyedaOpenResult, { status: 'confirm' }> & {
+    target: string; resolve: (action?: EasyedaOpenDecision['action']) => void
+  }) | null>(null)
+  const [edaProjectList, setEdaProjectList] = useState<EasyedaWorkspaceProjectList | null>(null)
+  const [edaProjectListLoading, setEdaProjectListLoading] = useState(false)
+  const [edaProjectListError, setEdaProjectListError] = useState('')
+  const projectActionRef = useRef(false)
   const [activeView, setActiveView] = useState('工作台')
   const [settingsCategory, setSettingsCategory] = useState('ai')
   useResearchBrowser(API_BASE)
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [compact, setCompact] = useState(() => window.matchMedia('(max-width: 900px)').matches)
+  const drawerOpen = compact && sidebarOpen
+  const sidebarToggle = useRef<HTMLButtonElement>(null)
+  const sidebarClose = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 900px)')
+    const resize = () => setCompact(media.matches)
+    media.addEventListener('change', resize)
+    return () => media.removeEventListener('change', resize)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!drawerOpen) return
+    const trigger = sidebarToggle.current
+    sidebarClose.current?.focus()
+    return () => { requestAnimationFrame(() => trigger?.focus()) }
+  }, [drawerOpen])
+
+  function closeSidebar() {
+    setShowProjectMenu(false)
+    setSidebarOpen(false)
+  }
+
+  function selectView(name: string) {
+    setActiveView(name)
+    setShowProjectMenu(false)
+    if (compact) setSidebarOpen(false)
+  }
   const [fontScale, setFontScale] = useState(readStoredFontScale)
-  const [error, setError] = useState('')
+  const [chatError, setChatError] = useState<{ sessionId?: string; message: string }>()
   const [accessNotice, setAccessNotice] = useState('')
   const [researchVerification, setResearchVerification] = useState<{ commandId: string; service: string; query: string }>()
   const [lcscLoginMessage, setLcscLoginMessage] = useState('')
@@ -149,10 +203,33 @@ function App() {
   const resolvingCommandRef = useRef(false)
   const initialProjectOpenedRef = useRef(false)
   const chatMessagesRef = useRef<HTMLDivElement>(null)
-  const activeProject = projects.find((project) => project.id === activeProjectId) ?? projects[0]
+  const [readingHistory, setReadingHistory] = useState(false)
+  const joinedProjects = projects.filter(isProjectJoined)
+  const unjoinedProjects = projects.filter((project) => !isProjectJoined(project))
+  const activeProject = joinedProjects.find((project) => project.id === activeProjectId)
+  const todayStart = new Date()
+  todayStart.setHours(0, 0, 0, 0)
+  const todayStartTime = todayStart.getTime()
+  const activeTodayProjects = projects
+    .filter((project) => project.sessions.some((session) => Math.max(session.updatedAt ?? 0, session.createdAt ?? 0) >= todayStartTime))
+    .sort((left, right) => {
+      const latest = (project: BoardxProject) => project.sessions.reduce((value, session) => Math.max(value, session.updatedAt ?? 0, session.createdAt ?? 0), 0)
+      return latest(right) - latest(left)
+    })
   const drawingMode = activeProject?.drawingMode ?? 'normal'
   const activeSession = activeProject?.sessions.find((session) => session.id === activeSessionId) ?? activeProject?.sessions[0]
+  const error = chatError?.sessionId === activeSession?.id ? chatError?.message : undefined
+  function setError(message: string) {
+    setChatError(message ? { sessionId: activeSession?.id, message } : undefined)
+  }
   const runs = activeSession?.runs ?? []
+  const workflow = runs.find(run => run.currentStage || run.checkpoints?.length)
+  const stages = designSteps.map(({ key, icon }) => {
+    const checkpoint = workflow?.checkpoints?.find(item => item.stage === key)
+    const detail = checkpoint ? (checkpoint.passed ? '已核验' : '未通过') : workflow?.currentStage === key ? '进行中' : ''
+    const state = checkpoint ? (checkpoint.passed ? 'ready' : 'failed') : workflow?.currentStage === key ? 'active' : 'planned'
+    return { label: stageLabel(key), detail, icon, state }
+  })
   const prompt = activeSession ? drafts[activeSession.id] ?? '' : ''
   const queue = activeSession ? queues[activeSession.id] : undefined
   const liveReply = activeReply?.sessionId === activeSession?.id ? activeReply : null
@@ -160,10 +237,28 @@ function App() {
   const question = questionDraft?.request.questions[questionDraft.step]
   const currentAnswer = questionDraft?.answers[questionDraft.step]
   const questionBusy = Boolean(questionDraft?.submitting || liveReply?.stopRequested)
+  const replyStatus = liveReply?.stopRequested ? '正在停止'
+    : questionDraft?.submitting === 'answer' ? '正在提交回答'
+    : questionDraft?.submitting === 'cancel' ? '正在取消询问'
+    : questionDraft ? question ? '等待你回答' : '等待你确认'
+    : researchVerification ? '等待搜索验证'
+    : lcscLoginMessage ? '等待立创商城登录' : '正在回复'
   const canAdvanceQuestion = !questionBusy && (!question || (typeof currentAnswer === 'string'
     ? Boolean(currentAnswer.trim()) && currentAnswer.length <= maxQuestionAnswerLength
     : Boolean(currentAnswer && (currentAnswer.other !== undefined ? currentAnswer.other.trim() && currentAnswer.other.length <= maxQuestionAnswerLength : currentAnswer.selected.length))))
   const otherReplyRunning = Boolean(activeReply && !liveReply)
+  const chatVisible = activeView !== '设置' && activeView !== '原理图 Review'
+  useLayoutEffect(() => {
+    function leaveChat() {
+      const current = replyRef.current
+      if (!current) return
+      current.stopRequested = true
+      current.controller.abort()
+    }
+    if (!chatVisible || replyRef.current && replyRef.current.sessionId !== activeSession?.id) leaveChat()
+    window.addEventListener('pagehide', leaveChat)
+    return () => window.removeEventListener('pagehide', leaveChat)
+  }, [activeSession?.id, chatVisible])
 
   useLayoutEffect(() => {
     historyScope.current++
@@ -189,8 +284,12 @@ function App() {
     return () => controller.abort()
   }, [activeProject?.id, activeProject?.workspacePath, activeProject?.edaProjectUuid, sheetHistoryOpen, historyRevision, activeReply?.id])
 
-  async function actOnSheet(receipt: SheetReceipt, action: 'before' | 'locate' | 'keep' | 'undo' | 'restore', index?: number) {
+  async function actOnSheet(receipt: SheetReceipt, action: 'before' | 'locate' | 'keep' | 'undo' | 'restore' | 'verify', index?: number) {
     if (!activeProject?.workspacePath || historyBusy || receipt.target.projectUuid !== activeProject.edaProjectUuid) return
+    if (edaOffline && action !== 'before') {
+      setHistoryNotice(offlineEdaMessage)
+      return
+    }
     const scope = historyScope.current
     setHistoryNotice('')
     setHistoryBusy(true)
@@ -205,7 +304,7 @@ function App() {
       if (result.receipt) {
         const restored = result.receipt
         setSheetHistory(current => [restored, ...current.filter(item => item.id !== restored.id)])
-        setHistoryNotice(`${restored.sheetName} 恢复操作 · ${receiptStatus(restored)} ${restored.warning ?? ''}`)
+        setHistoryNotice(`${restored.sheetName} ${action === 'verify' ? '后台核验' : '恢复操作'} · ${receiptStatus(restored)} ${result.error ?? restored.warning ?? ''}`)
         setSheetHistoryOpen(true)
         setHistoryRevision(n => n + 1)
       }
@@ -214,26 +313,53 @@ function App() {
   }
 
   function receiptCard(r: SheetReceipt, inHistory = false) {
-    const latest = sheetHistory.find(item => item.target.sheetId === r.target.sheetId)
-    const canUndo = !latest || latest.id === r.id || latest.createdAt < r.createdAt
+    const latest = sheetHistory.find(item => item.target.sheetId === r.target.sheetId && !item.reverted &&
+      !(item.background && (item.restoreOf || item.written === 'none' && !item.pendingVerification)))
+    const canUndo = !r.reverted && (!latest || latest.id === r.id || latest.createdAt < r.createdAt)
     return <section className="sheet-receipt" key={r.id}>
-      <header><strong>{r.sheetName} · {r.restoreOf ? '恢复图页' : drawingLabels[r.mode]}</strong><time>{new Date(r.createdAt).toLocaleString()}</time></header>
-      <div className={r.saved ? 'sheet-success' : 'sheet-warning'}>{receiptStatus(r)}</div>
+      <header><strong>{r.sheetName} · {r.restoreOf ? '恢复图页' : r.background ? '后台写入' : drawingLabels[r.mode]}</strong><time>{new Date(r.createdAt).toLocaleString()}</time></header>
+      <div className={r.saved && r.verified ? 'sheet-success' : 'sheet-warning'}>{r.reverted ? '已撤回' : receiptStatus(r)}</div>
+      {r.drc && <div className={r.drc.status === 'passed' ? 'sheet-success' : 'sheet-warning'}>{r.drc.status === 'passed' ? 'DRC 通过' : r.drc.status === 'issues' ? `DRC：${r.drc.errors} 项错误，${r.drc.warnings} 项警告` : 'DRC 待核验'}</div>}
       {r.warning && <div className="sheet-warning">{r.warning}</div>}
-      <div className="sheet-actions">{r.marks.map((mark, index) => <button key={index} className={mark.kind} disabled={historyBusy} onClick={() => void actOnSheet(r, 'locate', index)}>
+      {inHistory && r.marks.length > 0 && <details><summary>全部变更 · {r.marks.length} 项</summary><div className="sheet-actions">{r.marks.map((mark, index) => <button key={index} className={mark.kind} disabled={historyBusy} onClick={() => void actOnSheet(r, 'locate', index)}>
         <i />定位 · {{ added: '新增', removed: '删除', changed: '修改' }[mark.kind]} {mark.label}
-      </button>)}</div>
+      </button>)}</div></details>}
       <div className="sheet-actions">
-        <button disabled={historyBusy} onClick={() => void actOnSheet(r, 'before')}>查看修改前</button>
-        {finishedInspection === r.id ? <span>已结束查看</span> : <button disabled={historyBusy} onClick={() => void actOnSheet(r, 'keep')}>{r.saved && canUndo && r.mode === 'normal' ? '保留本次改动' : '清除彩框'}</button>}
-        {canUndo && <button disabled={historyBusy || !!activeReply} onClick={() => void actOnSheet(r, 'undo')}>撤回本次改动</button>}
-        {inHistory && !canUndo && <button disabled={historyBusy || !!activeReply} onClick={() => void actOnSheet(r, 'restore')}>恢复到此批之前</button>}
+        {!r.background && <button disabled={historyBusy} onClick={() => void actOnSheet(r, 'before')}>查看修改前</button>}
+        {!r.background && (finishedInspection === r.id ? <span>已结束查看</span> : <button disabled={historyBusy} onClick={() => void actOnSheet(r, 'keep')}>{r.saved && canUndo && r.mode === 'normal' ? '保留本次改动' : '清除彩框'}</button>)}
+        {r.background && r.pendingVerification && <button disabled={historyBusy || !!activeReply} onClick={() => void actOnSheet(r, 'verify')}>核验当前图页</button>}
+        {canUndo && (!r.background || (r.saved && !r.restoreOf)) && <button disabled={historyBusy || !!activeReply} onClick={() => void actOnSheet(r, 'undo')}>撤回本次改动</button>}
+        {inHistory && !r.background && !canUndo && <button disabled={historyBusy || !!activeReply} onClick={() => void actOnSheet(r, 'restore')}>恢复到此批之前</button>}
       </div>
     </section>
   }
 
   function sheetResults(activities?: ToolActivity[]) {
-    return activities?.map(a => a.sheetReceipt ? receiptCard(a.sheetReceipt) : a.sheetError && <div className="sheet-warning" key={a.id}>原理图写入失败 · {a.sheetError}</div>)
+    if (!activities) return null
+    const receipts = new Map(activities.flatMap(a => a.sheetReceipt ? [[a.sheetReceipt.id, a.sheetReceipt] as const] : []))
+    const writes = [...receipts.values()]
+    const saved = writes.filter(r => r.saved && r.verified).length
+    return <>
+      {activities.map(({ id, sheetReview: group, sheetError }) => {
+        if (sheetError) return <div className="sheet-warning" key={id}>原理图写入失败 · {sheetError}</div>
+        if (!group) return null
+        return <details className="sheet-receipt" key={id}>
+          <summary>Review · {group.title} · {group.sheetName} · {group.items.length} 项</summary>
+          <div className="sheet-actions">{group.items.map(item => {
+            const receipt = receipts.get(item.receiptId)
+            return <button key={`${item.receiptId}:${item.index}`} className={item.kind} disabled={!receipt || historyBusy}
+              onClick={() => receipt && void actOnSheet(receipt, 'locate', item.index)}>
+              <i />定位 · {{ added: '新增', removed: '删除', changed: '修改' }[item.kind]} {item.label}
+            </button>
+          })}</div>
+        </details>
+      })}
+      {writes.length > 0 && <details className="sheet-receipt">
+        <summary className={saved === writes.length ? 'sheet-success' : 'sheet-warning'}>原理图写入 · {saved}/{writes.length} 批核验通过并保存 · 查看或撤回</summary>
+        {writes.map(r => receiptCard(r))}
+      </details>}
+      {writes.filter(r => r.warning || !r.saved || !r.verified).map(r => <div key={r.id} className="sheet-warning">{r.sheetName} · {receiptStatus(r)} {r.warning}</div>)}
+    </>
   }
 
   useLayoutEffect(() => {
@@ -246,40 +372,92 @@ function App() {
   }, [fontScale])
 
   useEffect(() => {
+    if (!projectStoreReady) return
     try {
-      saveProjects(projects)
       saveActiveProjectId(activeProject?.id ?? '')
       saveActiveSessionId(activeSession?.id ?? '')
+      if (isTauri()) {
+        projectSaveQueue.current = projectSaveQueue.current
+          .then(() => fetch(`${API_BASE}/api/chat-history`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ projects }),
+          }))
+          .then(async response => {
+            const body = await response.json().catch(() => null) as { error?: string } | null
+            if (!response.ok) throw new Error(body?.error || '无法保存本地会话记录。')
+            setProjectStoreError('')
+          })
+          .catch((cause: unknown) => {
+            setProjectStoreError(cause instanceof Error ? cause.message : '无法保存本地会话记录。')
+          })
+      } else {
+        saveProjects(projects)
+      }
     } catch {
-      setProjectError('无法保存项目数据，请检查本地存储空间。')
+      setProjectStoreError('无法保存项目数据，请检查本地存储空间。')
     }
-  }, [projects, activeProject?.id, activeSession?.id])
+  }, [projects, activeProject?.id, activeSession?.id, projectStoreReady])
 
-  useEffect(() => {
+  function showLatestMessage() {
     const messages = chatMessagesRef.current
     if (messages) messages.scrollTop = messages.scrollHeight
-  }, [activeSession?.id, runs.length, liveReply?.text, liveReply?.timeline.length, liveReply?.activities.length])
+    setReadingHistory(false)
+  }
+
+  const latestTurnId = liveReply?.id ?? runs[0]?.id
+  useLayoutEffect(() => {
+    if (chatVisible && latestTurnId) showLatestMessage()
+    else setReadingHistory(false)
+  }, [activeSession?.id, chatVisible, latestTurnId])
+
+  useLayoutEffect(() => {
+    const messages = chatMessagesRef.current
+    if (!messages || !latestTurnId || readingHistory) return
+    // Keep the latest reply in view as the composer grows or the window is resized.
+    const observer = new ResizeObserver(() => { messages.scrollTop = messages.scrollHeight })
+    observer.observe(messages)
+    return () => observer.disconnect()
+  }, [chatVisible, latestTurnId, readingHistory])
+
+  useLayoutEffect(() => {
+    const messages = chatMessagesRef.current
+    if (messages && !readingHistory) messages.scrollTop = messages.scrollHeight
+  }, [readingHistory, liveReply?.text, liveReply?.timeline.length, liveReply?.activities.length, runs.length])
 
   useEffect(() => {
-    if (!activeProject || initialProjectOpenedRef.current) return
+    if (!activeProject || initialProjectOpenedRef.current || edaMode === 'checking') return
     initialProjectOpenedRef.current = true
-    void openBoardxProject(activeProject, true)
-  }, [activeProject?.id])
+    void openBoardxProject(activeProject, { restoring: true })
+  }, [activeProject?.id, edaMode])
 
   async function checkRuntime() {
     try {
       const response = await fetch(`${API_BASE}/health`)
       setApiReady(response.ok)
+      if (response.ok && isTauri() && !projectStoreReady && !projectStoreLoadStarted.current) {
+        projectStoreLoadStarted.current = true
+        try {
+          const historyResponse = await fetch(`${API_BASE}/api/chat-history`)
+          const body = await historyResponse.json() as { projects?: unknown; initialized?: boolean; error?: string }
+          if (!historyResponse.ok || !Array.isArray(body.projects)) throw new Error(body.error || '无法加载本地会话记录。')
+          const projects = body.initialized ? normalizeStoredProjects(body.projects) : readProjects()
+          setProjects(projects)
+          setProjectStoreReady(true)
+          setProjectStoreError('')
+          if (!body.initialized && projects.length === 0) {
+            const initializeResponse = await fetch(`${API_BASE}/api/chat-history`, {
+              method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ projects }),
+            })
+            if (!initializeResponse.ok) throw new Error('无法初始化本地会话数据库。')
+          }
+        } catch (cause) {
+          projectStoreLoadStarted.current = false
+          setProjectStoreError(cause instanceof Error ? cause.message : '无法加载本地会话记录。')
+        }
+      }
     } catch {
       setApiReady(false)
-    }
-  }
-
-  async function setEdaWindowLink(enabled: boolean) {
-    try {
-      await invoke('set_eda_window_linked', { enabled })
-    } catch (cause) {
-      setProjectError(cause instanceof Error ? cause.message : '无法更改嘉立创EDA窗口联动状态。')
     }
   }
 
@@ -287,25 +465,6 @@ function App() {
     void checkRuntime()
     const timer = window.setInterval(() => void checkRuntime(), 15000)
     return () => window.clearInterval(timer)
-  }, [])
-
-  useEffect(() => {
-    let unlisten: (() => void) | undefined
-    let cancelled = false
-    void listen<{ connected: boolean; error?: string }>('eda-window-link', (event) => {
-      setEdaWindowLinked(event.payload.connected)
-      if (event.payload.error) setProjectError(event.payload.error)
-    }).then((dispose) => {
-      if (cancelled) dispose()
-      else unlisten = dispose
-    })
-    void invoke<boolean>('get_eda_window_link_status').then((connected) => {
-      if (!cancelled) setEdaWindowLinked(connected)
-    }).catch(() => undefined)
-    return () => {
-      cancelled = true
-      unlisten?.()
-    }
   }, [])
 
   useEffect(() => {
@@ -398,7 +557,7 @@ function App() {
             if (!update) return run
             let result = run.result
             const activities = [...(run.activities ?? [])]
-            const timeline = [...(run.timeline ?? [])]
+            const timeline = (run.timeline ?? []).map(item => ({ ...item }))
             for (const entry of update.eventBody?.events ?? []) {
               if (entry.cursor <= (run.eventCursor ?? 0)) continue
               const event = entry.event
@@ -438,7 +597,7 @@ function App() {
               paused: update.paused ?? run.paused,
               activities: activities.length ? activities : run.activities,
               timeline: timeline.length ? timeline : run.timeline,
-              eventCursor: update.eventBody?.cursor ?? run.eventCursor,
+              eventCursor: Math.max(run.eventCursor ?? 0, update.eventBody?.cursor ?? 0),
             }
           }),
         })),
@@ -618,7 +777,7 @@ function App() {
   function changeQuestion(update: (draft: QuestionDraft) => QuestionDraft) {
     const reply = replyRef.current
     if (!reply?.question || !questionDraft || reply.question.request.id !== questionDraft.request.id || reply.stopRequested || reply.question.submitting) return
-    reply.question = update(reply.question)
+    reply.question = update({ ...reply.question, error: undefined })
     publishReply(reply)
   }
 
@@ -640,7 +799,8 @@ function App() {
     const reply = replyRef.current
     const draft = reply?.question
     if (!reply || !draft || draft.request.id !== questionDraft?.request.id || draft.submitting || reply.stopRequested) return
-    reply.question = { ...draft, submitting: true }
+    const cancelling = 'cancelled' in value
+    reply.question = { ...draft, submitting: cancelling ? 'cancel' : 'answer', error: undefined }
     publishReply(reply)
     setError('')
     try {
@@ -650,14 +810,16 @@ function App() {
         body: JSON.stringify(value),
       })
       if (!response.ok) {
-        const body = await response.json() as { error?: string }
-        throw new Error(body.error ?? '提交询问失败。')
+        const body = await response.json().catch(() => null) as { error?: string } | null
+        throw new Error(body?.error || `请求失败（HTTP ${response.status}），请重试。`)
       }
     } catch (cause) {
       if (replyRef.current !== reply || reply.question?.request.id !== draft.request.id) return
-      reply.question = { ...draft, submitting: false }
+      reply.question = { ...draft, error: {
+        title: cancelling ? '取消询问失败' : '回答提交失败',
+        message: cause instanceof Error ? cause.message : '请检查连接后重试。',
+      } }
       publishReply(reply)
-      setError(cause instanceof Error ? cause.message : '提交询问失败。')
     }
   }
 
@@ -736,12 +898,29 @@ function App() {
   async function sendMessage(project: BoardxProject, session: DesignSession, message: QueuedMessage) {
     const reply: ChatReply = {
       id: message.id, sessionId: session.id, prompt: message.text,
+      controller: new AbortController(), checkpoints: [],
       connected: false, ready: false, stopRequested: false,
       text: '', activities: [], timeline: [],
     }
     replyRef.current = reply
     publishReply(reply)
     setError('')
+    setProjects((current) => current.map((item) => item.id !== project.id ? item : {
+      ...item,
+      sessions: item.sessions.map((chat) => chat.id !== session.id ? chat : {
+        ...chat,
+        title: chat.runs.length === 0 && chat.title === '新会话' ? message.text.slice(0, 48) : chat.title,
+        updatedAt: Date.now(),
+        runs: [{
+          id: reply.id,
+          prompt: reply.prompt,
+          result: '',
+          time: new Date().toLocaleTimeString(),
+          mode: 'single',
+          status: 'running',
+        }, ...chat.runs.filter((run) => run.id !== reply.id)],
+      }),
+    }))
 
     let status: 'stopped' | 'failed' | undefined
     let workspacePath = project.workspacePath
@@ -751,15 +930,17 @@ function App() {
       if (!project.workspacePath) {
         setProjects((current) => current.map((item) => item.id === project.id ? { ...item, workspacePath } : item))
       }
+      if (!reply.stopRequested) await refreshActiveModelProxy(API_BASE, reply.controller.signal)
       if (reply.stopRequested) {
         status = 'stopped'
       } else {
         const response = await fetch(`${API_BASE}/api/tasks/stream`, {
           method: 'POST',
+          signal: reply.controller.signal,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             prompt: reply.prompt, workspacePath, edaProjectUuid: project.edaProjectUuid, conversationId: session.id, replyId: reply.id,
-            previousConversation: previousConversationText(session.runs), drawingMode: message.drawingMode,
+            previousConversation: previousConversationText(session.runs), drawingMode: message.drawingMode, edaOffline,
           }),
         })
         const result = await consumeTaskStream(response, (event) => {
@@ -768,13 +949,13 @@ function App() {
             if (reply.stopRequested) void stopRuntimeReply(reply)
           }
           if (event.type === 'agent_ready') reply.ready = true
+          if (event.type === 'design_run') reply.designRunId = event.runId
           if (event.type === 'user_question') {
             reply.question = {
               request: event.request,
               step: 0,
               answers: event.request.questions.map((item) => item.type === 'text' ? '' : { selected: [] }),
               supplement: '',
-              submitting: false,
             }
           }
           if (event.type === 'user_question_closed') {
@@ -803,35 +984,18 @@ function App() {
             const index = reply.activities.findIndex((item) => item.id === event.id)
              if (index !== -1) reply.activities[index] = { ...reply.activities[index], result: event.result, ...(event.modelResult !== undefined && { modelResult: event.modelResult }) }
           }
-          if (event.type === 'workflow_started') {
-            const workflowRun: Run = {
-              id: event.workflowId,
-              sourceReplyId: reply.id,
-              workflowId: event.workflowId,
-              prompt: reply.prompt,
-              result: '长程设计任务已提交，正在规划阶段。',
-              time: new Date().toLocaleTimeString(),
-              mode: 'temporal',
-              status: 'running',
-              stages: { requirements: '', components: '', schematic: '', simulation: '', pcb: '' },
-              checkpoints: [],
-              metrics: [],
-              eventCursor: 0,
-            }
+          if (event.type === 'design_checkpoint') {
+            reply.checkpoints = [...reply.checkpoints, event.checkpoint]
+          }
+          if (event.type === 'design_checkpoint' || (event.type === 'tool_end' && (event.activity.sheetReceipt || event.activity.pcbNotice))) {
+            const snapshot = replySnapshot(reply)
             setProjects((current) => current.map((item) => item.id !== project.id ? item : {
               ...item,
-              sessions: item.sessions.map((chat) => chat.id !== session.id || chat.runs.some((run) => run.workflowId === event.workflowId) ? chat : {
+              sessions: item.sessions.map((chat) => chat.id !== session.id ? chat : {
                 ...chat,
-                title: chat.runs.length === 0 && chat.title === '新会话' ? reply.prompt.slice(0, 48) : chat.title,
-                updatedAt: Date.now(),
-                runs: [workflowRun, ...chat.runs],
+                runs: chat.runs.map(run => run.id === reply.id ? { ...run, ...snapshot } : run),
               }),
             }))
-          }
-          if (event.type === 'workflow_start_failed') {
-            const notice = `长程设计状态待确认：${event.error}`
-            reply.text += `${reply.text ? '\n\n' : ''}${notice}`
-            reply.timeline.push({ type: 'text', content: `${notice}\n\n` })
           }
           if (event.type === 'model_image') {
             const image: Extract<ChatTimelineItem, { type: 'image' }> = { type: 'image', activityId: event.activityId }
@@ -849,28 +1013,33 @@ function App() {
         })
         if (!reply.text && result.text) reply.timeline.push({ type: 'text', content: result.text })
         reply.text = result.text
-        if (result.stopped) status = 'stopped'
+        if (result.stopped || reply.stopRequested) status = 'stopped'
         setApiReady(true)
       }
     } catch (cause) {
-      status = 'failed'
-      setError(cause instanceof Error ? cause.message : '无法连接 Pi Runtime。')
-      if (!reply.connected) void checkRuntime()
+      reply.controller.abort()
+      if (reply.stopRequested) status = 'stopped'
+      else {
+        status = 'failed'
+        setError(cause instanceof Error ? cause.message : '无法连接 Pi Runtime。')
+        if (!reply.connected) void checkRuntime()
+      }
     } finally {
       await Promise.all(imageWrites)
+      if (reply.stopRequested) status = 'stopped'
       if (reply.insertion) {
         restoreInsertion(reply)
         if (!status) setError('这条消息未能插入，已放回输入框。')
       }
+      const snapshot = replySnapshot(reply)
       const run: Run = {
         id: reply.id,
         prompt: reply.prompt,
-        result: reply.text,
+        ...snapshot,
+        activities: settleRunningActivities(snapshot.activities),
         time: new Date().toLocaleTimeString(),
         mode: 'single',
         status,
-        activities: reply.activities.length ? reply.activities : undefined,
-        timeline: reply.timeline.length ? reply.timeline : undefined,
       }
       setProjects((current) => current.map((item) => item.id === project.id ? {
         ...item,
@@ -878,7 +1047,7 @@ function App() {
           ...chat,
           title: chat.runs.length === 0 && chat.title === '新会话' ? message.text.slice(0, 48) : chat.title,
           updatedAt: Date.now(),
-          runs: [...chat.runs.filter(item => item.sourceReplyId === reply.id), run, ...chat.runs.filter(item => item.sourceReplyId !== reply.id)],
+          runs: [run, ...chat.runs.filter(item => item.id !== reply.id)],
         } : chat),
       } : item))
       replyRef.current = null
@@ -914,35 +1083,202 @@ function App() {
     }
   }
 
-  async function openBoardxProject(project: BoardxProject, confirmSwitch: boolean) {
+  function setProjectEdaState(projectId: string, status: ProjectEdaStatus | undefined) {
+    setProjectEdaStatus((current) => {
+      const next = { ...current }
+      if (status) next[projectId] = status
+      else delete next[projectId]
+      return next
+    })
+  }
+
+  async function openSelectedEdaProject(uuid: string, name: string, restoring = false) {
+    const { windows, boundId } = edaWindowLink.status
+    const preferredTitle = windows.find(window => window.id === boundId)?.title
+    let result = await openEasyedaProject(uuid, undefined, restoring, preferredTitle)
+    while (result.status === 'confirm') {
+      const prompt = result
+      const action = await new Promise<EasyedaOpenDecision['action'] | undefined>(resolve => {
+        setEdaSavePrompt({ ...prompt, target: name, resolve })
+      })
+      setEdaSavePrompt(null)
+      if (!action) return
+      result = await openEasyedaProject(uuid, { action, snapshot: prompt.snapshot }, restoring, preferredTitle)
+    }
+    if (result.project.uuid !== uuid) throw new Error('嘉立创 EDA 返回的工程与所选工程不一致。')
+    if (!restoring && result.windowTitle) edaWindowLink.send({ action: 'openProject', title: result.windowTitle })
+    return result.project
+  }
+
+  async function verifyBoundEasyedaProject(project: BoardxProject, restoring: boolean): Promise<boolean> {
+    if (!hasBoundEdaProject(project)) {
+      setProjectEdaState(project.id, { state: 'unbound', detail: '未绑定嘉立创EDA工程，项目仍可使用，但不会自动打开或校验EDA工程。' })
+      return true
+    }
+    if (edaOffline) {
+      setProjectEdaState(project.id, undefined)
+      return true
+    }
+    setProjectEdaState(project.id, { state: 'checking', detail: '正在校验当前嘉立创EDA工程…' })
+    try {
+      const opened = await openSelectedEdaProject(project.edaProjectUuid, project.name, restoring)
+      if (!opened) {
+        setProjectEdaState(project.id, projectEdaStatus[project.id])
+        return false
+      }
+      setProjectEdaState(project.id, { state: 'matched', detail: `已打开并校验绑定工程“${opened.name}”。` })
+      return true
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : '未知错误'
+      setProjectEdaState(project.id, { state: 'error', detail })
+      const message = `无法打开项目“${project.name}”绑定的嘉立创 EDA 工程：${detail}`
+      if (showEdaProjectPicker) setEdaProjectListError(message)
+      else setProjectError(message)
+      return false
+    }
+  }
+
+  async function openBoardxProject(project: BoardxProject, { restoring = false, nested = false } = {}): Promise<boolean> {
+    if (!nested) {
+      if (projectActionRef.current) return false
+      projectActionRef.current = true
+      setProjectBusy(true)
+    }
     setProjectError('')
+    const wasJoined = isProjectJoined(project)
+    const rollbackActivation = () => {
+      if (restoring) {
+        setActiveProjectId('')
+        setActiveSessionId('')
+      }
+    }
     let projectToOpen = project
+    let succeeded = false
     try {
       const workspacePath = projectToOpen.workspacePath
         ? await invoke<string>('ensure_project_workspace', { path: projectToOpen.workspacePath })
         : await invoke<string>('prepare_project_workspace', { projectName: projectToOpen.name })
       if (workspacePath !== projectToOpen.workspacePath) {
         projectToOpen = { ...projectToOpen, workspacePath }
-        setProjects((current) => current.map((item) => item.id === projectToOpen.id ? projectToOpen : item))
       }
-    } catch (cause) {
-      setProjectError(cause instanceof Error ? cause.message : '无法准备 AI 工作路径。')
-      return
-    }
-    if (projectToOpen.edaProjectUuid) {
-      try {
-        const current = await getCurrentEasyedaProject()
-        if (current.uuid !== projectToOpen.edaProjectUuid) {
-          if (confirmSwitch && !window.confirm('切换嘉立创EDA工程可能丢失当前未保存的修改。是否继续？')) return
-          await openEasyedaProject(projectToOpen.edaProjectUuid)
+      const verified = await verifyBoundEasyedaProject(projectToOpen, restoring)
+      if (!verified) {
+        if (restoring) {
+          rollbackActivation()
+          setProjectError((current) => current ? `${current} 已暂停激活“${projectToOpen.name}”，请解决后重新加入或切换。` : `项目“${projectToOpen.name}”的嘉立创EDA工程校验失败，已暂停激活。`)
         }
-      } catch (cause) {
-        setProjectError(cause instanceof Error ? cause.message : '无法打开关联的嘉立创EDA工程。')
+        return false
+      }
+      setProjects((current) => current.map((item) => item.id === projectToOpen.id ? {
+        ...item,
+        workspacePath,
+        joined: wasJoined ? item.joined : true,
+      } : item))
+      initialProjectOpenedRef.current = true
+      setActiveProjectId(projectToOpen.id)
+      setActiveSessionId(projectToOpen.sessions[0]?.id ?? '')
+      setShowProjectMenu(false)
+      if (!restoring) selectView('工作台')
+      succeeded = true
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : '无法准备 AI 工作路径。'
+      if (showEdaProjectPicker) setEdaProjectListError(message)
+      else setProjectError(message)
+      rollbackActivation()
+    } finally {
+      if (!nested) {
+        projectActionRef.current = false
+        setProjectBusy(false)
+        if (!succeeded) setShowProjectMenu(false)
       }
     }
-    setActiveProjectId(projectToOpen.id)
-    setActiveSessionId(projectToOpen.sessions[0]?.id ?? '')
+    return succeeded
+  }
+
+  function leaveProject(project: BoardxProject) {
+    if (projectBusy || projectActionRef.current) return
+    setProjectError('')
+    setProjects((current) => current.map((item) => item.id === project.id ? { ...item, joined: false } : item))
+    if (project.id === activeProjectId) {
+      setActiveProjectId('')
+      setActiveSessionId('')
+    }
+    setProjectEdaState(project.id, undefined)
     setShowProjectMenu(false)
+  }
+
+  function projectBindingLabel(project: BoardxProject): string {
+    if (!hasBoundEdaProject(project)) return '未绑定 EDA 工程'
+    if (edaOffline) return 'EDA 工程未连接'
+    const status = projectEdaStatus[project.id]
+    if (!status) return '待校验 EDA 工程'
+    if (status.state === 'checking') return '正在校验 EDA 工程'
+    if (status.state === 'matched') return 'EDA 工程已校验一致'
+    if (status.state === 'mismatch') return 'EDA 工程不一致'
+    if (status.state === 'unbound') return '未绑定 EDA 工程'
+    return 'EDA 绑定校验失败'
+  }
+
+  function projectMenuStatusLabel(project: BoardxProject): string {
+    if (project.id === activeProject?.id) return '当前激活'
+    return isProjectJoined(project) ? '已加入 · 未激活' : '未加入'
+  }
+
+  async function refreshProjectEdaStatuses() {
+    if (!projects.length || edaOffline) return
+    try {
+      const { windows, boundId } = edaWindowLink.status
+      const current = await getCurrentEasyedaProject(windows.find(window => window.id === boundId)?.title)
+      setProjectEdaStatus(() => {
+        const next: Record<string, ProjectEdaStatus> = {}
+        for (const project of projects) {
+          if (!hasBoundEdaProject(project)) {
+            next[project.id] = { state: 'unbound', detail: '未绑定嘉立创EDA工程，项目仍可使用，但不会自动打开或校验EDA工程。' }
+          } else if (project.edaProjectUuid === current.uuid) {
+            next[project.id] = { state: 'matched', detail: `当前嘉立创EDA工程“${current.name}”与项目绑定一致。` }
+          } else {
+            next[project.id] = {
+              state: 'mismatch',
+              detail: `当前EDA工程为“${current.name}”，与绑定工程不一致；激活此项目时将要求打开绑定工程。`,
+            }
+          }
+        }
+        return next
+      })
+    } catch (cause) {
+      const detail = `无法校验嘉立创EDA工程：${cause instanceof Error ? cause.message : '未知错误'}`
+      setProjectEdaStatus((existing) => {
+        const next = { ...existing }
+        for (const project of projects) {
+          if (!hasBoundEdaProject(project)) next[project.id] = { state: 'unbound', detail: '未绑定嘉立创EDA工程，项目仍可使用，但不会自动打开或校验EDA工程。' }
+          else next[project.id] = { state: 'error', detail }
+        }
+        return next
+      })
+    }
+  }
+
+  function toggleProjectMenu() {
+    const willOpen = !showProjectMenu
+    setShowProjectMenu(willOpen)
+    if (willOpen) void refreshProjectEdaStatuses()
+  }
+
+  function projectStatusTitle(project: BoardxProject): string {
+    if (edaOffline && hasBoundEdaProject(project)) return offlineEdaMessage
+    const status = projectEdaStatus[project.id]
+    if (status?.detail) return status.detail
+    return projectBindingLabel(project)
+  }
+
+  function projectStatusClass(project: BoardxProject): string {
+    if (edaOffline && hasBoundEdaProject(project)) return 'pending'
+    const status = projectEdaStatus[project.id]?.state
+    if (status === 'matched') return 'verified'
+    if (status === 'mismatch') return 'mismatch'
+    if (status === 'error') return 'failed'
+    if (status === 'unbound' || !hasBoundEdaProject(project)) return 'unbound'
+    return 'pending'
   }
 
   async function changeProjectWorkspace() {
@@ -968,13 +1304,20 @@ function App() {
   }
 
   async function addProjectFromCurrentEasyeda() {
+    if (projectActionRef.current) return
+    if (edaOffline) {
+      setProjectError(offlineEdaMessage)
+      return
+    }
+    projectActionRef.current = true
     setProjectBusy(true)
     setProjectError('')
     try {
       const edaProject = await getCurrentEasyedaProject()
       const existingProject = projects.find((project) => project.edaProjectUuid === edaProject.uuid)
       if (existingProject) {
-        await openBoardxProject(existingProject, false)
+        setProjectEdaState(existingProject.id, { state: 'matched', detail: `当前嘉立创EDA工程“${edaProject.name}”与项目绑定一致。` })
+        await openBoardxProject(existingProject, { nested: true })
         return
       }
       const name = window.prompt('为这个 Boardx 项目命名', edaProject.name)?.trim()
@@ -982,20 +1325,28 @@ function App() {
       const workspacePath = await invoke<string>('prepare_project_workspace', { projectName: name })
       const project = createProject(name, edaProject.uuid, workspacePath)
       setProjects((current) => [project, ...current])
+      setProjectEdaState(project.id, { state: 'matched', detail: `当前嘉立创EDA工程“${edaProject.name}”与项目绑定一致。` })
       setActiveProjectId(project.id)
       setActiveSessionId('')
-      setShowProjectMenu(false)
+      selectView('工作台')
     } catch (cause) {
       setProjectError(cause instanceof Error ? cause.message : '无法读取当前嘉立创EDA工程。')
     } finally {
+      projectActionRef.current = false
       setProjectBusy(false)
     }
   }
 
   async function createProjectFromBoardx() {
+    if (projectActionRef.current) return
+    if (edaOffline) {
+      setProjectError(offlineEdaMessage)
+      return
+    }
     const name = window.prompt('输入 Boardx 项目名称')?.trim()
     if (!name) return
     if (!window.confirm('嘉立创EDA将创建同名工程并切换到新工程。当前未保存的修改可能丢失，是否继续？')) return
+    projectActionRef.current = true
     setProjectBusy(true)
     setProjectError('')
     try {
@@ -1003,17 +1354,102 @@ function App() {
       const edaProjectUuid = await createEasyedaProject(name)
       const project = createProject(name, edaProjectUuid, workspacePath)
       setProjects((current) => [project, ...current])
-      setActiveProjectId(project.id)
-      setActiveSessionId('')
-      setShowProjectMenu(false)
+      setProjectEdaState(project.id, { state: 'checking', detail: '正在打开并校验新建的嘉立创EDA工程…' })
       try {
-        await openEasyedaProject(edaProjectUuid)
+        const opened = await openSelectedEdaProject(edaProjectUuid, name)
+        if (!opened) {
+          setProjects(current => current.map(item => item.id === project.id ? { ...item, joined: false } : item))
+          setProjectEdaState(project.id, undefined)
+          return
+        }
+        setProjectEdaState(project.id, { state: 'matched', detail: `已打开并校验新建工程“${opened.name}”。` })
+        setProjects((current) => current.map((item) => item.id === project.id ? { ...item, joined: true } : item))
+        initialProjectOpenedRef.current = true
+        setActiveProjectId(project.id)
+        setActiveSessionId('')
+        selectView('工作台')
       } catch (cause) {
-        setProjectError(`Boardx 项目和嘉立创EDA工程已创建并关联，但无法打开工程：${cause instanceof Error ? cause.message : '未知错误'}`)
+        const detail = cause instanceof Error ? cause.message : '未知错误'
+        setProjects((current) => current.map((item) => item.id === project.id ? { ...item, joined: false } : item))
+        setProjectEdaState(project.id, { state: 'error', detail: `无法打开并校验新建工程：${detail}` })
+        setProjectError(`Boardx 项目和嘉立创EDA工程已创建并关联，但无法打开并校验工程：${detail}。项目已放入全部本机项目，可在嘉立创EDA就绪后重新加入；当前激活项目未改变。`)
       }
     } catch (cause) {
       setProjectError(cause instanceof Error ? cause.message : '无法在嘉立创EDA创建工程。')
     } finally {
+      projectActionRef.current = false
+      setProjectBusy(false)
+    }
+  }
+
+  async function loadEdaWorkspaceProjects() {
+    setEdaProjectListLoading(true)
+    setEdaProjectListError('')
+    try {
+      setEdaProjectList(await listEasyedaWorkspaceProjects())
+    } catch (cause) {
+      setEdaProjectList(null)
+      setEdaProjectListError(cause instanceof Error ? cause.message : '无法读取嘉立创 EDA 当前工作空间的工程列表。')
+    } finally {
+      setEdaProjectListLoading(false)
+    }
+  }
+
+  function openEdaProjectPicker() {
+    if (projectBusy || projectActionRef.current) return
+    setShowProjectMenu(false)
+    setShowEdaProjectPicker(true)
+    void loadEdaWorkspaceProjects()
+  }
+
+  function closeEdaProjectPicker() {
+    if (projectActionRef.current) return
+    setShowEdaProjectPicker(false)
+    setEdaProjectListError('')
+  }
+
+  async function addProjectFromEasyedaList(edaProject: EasyedaWorkspaceProject) {
+    if (projectActionRef.current) return
+    projectActionRef.current = true
+    setProjectBusy(true)
+    setProjectError('')
+    setEdaProjectListError('')
+    try {
+      const existingProject = projects.find((project) => project.edaProjectUuid === edaProject.uuid)
+      if (existingProject) {
+        const opened = await openBoardxProject(existingProject, { nested: true })
+        if (opened) setShowEdaProjectPicker(false)
+        return
+      }
+      const name = (edaProject.name || '').trim() || '未命名工程'
+      const duplicateName = projects.find((project) => project.name === name)
+      if (duplicateName) {
+        throw new Error(`已存在同名 Boardx 项目“${name}”，无法自动创建。请先修改原项目名称或移除原项目。`)
+      }
+      const opened = await openSelectedEdaProject(edaProject.uuid, name)
+      if (!opened) return
+      let workspacePath: string
+      try {
+        workspacePath = await invoke<string>('prepare_project_workspace', { projectName: name })
+      } catch (cause) {
+        const detail = cause instanceof Error ? cause.message : '未知错误'
+        throw new Error(`无法为工程“${name}”创建工作区：${detail}。未创建 Boardx 项目。`)
+      }
+      const project = createProject(name, edaProject.uuid, workspacePath)
+      setProjects((current) => [project, ...current])
+      setProjectEdaState(project.id, { state: 'matched', detail: `已打开并校验嘉立创EDA工程“${opened.name}”。` })
+      initialProjectOpenedRef.current = true
+      setActiveProjectId(project.id)
+      setActiveSessionId('')
+      setShowEdaProjectPicker(false)
+      setShowProjectMenu(false)
+      selectView('工作台')
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : '无法添加嘉立创EDA工程。'
+      setEdaProjectListError(message)
+      setProjectError(message)
+    } finally {
+      projectActionRef.current = false
       setProjectBusy(false)
     }
   }
@@ -1023,6 +1459,81 @@ function App() {
     const session = createSession()
     setProjects((current) => current.map((project) => project.id === activeProject.id ? { ...project, sessions: [session, ...project.sessions] } : project))
     setActiveSessionId(session.id)
+    selectView('工作台')
+  }
+
+  async function exportProjectBackup() {
+    if (!activeProject) return
+    try {
+      const images: Record<string, { mimeType: string; data: string }> = {}
+      const imageIds = new Set(activeProject.sessions.flatMap(session => session.runs.flatMap(run =>
+        (run.timeline ?? []).flatMap(item => item.type === 'image' && item.imageId ? [item.imageId] : []))))
+      for (const id of imageIds) {
+        const image = await readChatImage(id)
+        if (!image) continue
+        const bytes = new Uint8Array(await image.arrayBuffer())
+        let binary = ''
+        for (const byte of bytes) binary += String.fromCharCode(byte)
+        images[id] = { mimeType: image.type, data: btoa(binary) }
+      }
+      downloadText(`${safeFileName(activeProject.name)}.boardx-backup.json`, JSON.stringify({
+        format: 'boardx-project-backup', version: 1, project: activeProject, images,
+      }, null, 2), 'application/json;charset=utf-8')
+    } catch (cause) {
+      setProjectError(cause instanceof Error ? `无法导出项目备份：${cause.message}` : '无法导出项目备份。')
+    }
+  }
+
+  async function importProjectBackup(file?: File) {
+    if (!file) return
+    try {
+      const backup: unknown = JSON.parse(await file.text())
+      if (!isProjectBackup(backup)) throw new Error('备份文件格式无效。')
+      if (projects.some(project => project.id === backup.project.id)) {
+        throw new Error('此项目 ID 已存在。请先切换到原项目，或使用不包含重复项目的备份。')
+      }
+      const existingIds = new Set(projects.flatMap(project => [project.id, ...project.sessions.flatMap(session => [session.id, ...session.runs.map(run => run.id)])]))
+      const importedIds = [backup.project.id, ...backup.project.sessions.flatMap(session => [session.id, ...session.runs.map(run => run.id)])]
+      if (importedIds.some(id => existingIds.has(id)) || new Set(importedIds).size !== importedIds.length) {
+        throw new Error('备份中有与本机项目、会话或记录重复的 ID，未导入任何项目。')
+      }
+      for (const [id, image] of Object.entries(backup.images)) {
+        const binary = atob(image.data)
+        const bytes = new Uint8Array(binary.length)
+        for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+        await saveChatImageBlob(id, new Blob([bytes], { type: image.mimeType }))
+      }
+      setProjects(current => [backup.project, ...current])
+      setProjectError('')
+    } catch (cause) {
+      setProjectError(cause instanceof Error ? `项目备份导入失败：${cause.message}` : '项目备份导入失败。')
+    } finally {
+      if (projectBackupInput.current) projectBackupInput.current.value = ''
+    }
+  }
+
+  function exportSessionMarkdown() {
+    if (!activeProject || !activeSession) return
+    const sections = [`# ${activeSession.title}`, '', `项目：${activeProject.name}`, '']
+    for (const run of [...activeSession.runs].reverse()) {
+      sections.push(`## ${run.time}`, '', `### 用户`, '', run.prompt, '')
+      for (const item of run.timeline ?? []) {
+        if (item.type === 'user') sections.push('### 用户（续加）', '', item.content, '')
+        if (item.type === 'text') sections.push('### Boardx', '', item.content, '')
+        if (item.type === 'question_answer') {
+          sections.push('### 用户确认', '', ...item.result.answers.map(answer => `- ${answer.question.title}：${questionAnswerText(answer.answer)}`))
+          if (item.result.supplement) sections.push('', item.result.supplement)
+          sections.push('')
+        }
+        if (item.type === 'activity') {
+          const activity = run.activities?.find(candidate => candidate.id === item.activityId)
+          if (activity) sections.push(`> 工具：${activity.name} · ${activity.summary} · ${activityStatusLabel(activity.status)}`, '')
+        }
+        if (item.type === 'image') sections.push(`> 图片记录${item.imageId ? `（${item.imageId}）` : ''}；二进制图片包含在项目备份中。`, '')
+      }
+      if (!run.timeline?.some(item => item.type === 'text') && run.result) sections.push('### Boardx', '', run.result, '')
+    }
+    downloadText(`${safeFileName(activeSession.title)}.md`, sections.join('\n'), 'text/markdown;charset=utf-8')
   }
 
   async function updateWorkflowPause(run: Run, pause: boolean) {
@@ -1120,49 +1631,99 @@ function App() {
   }
 
   return (
-    <div className="app-shell ide-shell">
-      <aside className="activity-bar" aria-label="工作台导航">
+    <div className="app-shell ide-shell" onKeyDown={event => {
+      if (event.key !== 'Escape' || historyImage) return
+      if (showEdaProjectPicker) closeEdaProjectPicker()
+      else if (showProjectMenu) setShowProjectMenu(false)
+      else if (drawerOpen) closeSidebar()
+    }}>
+      <aside className="activity-bar" aria-label="工作台导航" inert={drawerOpen}>
         <div className="activity-brand"><div className="brand-mark"><Cpu size={18} strokeWidth={2.2} /></div></div>
         <nav className="activity-nav">
           {[
             { name: '工作台', icon: Activity },
-            { name: '设计记忆', icon: Microchip },
             { name: '设计任务', icon: FileText },
             { name: '设计流程', icon: Workflow },
             ...(schematicReviewEnabled ? [{ name: '原理图 Review', icon: Workflow }] : []),
-          ].map(({ name, icon: Icon }) => <button key={name} className={`activity-button ${activeView === name ? 'selected' : ''}`} title={name} aria-label={name} onClick={() => setActiveView(name)}><Icon size={20} /></button>)}
+          ].map(({ name, icon: Icon }) => <button key={name} className={`activity-button ${activeView === name ? 'selected' : ''}`} title={name} aria-label={name} aria-current={activeView === name ? 'page' : undefined} onClick={() => selectView(name)}><Icon size={20} /></button>)}
         </nav>
         <nav className="activity-nav activity-nav-bottom" aria-label="设置">
-          <button className={`activity-button ${activeView === '设置' ? 'selected' : ''}`} title="设置" aria-label="设置" onClick={() => setActiveView('设置')}><Settings2 size={19} /></button>
+          <button className={`activity-button ${activeView === '设置' ? 'selected' : ''}`} title="设置" aria-label="设置" aria-current={activeView === '设置' ? 'page' : undefined} onClick={() => selectView('设置')}><Settings2 size={19} /></button>
         </nav>
       </aside>
 
-      <aside id="workspace-sidebar" className={`sidebar ${sidebarOpen ? '' : 'collapsed'}`}>
+      {drawerOpen && <div className="drawer-shade" onClick={closeSidebar} aria-hidden="true" />}
+      <aside id="workspace-sidebar" role={compact ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label="项目与会话" onKeyDown={event => {
+        if (!drawerOpen || event.key !== 'Tab') return
+        const items = event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex="0"]')
+        const first = items[0]
+        const last = items[items.length - 1]
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+      }} className={`sidebar ${sidebarOpen ? '' : 'collapsed'}`}>
         <div className="sidebar-heading">
-          <div><span>工作区</span><strong>{activeView === '模型服务' ? '模型服务' : activeView}</strong></div>
-          <button className="icon-button sidebar-menu" title="更多工作区选项" aria-label="更多工作区选项"><MoreHorizontal size={18} /></button>
+          <strong>项目与会话</strong>
+          <button ref={sidebarClose} className="icon-button" onClick={closeSidebar} title="收起工作区侧栏" aria-label="关闭侧栏"><X size={17} /></button>
         </div>
 
         <div className="project-menu-wrap">
-          <button className="project-picker" onClick={() => setShowProjectMenu((current) => !current)} aria-expanded={showProjectMenu}>
-            <div className="project-icon"><Zap size={15} fill="currentColor" /></div>
-            <div className="project-copy"><strong>{activeProject?.name ?? '选择项目'}</strong><span title={activeProject?.workspacePath ?? ''}>{activeProject?.workspacePath ?? 'AI 工作路径尚未设置'}</span></div>
-            <ChevronDown size={15} className="muted-icon" />
-          </button>
+          <div className="project-picker-row">
+            <button className="project-picker" onClick={() => void toggleProjectMenu()} aria-expanded={showProjectMenu}>
+              <div className="project-icon"><Zap size={15} fill="currentColor" /></div>
+              <div className="project-copy">
+                <strong>{activeProject?.name ?? '选择项目'}</strong>
+                <span title={activeProject?.workspacePath ?? ''}>{activeProject ? `${activeProject.sessions.length} 个会话 · ${projectBindingLabel(activeProject)}` : '尚未激活工作区项目'}</span>
+              </div>
+              <ChevronDown size={15} className="muted-icon" />
+            </button>
+            {activeProject && <button className="project-leave-button" type="button" disabled={projectBusy} title="将当前项目移回全部本机项目，保留会话与绑定" onClick={() => leaveProject(activeProject)}><X size={13} />退出</button>}
+          </div>
+          {activeProject && <div className={`project-eda-status ${projectStatusClass(activeProject)}`} title={projectStatusTitle(activeProject)}>
+            <ShieldCheck size={12} /><span>{projectBindingLabel(activeProject)}</span>
+          </div>}
           {showProjectMenu && <div className="project-menu" role="menu">
-            {projects.map((project) => <button key={project.id} className={`project-menu-item ${project.id === activeProject?.id ? 'selected' : ''}`} role="menuitem" disabled={projectBusy} onClick={() => void openBoardxProject(project, true)}>
-              <FolderOpen size={15} /><span>{project.name}</span><small>{project.sessions.length} 个会话</small>
-            </button>)}
+            <div className="project-menu-section-heading"><span>工作区已加入项目</span><small>{joinedProjects.length}</small></div>
+            {joinedProjects.map((project) => <div key={project.id} className={`project-menu-row ${project.id === activeProject?.id ? 'selected' : ''}`}>
+              <button className={`project-menu-item ${project.id === activeProject?.id ? 'selected' : ''}`} role="menuitem" disabled={projectBusy} onClick={() => void openBoardxProject(project)}>
+                <FolderOpen size={15} />
+                <span className="project-menu-item-copy">
+                  <strong>{project.name}</strong>
+                  <small>{project.sessions.length} 个会话 · {projectMenuStatusLabel(project)} · {projectBindingLabel(project)}</small>
+                </span>
+              </button>
+              <button className="project-menu-leave" type="button" disabled={projectBusy} title="移回全部本机项目，保留项目、会话和EDA绑定" aria-label={`退出项目 ${project.name}`} onClick={() => leaveProject(project)}><X size={13} /></button>
+            </div>)}
+            {joinedProjects.length === 0 && <div className="project-menu-empty">工作区还没有已加入项目，可从下方全部本机项目加入。</div>}
+
+            <div className="project-menu-section-heading project-menu-all-heading"><span>全部本机项目</span><small>{unjoinedProjects.length}</small></div>
+            {unjoinedProjects.map((project) => <div key={project.id} className="project-menu-row">
+              <button className="project-menu-item" role="menuitem" disabled={projectBusy} onClick={() => void openBoardxProject(project)}>
+                <FolderOpen size={15} />
+                <span className="project-menu-item-copy">
+                  <strong>{project.name}</strong>
+                  <small>{project.sessions.length} 个会话 · 未加入 · {projectBindingLabel(project)}</small>
+                </span>
+              </button>
+              <button className="project-menu-join" type="button" disabled={projectBusy} title="加入工作区并打开绑定的 EDA 工程" aria-label={`加入项目 ${project.name}`} onClick={() => void openBoardxProject(project)}><Plus size={13} />加入</button>
+            </div>)}
+            {unjoinedProjects.length === 0 && <div className="project-menu-empty">全部本机项目都已加入工作区。</div>}
             {projects.length === 0 && <div className="project-menu-empty">还没有项目</div>}
-            {activeProject && <button className="project-menu-link" disabled={projectBusy} onClick={() => void changeProjectWorkspace()}><FolderOpen size={14} />设置 AI 工作路径</button>}
-            <button className="project-menu-create" disabled={projectBusy} onClick={() => void createProjectFromBoardx()}><Plus size={15} />{projectBusy ? '正在创建工程…' : '在 Boardx 新建同名嘉立创EDA工程'}</button>
-            <button className="project-menu-link" disabled={projectBusy} onClick={() => void addProjectFromCurrentEasyeda()}><FolderOpen size={14} />关联当前嘉立创EDA工程</button>
+
+            <div className="project-menu-actions">
+              {activeProject && <button className="project-menu-link" disabled={projectBusy} onClick={() => void changeProjectWorkspace()}><FolderOpen size={14} />设置 AI 工作路径</button>}
+              <button className="project-menu-link" disabled={projectBusy} onClick={() => void refreshProjectEdaStatuses()}><ShieldCheck size={14} />刷新嘉立创EDA校验</button>
+              <button className="project-menu-create" disabled={projectBusy} onClick={openEdaProjectPicker}><Plus size={15} />添加工程</button>
+              <div hidden aria-hidden="true">
+                <button className="project-menu-create" disabled={projectBusy} onClick={() => void createProjectFromBoardx()}><Plus size={15} />{projectBusy ? '正在创建工程…' : '在 Boardx 新建同名嘉立创EDA工程'}</button>
+                <button className="project-menu-link" disabled={projectBusy} onClick={() => void addProjectFromCurrentEasyeda()}><FolderOpen size={14} />关联当前嘉立创EDA工程</button>
+              </div>
+            </div>
           </div>}
         </div>
 
         {activeProject && <section className="session-sidebar" aria-label="项目会话">
           <div className="session-sidebar-heading"><span>会话</span><button className="icon-button session-add-button" title="新建会话" aria-label="新建会话" onClick={addSession}><Plus size={15} /></button></div>
-          {activeProject.sessions.map((session) => <button key={session.id} className={`session-nav-item ${session.id === activeSession?.id ? 'selected' : ''}`} onClick={() => { setActiveSessionId(session.id); setActiveView('工作台') }}>
+          {activeProject.sessions.map((session) => <button key={session.id} title={session.title} className={`session-nav-item ${session.id === activeSession?.id ? 'selected' : ''}`} onClick={() => { setActiveSessionId(session.id); selectView('工作台') }}>
             <FileText size={14} /><span>{session.title}</span>
           </button>)}
           {activeProject.sessions.length === 0 && <p className="session-sidebar-empty">新建会话以开始设计</p>}
@@ -1189,27 +1750,25 @@ function App() {
 
         <div className="sidebar-bottom">
           <div className="safety-note"><ShieldCheck size={15} /><span>本地执行 · 任务目录受限</span></div>
-          <button className="nav-item"><CircleHelp size={17} /><span>文档与支持</span><ArrowUpRight size={13} className="external-icon" /></button>
+          <button className="nav-item" onClick={() => selectView('设置')}><Settings2 size={17} /><span>工作区设置</span></button>
         </div>
       </aside>
 
-      <main className="main-area">
+      <main className="main-area" inert={drawerOpen}>
         <header className="topbar">
-          <div className="breadcrumbs"><Code2 size={14} /><span>{activeProject?.name ?? 'Boardx'}</span><span className="crumb-slash">/</span><strong>{activeView === '模型服务' ? 'AI 模型服务' : activeView}</strong></div>
-          <div className="topbar-actions">
-            <button className="icon-button sidebar-toggle" title={sidebarOpen ? '收起工作区侧栏' : '展开工作区侧栏'} aria-label={sidebarOpen ? '收起工作区侧栏' : '展开工作区侧栏'} aria-expanded={sidebarOpen} aria-controls="workspace-sidebar" onClick={() => setSidebarOpen((open) => !open)}><PanelLeft size={17} /></button>
-            <div className="runtime-health"><span className={`status-dot ${apiReady ? 'online' : ''}`} />{apiReady ? 'Pi 已连接' : 'Pi 未连接'}</div>
-            <button className="icon-button" title="设置" aria-label="打开设置" onClick={() => setActiveView('设置')}><Settings2 size={17} /></button>
-            <button className="icon-button" title="导出工作区" aria-label="导出工作区"><ArrowDownToLine size={17} /></button>
-            <button className="avatar" title="本地用户">A</button>
+          <div className="breadcrumbs">
+            <button ref={sidebarToggle} className="sidebar-toggle" title={activeProject?.name ?? '项目与会话'} aria-label={sidebarOpen ? '收起工作区侧栏' : '展开工作区侧栏'} aria-expanded={sidebarOpen} aria-controls="workspace-sidebar" onClick={() => sidebarOpen ? closeSidebar() : setSidebarOpen(true)}>
+              <PanelLeft size={17} /><span>{activeProject?.name ?? 'Boardx'}</span>
+            </button>
+            <span className="crumb-slash">/</span><strong>{activeView}</strong>
           </div>
+          {activeProject && <span className={`project-eda-status ${projectStatusClass(activeProject)}`} title={projectStatusTitle(activeProject)}><ShieldCheck size={14} />{projectBindingLabel(activeProject)}</span>}
         </header>
-
-        <div className="editor-tabstrip"><div className="editor-tab active"><span className="editor-tab-mark" />{activeView === '模型服务' ? '模型服务' : activeView}</div><span className="editor-tab-project">{activeProject?.name ?? 'Boardx'}</span></div>
 
         <div className="workspace-content">
           {lcscLoginMessage && <div className="lcsc-login-notice" role="status"><ShieldCheck size={15} /><span>{lcscLoginMessage}筛选任务已暂停，登录后可继续。</span><button className="text-button" disabled={lcscLoginBusy} onClick={() => void openLcscLogin()}>{lcscLoginBusy ? '正在打开…' : '打开登录页面'}</button><button className="new-project-button" disabled={lcscLoginBusy} onClick={() => void resumeLcscTask()}>{lcscLoginBusy ? '请稍候…' : '我已登录，继续'}</button></div>}
           {accessNotice && <div className="access-notice" role="status"><ShieldCheck size={15} /><span>{accessNotice}</span><button className="icon-button" title="关闭提示" aria-label="关闭提示" onClick={() => setAccessNotice('')}><X size={15} /></button></div>}
+          {projectStoreError && <div className="error-banner project-error" role="alert"><span>会话存储：{projectStoreError}</span></div>}
           {projectError && <div className="error-banner project-error" role="status"><span>{projectError}</span><button className="icon-button" title="关闭提示" aria-label="关闭提示" onClick={() => setProjectError('')}><X size={15} /></button></div>}
           {pendingCommands.length > 0 && <section className="command-approval-list" aria-label="待审批的命令">
             {pendingCommands.map((command) => <article className="command-approval" key={command.id}>
@@ -1227,19 +1786,47 @@ function App() {
                {[{ id: 'ai', label: 'AI 服务' }, { id: 'research', label: '资料检索' }, { id: 'lcsc', label: '立创商城' }, { id: 'network', label: '网络与代理' }, { id: 'app', label: '应用设置' }].map(category => <button type="button" key={category.id} aria-current={settingsCategory === category.id ? 'page' : undefined} className={settingsCategory === category.id ? 'selected' : ''} onClick={() => setSettingsCategory(category.id)}>{category.label}</button>)}
             </nav>
              <div className="settings-category-content">{settingsCategory === 'ai' ? <ModelSettings apiBase={API_BASE} /> : settingsCategory === 'research' ? <ResearchSettings apiBase={API_BASE} /> : settingsCategory === 'lcsc' ? <LcscSettings apiBase={API_BASE} /> : settingsCategory === 'network' ? <NetworkSettings apiBase={API_BASE} /> : <CommandSettings approvalMode={approvalMode} onChange={setApprovalMode} fontScale={fontScale} onFontScaleChange={setFontScale} />}</div>
-          </div> : !activeProject ? <section className="project-empty-state">
-            <div className="empty-icon"><FolderOpen size={18} /></div>
-            <h2>先添加一个设计项目</h2>
-            <p>新工程会创建在嘉立创EDA个人空间，不包含 SCH 或 PCB 文档。</p>
+          </div> : !projectStoreReady ? <section className="project-empty-state"><h1>{projectStoreError ? '会话记录未加载' : '正在加载本地会话记录…'}</h1><p>{projectStoreError || '加载完成后再显示项目。'}</p></section> : !activeProject ? <section className="project-empty-state">
+            <img src={circuitArtwork} className="project-art" alt="" />
+            <h1>{projects.length ? '选择设计项目' : '开始硬件设计'}</h1>
+            <p>{projects.length ? '点击项目打开，Boardx 会校验并自动打开绑定的嘉立创 EDA 工程。' : '从嘉立创 EDA 当前工作空间添加工程，Boardx 会自动创建同名项目并打开绑定工程。'}</p>
+            {projects.length > 0 && <>
+              <section className="project-empty-section" aria-label="当天活跃项目">
+                <div className="project-empty-section-heading"><span>今天活跃的项目</span><small>{activeTodayProjects.length}</small></div>
+                {activeTodayProjects.length > 0 ? <div className="project-all-list">
+                  {activeTodayProjects.map((project) => <button type="button" className="project-all-row" key={project.id} disabled={projectBusy} onClick={() => void openBoardxProject(project)}>
+                    <span className="project-all-copy"><strong>{project.name}</strong><span>{project.sessions.length} 个会话 · {projectBindingLabel(project)}</span></span>
+                    <span className="project-all-action">{isProjectJoined(project) ? <><FolderOpen size={14} />打开</> : <><Plus size={14} />加入</>}</span>
+                  </button>)}
+                </div> : <p className="project-empty-hint">今天还没有会话或任务更新的项目。</p>}
+              </section>
+              <details className="project-empty-section project-empty-all" aria-label="全部项目">
+                <summary>全部项目（{projects.length}）</summary>
+                <div className="project-all-list">
+                  {projects.map((project) => <button type="button" className="project-all-row" key={project.id} disabled={projectBusy} onClick={() => void openBoardxProject(project)}>
+                    <span className="project-all-copy"><strong>{project.name}</strong><span>{project.sessions.length} 个会话 · {projectBindingLabel(project)}</span></span>
+                    <span className="project-all-action">{isProjectJoined(project) ? <><FolderOpen size={14} />打开</> : <><Plus size={14} />加入</>}</span>
+                  </button>)}
+                </div>
+              </details>
+            </>}
             <div className="project-empty-actions">
-              <button className="new-project-button" disabled={projectBusy} onClick={() => void createProjectFromBoardx()}><Plus size={16} />{projectBusy ? '正在创建工程…' : '新建同名工程'}</button>
-              <button className="text-button" disabled={projectBusy} onClick={() => void addProjectFromCurrentEasyeda()}><FolderOpen size={14} />关联当前工程</button>
+              <button disabled={projectBusy} onClick={openEdaProjectPicker}><Plus size={20} /><span><strong>添加工程</strong><small>从嘉立创 EDA 当前工作空间选择工程，自动创建同名 Boardx 项目</small></span><ArrowUpRight size={16} /></button>
+              <div hidden aria-hidden="true">
+                <button disabled={projectBusy} onClick={() => void addProjectFromCurrentEasyeda()}><FolderOpen size={20} /><span><strong>关联当前工程</strong><small>使用嘉立创 EDA 中已打开的工程</small></span><ArrowUpRight size={16} /></button>
+                <button disabled={projectBusy} onClick={() => void createProjectFromBoardx()}><Plus size={21} /><span><strong>新建同名工程</strong><small>在 EDA 个人空间创建空工程，不含 SCH 或 PCB 文档</small></span><ArrowUpRight size={16} /></button>
+              </div>
             </div>
-          </section> : activeView === '设计记忆' ? <DesignMemory key={`${activeProject.id}:${activeProject.workspacePath}`} project={activeProject} apiBase={API_BASE} /> : <section className="chat-layout" aria-label="会话对话">
+            {projectBusy && !showEdaProjectPicker && <p role="status">正在准备工程…</p>}
+          </section> : <section className="chat-layout" aria-label="会话对话">
             <header className="chat-header">
-              <div className="chat-heading-copy"><span>{activeProject.name}</span><h1>{activeSession?.title ?? '选择一个会话'}</h1></div>
-              <button className="ide-action-button" aria-expanded={sheetHistoryOpen} onClick={() => setSheetHistoryOpen(open => !open)}>原理图历史</button>
-              <button className="ide-action-button chat-new-session" onClick={addSession}><Plus size={14} />新建会话</button>
+              <div className="chat-heading-copy"><h1 title={activeSession?.title}>{activeSession?.title ?? '项目会话'}</h1></div>
+              <button className="ide-action-button" title="原理图历史" aria-label="原理图历史" aria-expanded={sheetHistoryOpen} onClick={() => setSheetHistoryOpen(open => !open)}><History size={15} /><span>原理图历史</span></button>
+              {activeSession && <button className="ide-action-button" title="导出 Markdown" aria-label="导出 Markdown" onClick={exportSessionMarkdown}><FileText size={15} /><span>导出 MD</span></button>}
+              {activeProject && <button className="ide-action-button" title="备份项目及会话" aria-label="备份项目及会话" onClick={() => void exportProjectBackup()}><Download size={15} /><span>备份项目</span></button>}
+              {activeProject && <button className="ide-action-button" title="导入项目备份" aria-label="导入项目备份" onClick={() => projectBackupInput.current?.click()}><Upload size={15} /><span>导入备份</span></button>}
+              <input ref={projectBackupInput} type="file" accept=".json,application/json" hidden onChange={event => void importProjectBackup(event.target.files?.[0])} />
+              {activeSession && <button className="ide-action-button chat-new-session" title="新建会话" aria-label="新建会话" onClick={addSession}><Plus size={15} /><span>新建会话</span></button>}
             </header>
             {(historyBusy || historyNotice) && <div className="sheet-notice" role="status">{historyBusy ? '正在处理图页…' : historyNotice}{!historyBusy && <button aria-label="关闭提示" onClick={() => setHistoryNotice('')}><X size={14} /></button>}</div>}
             {sheetHistoryOpen && <aside className="sheet-history" aria-label="原理图历史">{sheetHistory.length ? sheetHistory.map(r => receiptCard(r, true)) : '当前项目暂无原理图快照'}</aside>}
@@ -1248,31 +1835,56 @@ function App() {
               <img src={`data:image/png;base64,${historyImage.image}`} alt="修改前的原理图" />
             </dialog>}
 
-            {activeSession && <details className="chat-session-info">
-              <summary><span>会话信息</span><span className="chat-info-summary">需求分析 · Pi Runtime · 01 / 05 阶段就绪</span><ChevronDown size={14} /></summary>
+            {activeSession && <details key={`${activeSession.id}:${activeView}`} className="chat-session-info" open={activeView === '设计流程' || activeView === '设计任务'}>
+              <summary><span>{activeView === '设计任务' ? '任务记录' : activeView === '设计流程' ? '流程概览' : '会话信息'}</span><span className="chat-info-summary">{workflow?.currentStage && `${stageLabel(workflow.currentStage)} · `}{runs.length} 条记录 · {liveReply ? replyStatus : drawingLabels[drawingMode] + '模式'}</span><ChevronDown size={14} /></summary>
               <div className="chat-info-content">
+                {activeView === '设计任务' ? <div className="task-index">
+                  {!runs.length && <span>当前会话还没有任务记录。</span>}
+                  {runs.map(run => <button key={run.id} onClick={() => {
+                    const target = document.getElementById(`exchange-${run.id}`)
+                    target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                    target?.focus({ preventScroll: true })
+                  }}><span>{run.prompt || runModeLabel(run.mode)}</span><small>{run.status ? workflowStatusLabel(run.status) : run.time}</small></button>)}
+                </div> : <>
                 <div className="chat-info-grid">
-                  <div><span>项目</span><strong>{activeProject.name}</strong></div>
-                  <div><span>当前阶段</span><strong>需求分析</strong></div>
-                  <div><span>执行引擎</span><strong>Pi Agent</strong></div>
+                  <div><span>项目</span><strong title={activeProject.name}>{activeProject.name}</strong></div>
+                  <div><span>最近阶段</span><strong>{workflow?.currentStage ? stageLabel(workflow.currentStage) : '暂无记录'}</strong></div>
+                  <div><span>执行引擎</span><strong>{runModeLabel(runs[0]?.mode ?? 'single')}</strong></div>
                 </div>
                 <div className="chat-pipeline" aria-label="设计流程">
                   {stages.map(({ label, state }, index) => <span className={state === 'ready' ? 'ready' : ''} key={label}><i>{state === 'ready' ? <Check size={10} /> : index + 1}</i>{label}</span>)}
                 </div>
+                </>}
               </div>
             </details>}
 
-            <div className="chat-messages" ref={chatMessagesRef} aria-live="polite">
+            <div className="chat-viewport">
+            <div className="chat-messages" ref={chatMessagesRef} aria-live="polite" onScroll={({ currentTarget }) => {
+              const remaining = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight
+              setReadingHistory(Boolean(latestTurnId) && remaining > 24)
+            }}>
               {!activeSession && <div className="chat-empty-state"><FileText size={25} /><h2>先创建一个会话</h2><p>会话会保存在当前项目中。</p><button className="new-project-button" onClick={addSession}><Plus size={14} />新建会话</button></div>}
-              {activeSession && runs.length === 0 && !liveReply && <div className="chat-empty-state"><div className="chat-empty-icon"><Bot size={20} /></div><h2>开始设计对话</h2><p>描述电路目标、约束或需要解决的问题。</p><div className="chat-suggestions">{starterPrompts.map((item) => <button key={item} onClick={() => submitMessage(item)} disabled={otherReplyRunning}>{item}<ArrowUpRight size={13} /></button>)}</div></div>}
-              {[...runs].reverse().map((run) => <article className="chat-exchange" key={run.id}>
+              {activeSession && runs.length === 0 && !liveReply && <div className="chat-empty-state">
+                <div className="chat-empty-icon" aria-hidden="true"><CircuitBoard size={32} strokeWidth={1.5} /></div>
+                <h2>从电路需求开始</h2>
+                <p>描述设计目标，或选择下方示例直接发送。</p>
+                <div className="chat-suggestions">
+                  {starterPrompts.map(({ icon: Icon, title, description, prompt }) => <button key={title} title={prompt} onClick={() => submitMessage(prompt)} disabled={otherReplyRunning}>
+                    <Icon size={18} aria-hidden="true" />
+                    <span><strong>{title}</strong><small>{description}</small></span>
+                    <ArrowUpRight size={16} aria-hidden="true" />
+                  </button>)}
+                </div>
+              </div>}
+              {[...runs].filter((run) => run.id !== liveReply?.id).reverse().map((run) => <article className="chat-exchange" id={`exchange-${run.id}`} tabIndex={-1} key={run.id}>
                 {run.sourceReplyId ? <div className="chat-reply-status">长程设计 · {workflowStatusLabel(run.status ?? 'running')}</div> : <div className="chat-user-message">{run.prompt}</div>}
                 <div className="chat-assistant-message">
-                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong>{run.status === 'stopped' && <span className="chat-reply-status">已停止</span>}{run.status === 'failed' && <span className="chat-reply-status">回复失败</span>}<time>{run.time}</time></div>
+                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong>{run.status === 'stopped' && <span className="chat-reply-status">已停止</span>}{run.status === 'failed' && <span className="chat-reply-status failed"><CircleAlert size={14} />回复失败</span>}{run.status === 'interrupted' && <span className="chat-reply-status">前台任务已中断</span>}<time>{run.time}</time></div>
                   {run.timeline?.length ? <ToolTimeline timeline={run.timeline} activities={run.activities ?? []} /> : <>
                     <div className="chat-response markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{run.result}</ReactMarkdown></div>
                     {run.activities && <ToolActivityList activities={run.activities} />}
                   </>}
+                  {run.status === 'interrupted' && <div className="chat-reply-status">发送“继续”可接着做。涉及未确认的写入时会先回读 EDA。</div>}
                   {sheetResults(run.activities)}
                   {run.mode === 'temporal' && run.timeline?.length && ['failed', 'stage_blocked', 'completed', 'awaiting_approval'].includes(run.status ?? '') ? <div className="chat-response markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{run.result}</ReactMarkdown></div> : null}
                   {run.mode === 'temporal' && run.status === 'awaiting_user' && run.question && <WorkflowQuestionForm
@@ -1280,7 +1892,7 @@ function App() {
                     request={run.question}
                     onSubmit={(questionId, result) => submitWorkflowAnswer(run, questionId, result)}
                   />}
-                  {run.mode !== 'single' && <details className="chat-run-details">
+                  {(run.mode !== 'single' || !!run.checkpoints?.length) && <details className="chat-run-details">
                     <summary><span>任务详情</span><span>{runModeLabel(run.mode)}{run.status ? ` · ${workflowStatusLabel(run.status)}` : ''}</span><ChevronDown size={13} /></summary>
                     <div className="chat-run-detail-content">
                       <div className="chat-run-meta"><span>执行模式 <strong>{runModeLabel(run.mode)}</strong></span><span>时间 <strong>{run.time}</strong></span>{run.workflowId && <span>工作流 <strong>{run.workflowId}</strong></span>}</div>
@@ -1288,7 +1900,7 @@ function App() {
                       {run.plan && <section className="chat-stage-plan"><strong>质量模型总体计划</strong><p>{run.plan}</p></section>}
                       {run.stages && <div className="chat-stage-results">{Object.entries(run.stages).map(([stage, value]) => <section key={stage}><strong>{stageLabel(stage)}</strong><p>{value}</p></section>)}</div>}
                       {run.checkpoints && run.checkpoints.length > 0 && <div className="chat-stage-checkpoints">
-                        {run.checkpoints.map((checkpoint) => <section key={`${run.id}:${checkpoint.stage}`}>
+                        {run.checkpoints.map((checkpoint, index) => <section key={`${run.id}:${checkpoint.stage}:${index}`}>
                           <strong>{stageLabel(checkpoint.stage)} · {checkpoint.passed ? '质量门通过' : '未通过'}</strong>
                           <p>{checkpoint.artifact || '尚无阶段产物'}</p>
                           <small>重试 {checkpoint.retryCount} 次 · 工具回执 {checkpoint.toolReceipts.length} 项 · 核验 {formatActivityValue(checkpoint.verification)}</small>
@@ -1315,43 +1927,48 @@ function App() {
               {liveReply && <article className="chat-exchange">
                 <div className="chat-user-message">{liveReply.prompt}</div>
                 <div className="chat-assistant-message">
-                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong><span className="chat-thinking"><i />{researchVerification ? '等待搜索验证' : liveReply.stopRequested ? '正在停止' : questionDraft ? '等待你回答' : lcscLoginMessage ? '等待立创商城登录' : '正在回复'}</span></div>
+                  <div className="chat-assistant-heading"><span className="chat-agent-icon"><Bot size={14} /></span><strong>Boardx</strong><span className="chat-thinking"><i />{replyStatus}</span></div>
                   {researchVerification && <div className="chat-login-prompt" role="status"><strong>{researchVerification.service} 搜索验证</strong><p>{researchVerification.query}。请在弹出的内置浏览器中完成验证，最多等待 60 秒。验证通过后会继续当前搜索，超时后自动尝试下一来源。</p></div>}
                   {liveReply.timeline.length > 0 && <ToolTimeline timeline={liveReply.timeline} activities={liveReply.activities} live />}
                   {sheetResults(liveReply.activities)}
                   {lcscLoginMessage && <div className="chat-login-prompt" role="status"><strong>请登录立创商城</strong><p>{lcscLoginMessage}当前任务会在登录后继续。</p><div><button className="text-button" disabled={lcscLoginBusy} onClick={() => void openLcscLogin()}>{lcscLoginBusy ? '正在打开…' : '打开登录页面'}</button><button className="new-project-button" disabled={lcscLoginBusy} onClick={() => void resumeLcscTask()}>{lcscLoginBusy ? '请稍候…' : '我已登录，继续'}</button></div></div>}
                 </div>
               </article>}
-              {error && <div className="chat-error" role="alert">{error}</div>}
+            </div>
+            {readingHistory && <button className="chat-latest" type="button" onClick={showLatestMessage}><ArrowDown size={14} />回到最新</button>}
             </div>
 
-            {activeSession && <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submitComposer() }}>
+            {error && <ChatError message={error} onDismiss={() => setError('')} />}
+            {activeSession && <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submitComposer() }} onKeyDown={event => {
+              if (event.target instanceof HTMLTextAreaElement && (event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                submitComposer()
+              }
+            }}>
               {queue && queue.messages.length > 0 && <section className="chat-queue" aria-label="消息队列">
                 <div className="chat-queue-heading"><span>{queue.paused ? '队列已暂停' : '待发送消息'} · {queue.messages.length}</span>{queue.paused && <button className="chat-composer-action" type="button" disabled={Boolean(activeReply)} onClick={resumeQueue}>继续队列</button>}</div>
                 <ol>{queue.messages.map((message) => <li key={message.id}><span title={message.text}>{message.text}</span><button className="chat-composer-action" type="button" onClick={() => changeQueue(activeSession.id, (current) => ({ ...current, messages: current.messages.filter((item) => item.id !== message.id) }))}>撤回</button></li>)}</ol>
               </section>}
-              {questionDraft && <ChatQuestion question={question} answer={currentAnswer} step={questionDraft.step}
-                total={questionDraft.request.questions.length} disabled={questionBusy} onChange={changeQuestionAnswer}>
-                {!question && <QuestionAnswerSummary preview result={{
-                  answers: questionDraft.request.questions.map((item, index) => ({ question: item, answer: questionDraft.answers[index] })),
-                  supplement: questionDraft.supplement,
-                }} />}
-              </ChatQuestion>}
-              {(!questionDraft || question?.type === 'text' || !question) && <textarea
-                value={!questionDraft ? prompt : question ? typeof currentAnswer === 'string' ? currentAnswer : '' : questionDraft.supplement}
-                disabled={questionBusy}
-                onChange={(event) => {
-                  const value = event.target.value
-                  if (!questionDraft) changeDraft(activeSession.id, () => value)
-                  else if (question) changeQuestionAnswer(value)
-                  else changeQuestion((draft) => ({ ...draft, supplement: value }))
-                }} onKeyDown={(event) => {
-                if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
-                  event.preventDefault()
-                  submitComposer()
-                }
-                }} placeholder={questionDraft ? question?.type === 'text' ? '填写答案…' : !question ? '填写补充说明（可留空）…' : '' : '给 Boardx 发送消息…'} maxLength={questionDraft ? question ? maxQuestionAnswerLength : maxQuestionSupplementLength : undefined}
-                aria-label={questionDraft ? question?.title ?? questionSupplementPrompt : '发送给 Boardx 的消息'} rows={2} />}
+              {questionDraft ? <>
+                <ChatQuestion request={questionDraft.request} answers={questionDraft.answers} step={questionDraft.step}
+                  supplement={questionDraft.supplement} disabled={questionBusy} onChange={changeQuestionAnswer}
+                  onSupplement={supplement => changeQuestion(draft => ({ ...draft, supplement }))} />
+                {questionDraft.error && <ChatError {...questionDraft.error} onDismiss={() => changeQuestion(draft => draft)} />}
+                <div className="question-actions">
+                  <div className="question-secondary">
+                    <button className="chat-composer-action" type="button" disabled={liveReply?.stopRequested} onClick={stopCurrentReply}><Square size={11} />停止</button>
+                    <button className="chat-composer-action" type="button" disabled={questionBusy} onClick={() => void resolveQuestion({ cancelled: true })}>{questionDraft.submitting === 'cancel' ? '取消中…' : '取消询问'}</button>
+                  </div>
+                  {questionDraft.step > 0 && <button className="chat-composer-action" type="button" disabled={questionBusy} onClick={() => changeQuestion(draft => ({ ...draft, step: draft.step - 1 }))}>上一步</button>}
+                  <button className="send-button" type="submit" disabled={!canAdvanceQuestion}>
+                    {question ? questionDraft.step + 1 === questionDraft.request.questions.length ? '核对回答' : '下一题' : questionDraft.submitting === 'answer' ? '提交中…' : <><Send size={14} />提交回答</>}
+                  </button>
+                </div>
+              </> : <>
+              <textarea value={prompt} onChange={event => {
+                const value = event.currentTarget.value
+                changeDraft(activeSession.id, () => value)
+              }} placeholder="给 Boardx 发送消息…" aria-label="发送给 Boardx 的消息" rows={2} />
               <div className="chat-composer-footer">
                 <select className="drawing-mode" aria-label="下一条消息的原理图模式" value={drawingMode} onChange={event => {
                   const mode = event.currentTarget.value as DrawingMode
@@ -1359,31 +1976,155 @@ function App() {
                 }}>
                   <option value="normal">普通 · 写后查看</option><option value="yolo">YOLO · 自动保留</option><option value="sleep">Sleep · 无人值守</option>
                 </select>
-                <span role="status">{questionDraft ? questionDraft.submitting ? '正在提交…' : '最后确认后交给 AI' : otherReplyRunning ? '另一个会话正在回复' : liveReply?.insertion ? '等待插入当前回复' : liveReply ? 'Ctrl+Enter 排队' : 'Ctrl+Enter 发送'}</span>
+                {(otherReplyRunning || liveReply?.insertion) && <span role="status">{otherReplyRunning ? '另一个会话正在回复' : '等待插入当前回复'}</span>}
                 <div className="chat-composer-actions">
                   {liveReply && <>
                     <button className="chat-composer-action" type="button" disabled={liveReply.stopRequested} onClick={stopCurrentReply}><Square size={11} />停止</button>
-                    {!questionDraft && <button className="chat-composer-action" type="button" disabled={!prompt.trim() || !liveReply.ready || liveReply.stopRequested || Boolean(liveReply.insertion)} onClick={() => void insertMessage()}>插入</button>}
+                    <button className="chat-composer-action" type="button" disabled={!prompt.trim() || !liveReply.ready || liveReply.stopRequested || Boolean(liveReply.insertion)} onClick={() => void insertMessage()}>插入</button>
                   </>}
-                  {questionDraft ? <>
-                    <button className="chat-composer-action" type="button" disabled={questionBusy} onClick={() => void resolveQuestion({ cancelled: true })}>取消询问</button>
-                    {questionDraft.step > 0 && <button className="chat-composer-action" type="button" disabled={questionBusy} onClick={() => changeQuestion((draft) => ({ ...draft, step: draft.step - 1 }))}>返回修改</button>}
-                    <button className="send-button" type="submit" disabled={!canAdvanceQuestion}>{question ? '下一题' : '确认并继续'}</button>
-                  </> : <>
-                    <button className="send-button" type="submit" disabled={!prompt.trim() || otherReplyRunning}><Send size={14} />{liveReply ? '排队' : '发送'}</button>
-                  </>}
+                  <button className="send-button" type="submit" title={liveReply ? '排队 (Ctrl+Enter)' : '发送 (Ctrl+Enter)'} aria-keyshortcuts="Control+Enter Meta+Enter" disabled={!prompt.trim() || otherReplyRunning}>
+                    <Send size={14} />{liveReply ? '排队' : '发送'}<kbd aria-hidden="true">Ctrl+Enter</kbd>
+                  </button>
                 </div>
               </div>
+              </>}
             </form>}
           </section>}
         </div>
-        <footer className="ide-status-bar"><span><i className={`status-dot ${apiReady ? 'online' : ''}`} />{apiReady ? 'Pi Runtime 已连接' : 'Pi Runtime 未连接'}</span><span>{activeProject?.name ?? '未选择项目'}</span><button className="ide-status-link-button" type="button" aria-pressed={edaWindowLinked === true} aria-label={edaWindowLinked ? '停止窗口联动' : '开启窗口联动'} title={edaWindowLinked ? '停止窗口联动' : '开启窗口联动'} disabled={edaWindowLinked === null} onClick={() => void setEdaWindowLink(!edaWindowLinked)}>{edaWindowLinked ? <Unlink size={12} /> : <Link2 size={12} />}{edaWindowLinked === null ? '嘉立创EDA连接中' : edaWindowLinked ? '停止窗口联动' : '开启窗口联动'}</button><span>{runs.length} 项会话记录</span></footer>
+        <footer className="ide-status-bar"><span><i className={`status-dot ${apiReady ? 'online' : ''}`} />{apiReady ? 'Pi Runtime 已连接' : 'Pi Runtime 未连接'}</span><span>{activeProject?.name ?? '未选择项目'}</span><EdaWindowLink {...edaWindowLink} /><span>{runs.length} 项会话记录</span></footer>
       </main>
+      {showEdaProjectPicker && <div className="eda-picker-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) closeEdaProjectPicker() }}>
+        <section className="eda-project-picker" role="dialog" aria-modal="true" aria-labelledby="eda-project-picker-title">
+          <header className="eda-project-picker-header">
+            <div>
+              <strong id="eda-project-picker-title">添加工程</strong>
+              <small>嘉立创 EDA · {edaProjectList?.workspaceName ?? '当前工作空间'}</small>
+            </div>
+            <div className="eda-project-picker-header-actions">
+              <button type="button" className="eda-picker-icon-button" title="刷新工程列表" aria-label="刷新工程列表" disabled={edaProjectListLoading || projectBusy} onClick={() => void loadEdaWorkspaceProjects()}><RefreshCw size={15} /></button>
+              <button type="button" className="eda-picker-icon-button" title="关闭" aria-label="关闭添加工程" disabled={projectBusy} onClick={closeEdaProjectPicker}><X size={16} /></button>
+            </div>
+          </header>
+          <div className="eda-project-picker-body">
+            {edaProjectListError && <div className="eda-project-picker-error" role="alert">
+              <span>{edaProjectListError}</span>
+              <button type="button" disabled={edaProjectListLoading || projectBusy} onClick={() => void loadEdaWorkspaceProjects()}>重试</button>
+            </div>}
+            {edaProjectListLoading && <p className="eda-project-picker-status" role="status">正在读取当前工作空间的工程列表…</p>}
+            {!edaProjectListLoading && !edaProjectListError && edaProjectList && edaProjectList.projects.length === 0 && <p className="eda-project-picker-status">当前工作空间没有可添加的工程。</p>}
+            {!edaProjectListLoading && edaProjectList && edaProjectList.projects.length > 0 && <div className="eda-project-list">
+              {edaProjectList.projects.map((project) => {
+                const bound = projects.find((item) => item.edaProjectUuid === project.uuid)
+                const location = [project.teamName, project.folderName].filter(Boolean).join(' / ')
+                return <button type="button" key={project.uuid} className="eda-project-row" disabled={projectBusy} onClick={() => void addProjectFromEasyedaList(project)}>
+                  <span className="eda-project-row-icon" aria-hidden="true"><CircuitBoard size={17} /></span>
+                  <span className="eda-project-row-copy">
+                    <strong>{project.name}</strong>
+                    <small>{location ? `${location} · ` : ''}{bound ? `已绑定 Boardx 项目“${bound.name}”，将直接打开` : '将创建同名 Boardx 项目并打开'}</small>
+                  </span>
+                  <span className="eda-project-row-action">{projectBusy ? '请稍候…' : bound ? '打开' : '添加'}</span>
+                </button>
+              })}
+            </div>}
+          </div>
+          <footer className="eda-project-picker-footer">
+            {projectBusy ? <span role="status">正在打开工程并准备 Boardx 项目…</span> : <span>选择工程后将自动打开它；已绑定项目会直接复用，不会重复创建。</span>}
+          </footer>
+        </section>
+      </div>}
+      {edaSavePrompt && <dialog className="eda-project-picker eda-window-picker" aria-labelledby="eda-save-title"
+        ref={element => { if (element && !element.open) element.showModal() }}
+        onCancel={event => { event.preventDefault(); edaSavePrompt.resolve() }}>
+        <header className="eda-project-picker-header">
+          <div><strong id="eda-save-title">打开「{edaSavePrompt.target}」前要保存吗？</strong>
+            <small>{edaSavePrompt.replacing ? `将在「${edaSavePrompt.replacing}」所在窗口切换工程，不保存会丢弃该窗口的未保存修改。` : '现有嘉立创 EDA 窗口会保持打开。'}</small></div>
+        </header>
+        <div className="eda-project-picker-body eda-save-details">
+          {edaSavePrompt.projects.length > 0 && <p>已打开的其他工程：{edaSavePrompt.projects.join('、')}</p>}
+          {edaSavePrompt.unsaved.length > 0 ? <><p>检测到未保存的文件：</p><ul>{edaSavePrompt.unsaved.map((title, index) => <li key={`${index}:${title}`}>{title}</li>)}</ul></> : <p>未检测到有未保存标记的文件。</p>}
+        </div>
+        <footer className="eda-project-picker-footer eda-window-picker-actions">
+          <button type="button" autoFocus onClick={() => edaSavePrompt.resolve()}>取消</button>
+          <button type="button" onClick={() => edaSavePrompt.resolve('skip')}>不保存并打开</button>
+          <button className="primary" type="button" onClick={() => edaSavePrompt.resolve('save')}>保存并打开</button>
+        </footer>
+      </dialog>}
     </div>
   )
 }
 
 export default App
+
+function replySnapshot(reply: ChatReply) {
+  const checkpoints = reply.checkpoints.length ? reply.checkpoints : undefined
+  return {
+    result: reply.text,
+    activities: reply.activities.length ? [...reply.activities] : undefined,
+    timeline: reply.timeline.length ? reply.timeline.map(item => ({ ...item })) : undefined,
+    checkpoints,
+    designRunId: reply.designRunId,
+    currentStage: checkpoints?.at(-1)?.stage,
+    metrics: checkpoints?.flatMap(item => item.metrics),
+  }
+}
+
+type ProjectBackup = {
+  format: 'boardx-project-backup'
+  version: 1
+  project: BoardxProject
+  images: Record<string, { mimeType: string; data: string }>
+}
+
+function isProjectBackup(value: unknown): value is ProjectBackup {
+  if (typeof value !== 'object' || value === null) return false
+  const backup = value as Partial<ProjectBackup>
+  return backup.format === 'boardx-project-backup'
+    && backup.version === 1
+    && isBoardxProjectRecord(backup.project)
+    && backup.project.sessions.every(session => typeof session.id === 'string'
+      && Array.isArray(session.runs) && session.runs.every(run => typeof run.id === 'string'))
+    && typeof backup.images === 'object'
+    && backup.images !== null
+    && Object.entries(backup.images).every(([id, image]) => Boolean(id)
+      && typeof image === 'object' && image !== null
+      && typeof image.mimeType === 'string' && /^image\//.test(image.mimeType)
+      && typeof image.data === 'string' && /^[A-Za-z0-9+/]*={0,2}$/.test(image.data))
+}
+
+function normalizeStoredProjects(value: unknown): BoardxProject[] {
+  if (!Array.isArray(value)) throw new Error('本地会话文件格式无效；原文件已保留。')
+  return value.filter(isBoardxProjectRecord).map(project => ({
+    ...project,
+    sessions: project.sessions.map(session => ({
+      ...session,
+      runs: session.runs.map(run => {
+        if (run.mode !== 'single') return run
+        const activities = settleRunningActivities(run.activities)
+        const next = activities === run.activities ? run : { ...run, activities }
+        return next.status === 'running'
+          ? { ...next, status: 'interrupted', result: next.result || '上次应用关闭时，前台任务被中断。' }
+          : next
+      }),
+    })),
+  }))
+}
+
+function downloadText(name: string, contents: string, type: string) {
+  const url = URL.createObjectURL(new Blob([contents], { type }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function safeFileName(value: string) {
+  return value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim().slice(0, 100) || 'Boardx'
+}
+
+function activityStatusLabel(status: ToolActivity['status']) {
+  return status === 'completed' ? '完成' : status === 'failed' ? '失败' : '进行中'
+}
 
 function previousConversationText(runs: Run[]) {
   const sections: string[] = []
@@ -1512,8 +2253,9 @@ function ToolActivityCard({ activity, live }: { activity: ToolActivity; live: bo
   const call = <details className="chat-tool-call">
     <summary>
       <span className={`chat-tool-status ${activity.status}`} />
-      <strong>{activity.kind === 'command' ? '命令' : '工具'} · {activity.name}</strong>
-      <span className="chat-tool-summary">{activity.summary}</span>
+      <strong title={activity.name}>{activity.kind === 'command' ? '命令 · ' : ''}{activity.name}</strong>
+      {activity.summary && <span className="chat-tool-summary" title={activity.summary}>{activity.summary}</span>}
+      {activity.durationMs !== undefined && <span className="chat-tool-duration">{formatDuration(activity.durationMs)}</span>}
       <span className="chat-tool-state">{toolStatusLabel(activity.status, live)}</span>
       <ChevronDown size={13} />
     </summary>
@@ -1706,7 +2448,7 @@ function runModeLabel(mode: Run['mode']) {
 
 function workflowStatusLabel(status: string) {
   const labels: Record<string, string> = {
-    planning: '总体规划', running: '运行中', pausing: '阶段结束后暂停', paused: '已暂停', awaiting_user: '等待答复',
+    planning: '总体规划', running: '运行中', interrupted: '前台任务已中断', stopped: '已停止', pausing: '阶段结束后暂停', paused: '已暂停', awaiting_user: '等待答复',
     awaiting_approval: '等待批准', approval_sent: '批准已发送', completed: '已完成', stage_blocked: '阶段质量门未通过', failed: '失败',
   }
   return labels[status] ?? status
@@ -1733,7 +2475,8 @@ function formatDuration(value: number) {
 
 function receiptStatus(r: SheetReceipt) {
   const written = { unknown: '写入结果待核对', none: '未写入', partial: '部分写入', all: '已写入' }[r.written]
-  return `${written} · ${r.verified ? '核验通过' : '未通过核验'} · ${r.saved ? '已保存' : '未确认保存'}`
+  const verification = r.pendingVerification ? '待核验' : r.verified ? r.background && !r.restoreOf ? '画布和适用网表已核对' : '核验通过' : '未通过核验'
+  return `${written} · ${verification} · ${r.saved ? '已保存' : '未确认保存'}`
 }
 
 function readStoredApprovalMode(): ApprovalMode {

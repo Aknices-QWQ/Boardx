@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Check, KeyRound, Plus, RefreshCw, Server, Trash2, X } from 'lucide-react'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, isTauri } from '@tauri-apps/api/core'
 
 type CompatibleApi = 'openai-completions' | 'openai-responses'
 type DiscoveredModel = { id: string; name: string; supportsImages?: boolean }
@@ -16,6 +16,15 @@ type StoredProvider = {
   apiKeyConfigured: boolean
 }
 
+type DesignModelClearance = {
+  role: DesignModelRole
+  reason: 'model-removed' | 'provider-removed' | 'invalid-config'
+  providerId: string
+  providerName: string
+  modelId: string
+  modelName: string
+}
+
 type ProviderSettingsResponse = {
   providers: StoredProvider[]
   activeProviderId: string
@@ -23,9 +32,31 @@ type ProviderSettingsResponse = {
   designModelPools: Record<DesignModelRole, DesignModelAssignment | null>
   useSystemProxy: boolean
   legacyModel?: { id: string; baseUrl: string }
+  clearedDesignModels?: DesignModelClearance[]
 }
 
 type ModelSettingsProps = { apiBase: string }
+
+async function syncSystemProxy(apiBase: string, url: string, enabled: boolean, options?: { refreshOnly: true; signal: AbortSignal }) {
+  const proxyUrl = enabled ? await invoke<string | null>('resolve_system_proxy_for_url', { url }).catch(cause => {
+    throw new Error(typeof cause === 'string' ? cause : '无法读取 Windows 系统代理。')
+  }) : null
+  const response = await fetchLocalApi(`${apiBase}/api/models/proxy`, {
+    method: 'PUT', signal: options?.signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ useSystemProxy: enabled, proxyUrl, refreshOnly: options?.refreshOnly }),
+  })
+  const body = await response.json() as { error?: string }
+  if (!response.ok) throw new Error(body.error ?? '系统代理设置失败。')
+}
+
+export async function refreshActiveModelProxy(apiBase: string, signal: AbortSignal) {
+  if (!isTauri()) return
+  const settings = await fetchProviderSettings(apiBase, signal)
+  if (!settings.useSystemProxy) return
+  const url = settings.providers.find(provider => provider.id === settings.activeProviderId)?.baseUrl ?? settings.legacyModel?.baseUrl
+  if (url) await syncSystemProxy(apiBase, url, true, { refreshOnly: true, signal })
+}
 
 function ModelSettings({ apiBase }: ModelSettingsProps) {
   const [settings, setSettings] = useState<ProviderSettingsResponse>({ providers: [], activeProviderId: '', activeModelId: '', designModelPools: { fast: null, quality: null }, useSystemProxy: false })
@@ -39,28 +70,26 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [warning, setWarning] = useState('')
+  const [editingBaseUrl, setEditingBaseUrl] = useState('')
+  const [editingHasStoredKey, setEditingHasStoredKey] = useState(false)
   const selectedModel = models.find((model) => model.id === activeModelId)
+  const canReuseStoredKey = Boolean(editingProviderId && editingHasStoredKey
+    && normalizeBaseUrlForCompare(baseUrl) === editingBaseUrl)
+  const canDiscover = Boolean(baseUrl.trim()) && (Boolean(apiKey.trim()) || canReuseStoredKey)
 
   useEffect(() => {
     let active = true
     void fetchProviderSettings(apiBase).then((value) => {
-      if (active) setSettings(value)
+      if (active) {
+        setSettings(value)
+        if (value.clearedDesignModels?.length) setWarning(formatClearances(value.clearedDesignModels))
+      }
     }).catch((cause: unknown) => {
       if (active) setError(cause instanceof Error ? cause.message : '无法连接 Pi Runtime。')
     })
     return () => { active = false }
   }, [apiBase])
-
-  async function syncSystemProxy(url: string, enabled: boolean) {
-    const proxyUrl = enabled ? await invoke<string | null>('resolve_system_proxy_for_url', { url }) : null
-    const response = await fetchLocalApi(`${apiBase}/api/models/proxy`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ useSystemProxy: enabled, proxyUrl }),
-    })
-    const body = await response.json() as { useSystemProxy?: boolean; error?: string }
-    if (!response.ok) throw new Error(body.error ?? '系统代理设置失败。')
-  }
 
   async function changeProxySetting(enabled: boolean) {
     const activeProvider = settings.providers.find((provider) => provider.id === settings.activeProviderId)
@@ -69,7 +98,7 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
     setError('')
     setNotice('')
     try {
-      await syncSystemProxy(targetUrl, enabled)
+      await syncSystemProxy(apiBase, targetUrl, enabled)
       setSettings((current) => ({ ...current, useSystemProxy: enabled }))
       setNotice(enabled ? '模型服务将通过 Windows 系统代理访问。' : '模型服务已切换为直连或 PI_HTTP_PROXY 环境配置。')
     } catch (cause) {
@@ -83,12 +112,13 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
     setBusy(true)
     setError('')
     setNotice('')
+    setWarning('')
     try {
-      if (settings.useSystemProxy) await syncSystemProxy(baseUrl, true)
+      if (settings.useSystemProxy) await syncSystemProxy(apiBase, baseUrl, true)
       const response = await fetchLocalApi(`${apiBase}/api/models/discover`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ baseUrl, apiKey }),
+        body: JSON.stringify({ baseUrl, apiKey, providerId: canReuseStoredKey ? editingProviderId : undefined }),
       })
       const body = await response.json() as { models?: DiscoveredModel[]; error?: string }
       if (!response.ok) throw new Error(body.error ?? '模型列表获取失败。')
@@ -110,8 +140,9 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
     setBusy(true)
     setError('')
     setNotice('')
+    setWarning('')
     try {
-      if (settings.useSystemProxy) await syncSystemProxy(baseUrl, true)
+      if (settings.useSystemProxy) await syncSystemProxy(apiBase, baseUrl, true)
       const response = await fetch(`${apiBase}/api/models/providers`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -120,6 +151,7 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
       const body = await response.json() as Partial<ProviderSettingsResponse> & { error?: string }
       if (!response.ok) throw new Error(body.error ?? '模型服务保存失败。')
       setSettings(normalizeProviderSettings(body))
+      setWarning(formatClearances(body.clearedDesignModels ?? []))
       resetForm()
       setNotice('模型服务已保存，当前模型已设为活动模型。')
     } catch (cause) {
@@ -134,7 +166,7 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
     try {
       if (settings.useSystemProxy) {
         const provider = settings.providers.find((item) => item.id === providerId)
-        if (provider) await syncSystemProxy(provider.baseUrl, true)
+        if (provider) await syncSystemProxy(apiBase, provider.baseUrl, true)
       }
       const response = await fetch(`${apiBase}/api/models/active`, {
         method: 'PUT',
@@ -154,6 +186,7 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
     setBusy(true)
     setError('')
     setNotice('')
+    setWarning('')
     try {
       const assignment = value ? JSON.parse(value) as DesignModelAssignment : null
       const response = await fetch(`${apiBase}/api/models/design-pools`, {
@@ -164,6 +197,7 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
       const body = await response.json() as Partial<ProviderSettingsResponse> & { error?: string }
       if (!response.ok) throw new Error(body.error ?? '长程设计模型保存失败。')
       setSettings(normalizeProviderSettings(body))
+      setWarning(formatClearances(body.clearedDesignModels ?? []))
       setNotice(`${role === 'fast' ? '快速模型' : '质量模型'}已更新。`)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '长程设计模型保存失败。')
@@ -175,11 +209,14 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
   async function deleteProvider(provider: StoredProvider) {
     if (!window.confirm(`删除模型服务“${provider.name}”？`)) return
     setError('')
+    setNotice('')
+    setWarning('')
     try {
       const response = await fetch(`${apiBase}/api/models/providers/${encodeURIComponent(provider.id)}`, { method: 'DELETE' })
       const body = await response.json() as Partial<ProviderSettingsResponse> & { error?: string }
       if (!response.ok) throw new Error(body.error ?? '模型服务删除失败。')
       setSettings(normalizeProviderSettings(body))
+      setWarning(formatClearances(body.clearedDesignModels ?? []))
       if (editingProviderId === provider.id) resetForm()
       setNotice('模型服务已删除。')
     } catch (cause) {
@@ -189,6 +226,8 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
 
   function editProvider(provider: StoredProvider) {
     setEditingProviderId(provider.id)
+    setEditingBaseUrl(normalizeBaseUrlForCompare(provider.baseUrl))
+    setEditingHasStoredKey(provider.apiKeyConfigured)
     setName(provider.name)
     setBaseUrl(provider.baseUrl)
     setApi(provider.api)
@@ -197,10 +236,13 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
     setActiveModelId(settings.activeProviderId === provider.id ? settings.activeModelId : provider.models[0]?.id ?? '')
     setError('')
     setNotice('')
+    setWarning('')
   }
 
   function resetForm() {
     setEditingProviderId('')
+    setEditingBaseUrl('')
+    setEditingHasStoredKey(false)
     setName('')
     setBaseUrl('https://api.openai.com/v1')
     setApi('openai-completions')
@@ -223,6 +265,7 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
       </section>
 
       {settings.legacyModel && <div className="legacy-model-note"><Server size={15} /><span>当前环境仍配置了旧模型 {settings.legacyModel.id}。添加并选择新服务后将使用新配置。</span></div>}
+      {warning && <div className="ide-inline-error" role="alert">{warning}</div>}
 
       <section className="provider-list-section" aria-labelledby="configured-providers-title">
         <div className="ide-section-heading"><h2 id="configured-providers-title">已配置服务</h2><button className="ide-action-button" onClick={() => { resetForm(); setNotice(''); setError('') }}><Plus size={14} />添加服务</button></div>
@@ -231,7 +274,7 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
           <div className="provider-row-copy"><strong>{provider.name}</strong><span>{provider.baseUrl}</span><small>{provider.models.length} 个模型 · {provider.apiKeyConfigured ? 'API Key 已保存' : '需要 API Key'}</small></div>
           <select aria-label={`${provider.name} 的活动模型`} value={settings.activeProviderId === provider.id ? settings.activeModelId : ''} onChange={(event) => void selectModel(provider.id, event.target.value)}>
             <option value="" disabled>选择模型</option>
-            {provider.models.map((model) => <option value={model.id} key={model.id}>{model.name}</option>)}
+            {provider.models.map((model) => <option value={model.id} key={model.id} disabled={!provider.apiKeyConfigured}>{model.name}{provider.apiKeyConfigured ? '' : '（需配置有效 API Key）'}</option>)}
           </select>
           <button className="ide-icon-button" title="编辑服务" aria-label={`编辑 ${provider.name}`} onClick={() => editProvider(provider)}><KeyRound size={14} /></button>
           <button className="ide-icon-button danger" title="删除服务" aria-label={`删除 ${provider.name}`} onClick={() => void deleteProvider(provider)}><Trash2 size={14} /></button>
@@ -257,9 +300,10 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
                 {settings.providers.flatMap((item) => item.models.map((configuredModel) => <option
                   value={JSON.stringify({ providerId: item.id, modelId: configuredModel.id })}
                   key={`${item.id}:${configuredModel.id}`}
-                >{item.name} · {configuredModel.name}{item.apiKeyConfigured ? '' : '（需配置 Key）'}</option>))}
+                  disabled={!item.apiKeyConfigured}
+                >{item.name} · {configuredModel.name}{item.apiKeyConfigured ? '' : '（需配置有效 API Key）'}</option>))}
               </select>
-              <small className="design-pool-status">{selected ? model ? `${provider?.name} · ${model.name}` : '已选择的模型不可用' : '按兼容候选自动选择'}</small>
+              <small className="design-pool-status">{selected ? model ? `${provider?.name} · ${model.name}${provider?.apiKeyConfigured ? '' : '（需配置 API Key）'}` : '已选择的模型不可用' : '按兼容候选自动选择（仅使用凭据有效的服务）'}</small>
             </label>
           })}
         </div>
@@ -278,7 +322,7 @@ function ModelSettings({ apiBase }: ModelSettingsProps) {
           }}><option value="text">仅文本</option><option value="image">文本与图片</option></select></label>}
         </div>
         <div className="provider-form-actions">
-          <button className="ide-secondary-button" disabled={busy || !baseUrl.trim() || !apiKey.trim()} onClick={() => void discoverModels()}>{busy ? <span className="spinner" /> : <RefreshCw size={14} />}{busy ? '处理中…' : '获取模型列表'}</button>
+          <button className="ide-secondary-button" disabled={busy || !canDiscover} onClick={() => void discoverModels()}>{busy ? <span className="spinner" /> : <RefreshCw size={14} />}{busy ? '处理中…' : '获取模型列表'}</button>
           {models.length > 0 && <label className="active-model-field">活动模型<select value={activeModelId} onChange={(event) => setActiveModelId(event.target.value)}>{models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</select></label>}
           <button className="ide-primary-button" disabled={busy || !name.trim() || !baseUrl.trim() || models.length === 0 || !activeModelId} onClick={() => void saveProvider()}><Check size={14} />保存并使用</button>
         </div>
@@ -298,6 +342,7 @@ async function fetchLocalApi(url: string, init?: RequestInit): Promise<Response>
     try {
       return await fetch(url, init)
     } catch (error) {
+      init?.signal?.throwIfAborted()
       lastError = error
       if (attempt < 7) await new Promise((resolve) => window.setTimeout(resolve, 400))
     }
@@ -316,11 +361,34 @@ function normalizeProviderSettings(value: Partial<ProviderSettingsResponse>): Pr
     },
     useSystemProxy: value.useSystemProxy === true,
     legacyModel: value.legacyModel,
+    clearedDesignModels: Array.isArray(value.clearedDesignModels) ? value.clearedDesignModels : [],
   }
 }
 
-async function fetchProviderSettings(apiBase: string) {
-  const response = await fetchLocalApi(`${apiBase}/api/models/providers`)
+function formatClearances(items: DesignModelClearance[]) {
+  if (items.length === 0) return ''
+  const lines = items.map((item) => {
+    const role = item.role === 'fast' ? '快速模型' : '质量模型'
+    const target = `${item.providerName} · ${item.modelName}`
+    if (item.reason === 'provider-removed') return `${role}已失效：所引用的服务“${item.providerName}”已删除，原模型 ${target} 已清除。`
+    if (item.reason === 'model-removed') return `${role}已失效：服务“${item.providerName}”中已无模型 ${item.modelName}，原模型 ${target} 已清除。`
+    return `${role}已失效：原配置 ${target} 指向的服务或模型不存在，已清除，请重新选择。`
+  })
+  return [...new Set(lines)].join(' ')
+}
+
+function normalizeBaseUrlForCompare(value: string) {
+  const trimmed = value.trim()
+  if (!trimmed) return ''
+  try {
+    return new URL(trimmed).href.replace(/\/+$/, '')
+  } catch {
+    return trimmed.replace(/\/+$/, '')
+  }
+}
+
+async function fetchProviderSettings(apiBase: string, signal?: AbortSignal) {
+  const response = await fetchLocalApi(`${apiBase}/api/models/providers`, { signal })
   const body = await response.json() as Partial<ProviderSettingsResponse> & { error?: string }
   if (!response.ok) throw new Error(body.error ?? '无法读取模型服务。')
   return normalizeProviderSettings(body)

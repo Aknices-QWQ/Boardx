@@ -1,5 +1,5 @@
 import type { UserQuestionRequest, UserQuestionResult } from '../shared/user-question'
-import type { DrawingMode, SheetReceipt } from '../shared/schematic-history.js'
+import type { DrawingMode, SheetReceipt, SheetReviewGroup } from '../shared/schematic-history.js'
 
 export type DesignStages = { requirements: string; components: string; schematic: string; simulation: string; pcb: string }
 export type DesignModelMetric = {
@@ -33,6 +33,7 @@ export type ToolActivity = {
   modelResult?: string
   pcbNotice?: string
   sheetReceipt?: SheetReceipt
+  sheetReview?: SheetReviewGroup
   sheetError?: string
   durationMs?: number
 }
@@ -53,6 +54,7 @@ export type Run = {
   checkpoints?: DesignStageCheckpoint[]
   metrics?: DesignModelMetric[]
   currentStage?: string
+  designRunId?: string
   question?: UserQuestionRequest
   paused?: boolean
   workflowId?: string
@@ -77,6 +79,7 @@ export type BoardxProject = {
   edaProjectUuid: string
   workspacePath?: string
   drawingMode?: DrawingMode
+  joined?: boolean
   sessions: DesignSession[]
 }
 
@@ -88,10 +91,32 @@ export function readProjects(): BoardxProject[] {
   try {
     const value: unknown = JSON.parse(window.localStorage.getItem(projectsStorageKey) ?? '[]')
     if (!Array.isArray(value)) return []
-    return value.filter(isBoardxProject)
+    return value.filter(isBoardxProjectRecord).map((project) => ({
+      ...project,
+      sessions: project.sessions.map((session) => ({
+        ...session,
+        runs: session.runs.map((run) => {
+          if (run.mode !== 'single') return run
+          const activities = settleRunningActivities(run.activities)
+          const next = activities === run.activities ? run : { ...run, activities }
+          return next.status === 'running'
+            ? {
+                ...next,
+                status: 'interrupted',
+                result: next.result || '上次应用关闭时，前台任务被中断。',
+              }
+            : next
+        }),
+      })),
+    }))
   } catch {
     return []
   }
+}
+
+export function settleRunningActivities(activities?: ToolActivity[]): ToolActivity[] | undefined {
+  if (!activities?.some((activity) => activity.status === 'running')) return activities
+  return activities.map((activity) => activity.status === 'running' ? { ...activity, status: 'failed' } : activity)
 }
 
 export function readActiveProjectId(): string {
@@ -122,8 +147,16 @@ export function saveActiveSessionId(sessionId: string) {
   window.localStorage.setItem(activeSessionStorageKey, sessionId)
 }
 
+export function isProjectJoined(project: BoardxProject): boolean {
+  return project.joined !== false
+}
+
+export function hasBoundEdaProject(project: BoardxProject): boolean {
+  return Boolean(project.edaProjectUuid.trim())
+}
+
 export function createProject(name: string, edaProjectUuid: string, workspacePath: string): BoardxProject {
-  return { id: crypto.randomUUID(), name, edaProjectUuid, workspacePath, sessions: [] }
+  return { id: crypto.randomUUID(), name, edaProjectUuid, workspacePath, joined: true, sessions: [] }
 }
 
 export function createSession(title = '新会话'): DesignSession {
@@ -131,12 +164,13 @@ export function createSession(title = '新会话'): DesignSession {
   return { id: crypto.randomUUID(), title, createdAt: now, updatedAt: now, runs: [] }
 }
 
-function isBoardxProject(value: unknown): value is BoardxProject {
+export function isBoardxProjectRecord(value: unknown): value is BoardxProject {
   if (typeof value !== 'object' || value === null) return false
   const project = value as Partial<BoardxProject>
   return typeof project.id === 'string'
     && typeof project.name === 'string'
     && typeof project.edaProjectUuid === 'string'
     && (project.workspacePath === undefined || typeof project.workspacePath === 'string')
+    && (project.joined === undefined || typeof project.joined === 'boolean')
     && Array.isArray(project.sessions)
 }

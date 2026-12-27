@@ -40,6 +40,8 @@ Boardx 是基于 Tauri、React、Rust 和 Pi Runtime 的自主硬件设计工作
 
 `REQ-070` 的 `pcb_inspect.verifyPouredCopper` 已获得同一离线会话的完整实时回执：首读、导出、复读均完成，画布摘要相同，保存版和制造包复核两枚铜岛。见 `CHANGE-278`。
 
+`REQ-070` 已核验重铺后的固定实心覆铜路径：九段顶层线经同一铜岛连通，避空和独立 DRC 比对在保存重开后保持一致。原生试验入口仍待接入自动重铺和图元换 ID 的核对。见 `CHANGE-279`。
+
 内置 Agent 的基础系统提示按当前会话工具显示原理图多页 SDK 路径和 PCB 候选／副本实测路径；测试核对了真正发给模型的 system 消息。见 `CHANGE-242`。
 
 `REQ-048`、`REQ-065` 新增[内部 Agent 绘图质量实验](../docs/schematic-collaboration-requirements.md#75-内部-agent-绘图质量实验)：双通道 RC 在提示词迭代前后都通过双网表逐脚核对，复测使用 SDK 引脚对齐，原生区域渲染在实际会话工作。多原理图有后台电路落盘证据，完整协作验收继续按实测缺项推进。见 `CHANGE-271`。

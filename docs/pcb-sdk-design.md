@@ -307,6 +307,8 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 **覆铜实时回执：**在同一份隔离夹具的受控离线会话中，经正式工程定位和默认时限执行 `pcb_inspect {target, verifyPouredCopper:true}`，实时完成首读画布、Gerber 导出、复读画布三段，分别用时 4.534、4.993、6.067 秒。三次调用回读同一 EDA 会话 ID，两次完整画布 SHA-256 相同；保存版 `checked.poured` 为 **2/2**，刚导出的制造包确认两枚铜岛及各自的 0.2032 mm 描边。复核了实际 ZIP、快照及回执摘要，板文件与清单字节未变。之前在制造导出调用中观察到 35 秒超时，单独探测还在工程就绪和 PCB 激活阶段观察到超时；成功复跑不需要调整原时限，未确认统一根因。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-pour-live-tool-default.json`。
 
+**重铺后铜路径实机验收：**在该夹具的新隔离副本中，原生试验驱动按已登记候选 `ee2c8293561f758b6f023b7dc1262462ae23f6f81e03cf585ab12f528cf1c9f6` 写入九段 6 mil 顶层 GND 线，仅重铺、保存各一次。独立回读结合原生焊盘和走线邻接、保存记录及新 Gerber，核对 `C1.2 → 三段走线 → 左侧铜岛 → 六段走线 → C2.2`。从回读模型移除此覆铜时仍报开路。重铺重新分配两岛的 ID，轮廓和 **80.2 mil** 铜间避空不变。原生 DRC **44→42→42**，按图元 ID 比较新增 1、移除 3；右侧孤岛新增的 `No Connection` 是同一父覆铜、层、网络、轮廓与位置下的既有告警。按上述几何身份独立核对则新增 0、移除 2（左岛和 C2.2 的失连）。保存后关闭，在另一会话只读重开，板文件版本、画布物理摘要、邻接、两份新 Gerber 的铜岛和九段线、DRC 差异均一致。源夹具及用户会话未改动。证据索引 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-pour-rebuild-complete.json` 指向两份回执、两个 Gerber 包和 `independent-drc.json`。本次使用独立试验驱动；产品 `pcb_sdk_run {trial:true}` 尚未接入自动重铺或新旧铜岛身份对照。
+
 新铜接触开孔报告 `COPPER_NPTH_OVERLAP`，钻孔重叠或不足报告 `NPTH_DRILL_SPACING`。跨层同网走线终止于同一孔中心，仍报告 `CONNECTION_OPEN`；已经与开孔相交的旧铜不作为已证明的物理路径。按夹具 `hole2Hole≈0.300 mm` 复验，8.5 mil 边缘间距违规、17.5 mil 通过；8.5 mil 的原生试验在发写入前拒绝，副本字节未变。绕孔经两枚真正的镀通过孔连接 `C1.2 → U1.2 / GND`，保存重开后路径匹配，NPTH 对照仍为 **2/2**，DRC **42→42、零新增**。证据见本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/` 的 `sdk-npth-manufacturing.json`、`sdk-npth-explicit-spacing.json`、`sdk-npth-native-gap-rejected.json` 和 `sdk-npth-bypass-trial.json`。
 
 

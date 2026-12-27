@@ -5,8 +5,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { deflateRawSync } from 'node:zlib'
-import { confirmBottomSmdPads, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons } from './pcb-top-polygon.js'
-import type { FootprintTrack } from './pcb-saved-source.js'
+import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons } from './pcb-top-polygon.js'
+import type { FootprintFill, FootprintTrack } from './pcb-saved-source.js'
 
 function archive(files: Record<string, string>) {
   const local = [], directory = []
@@ -105,4 +105,14 @@ test('footprint copper requires a unique round stroke on the correct layer witho
   assert.throws(() => confirmFootprintTracks(evidence('', stroke.replace('17C,0.381', '17R,0.381X0.381')), [track]), /封装铜线/)
   assert.throws(() => confirmFootprintTracks(evidence('', stroke + draw), [track]), /封装铜线/)
   assert.throws(() => confirmFootprintTracks(evidence('', stroke, 'X1.5Y2.0\n'), [track]), /封装铜线/)
+})
+
+test('footprint fill proof requires a unique closed dark rectangle and excludes intersecting drills', () => {
+  const fill: FootprintFill = { ...paths[0]!, ownerId: 'c1', footprintUuid: 'library', layer: 2, net: 'GND', edgeWidthNm: 5080 }
+  const region = 'G36*\nG01X0Y0D02*\nG01X100000Y0D01*\nG01X100000Y100000D01*\nG01X0Y100000D01*\nG01X0Y0D01*\nG37*\n'
+  assert.deepEqual(confirmFootprintFills(evidence('', region), [fill]).fills, [fill])
+  for (const archive of [evidence(region, ''), evidence('', region + region), evidence('', region, 'X0.5Y0.5\n'),
+    evidence('', region.replace('G01X0Y0D01*', 'G01X0Y5D01*')), evidence('', '%LPC*%\n' + region)]) {
+    assert.throws(() => confirmFootprintFills(archive, [fill]))
+  }
 })

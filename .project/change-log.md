@@ -1885,3 +1885,11 @@
 - 依据：用户要求选取一种原生接口可读的实心填充，独立复核归属、变换、网络、制造数据、同网路径与跨网写前拦截。
 - 验证：C2 底层填充归属、`GND` 网络和 1.016 × 0.381 mm 矩形与保存版及 Gerber 一致；经 5 段线和 1 个镀通孔连通 C2.2 与 C1.2，独立核对 8 处铜接合、原生 GND 飞线 13→12、DRC 44→43 零新增。Gerber 铜距 88900 nm，原生包围盒下界 86360 nm，低于规则 152002 nm；试验驱动拒绝写入，副本及源工程字节不变，用户会话未改动。产品未覆盖形状拒绝回执 `edaWriteAttempted: false`；Runtime PCB 定向 36/36。
 - 操作者：OpenCode
+
+### 2026-12-28 | CHANGE-292
+
+- 对象：`REQ-070`、`pcb_inspect.verifyFootprintFills`、Python 投影、`pcb_sdk_run {trial:true}`。
+- 变化：接入保存版绑定的实心矩形填充、原生归属与轮廓、Gerber 实铜和钻孔核对、同网铜路径与原生 `Track / Fill Region/Teardrop` 写前检查。
+- 依据：用户要求将已独立实测的封装内嵌实心填充接入产品入口，并重跑正负候选。
+- 验证：实际接触跨网报 `COPPER_SHORT`，绕开填充的同网对照报 `CONNECTION_OPEN`。产品负例原生包围盒铜距 86360 nm、Gerber 铜距 88900 nm，低于 152002 nm，`trialWriteAttempted: false` 且副本字节不变。正例 `verified_on_copy`，路径经过 C2 填充、5 段线、1 枚镀通孔，保存重开一致；DRC 44→43、零新增。源工程与用户会话未改动。Runtime 全量 194/194（PCB 定向 51/51）、项目 Python 73/73、内置 PCB 42/42、TypeScript 类型检查通过。
+- 操作者：OpenCode

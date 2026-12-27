@@ -10,10 +10,10 @@ import { Value } from '@sinclair/typebox/value'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { invokeEasyedaCli, withEasyedaPcbFolder } from './easyeda-cli.js'
 import { edaDocumentTabStateScript } from './easyeda-document-state.js'
-import { compareSavedPcb, type PlacementIdentityTarget } from './pcb-saved-source.js'
+import { compareSavedPcb, rectangleBounds, type FootprintFill, type PlacementIdentityTarget } from './pcb-saved-source.js'
 import { inspectPcbSchematicParity } from './pcb-netlist-parity.js'
 import { inspectPcbConnection } from './pcb-connectivity.js'
-import { confirmPouredCopper, confirmSolidTopPolygons, exportPcbManufacturingArchive,
+import { confirmFootprintFills, confirmPouredCopper, confirmSolidTopPolygons, exportPcbManufacturingArchive,
   type PouredCopperEvidence, type TopPolygonEvidence } from './pcb-top-polygon.js'
 
 const targetSchema = Type.Object({ projectUuid: Type.String({ pattern: '\\S', maxLength: 128 }), pcbUuid: Type.String({ pattern: '\\S', maxLength: 128 }) }, { additionalProperties: false })
@@ -24,6 +24,7 @@ const schema = Type.Object({
   compareSaved: Type.Optional(Type.Boolean({ description: '对照当前活动画布和本地文件夹工程保存版；不可与 snapshotId 同传。' })),
   verifyTopPolygons: Type.Optional(Type.Boolean({ description: '从活动两层文件夹工程导出本地制造证据，核验无孔单层多边形焊盘。' })),
   verifyPouredCopper: Type.Optional(Type.Boolean({ description: '从活动两层文件夹工程核验实心覆铜岛的填充轮廓与圆形描边。' })),
+  verifyFootprintFills: Type.Optional(Type.Boolean({ description: '从活动两层文件夹工程核验封装内嵌实心矩形填充，供 Python 规划使用。' })),
   compareSchematic: Type.Optional(Type.Boolean({ description: '用绑定 PCB 的活动原理图实时网表核对指定 PCB 快照。' })),
   checkDrc: Type.Optional(Type.Boolean({ description: '在两次采集之间运行原生详细 DRC；仅用于活动 PCB。' })),
   compareDrcTo: Type.Optional(Type.String({ pattern: '^[a-f0-9]{64}$', description: '可选的、含有原生 DRC 的旧快照 ID。' })),
@@ -42,6 +43,7 @@ type NativeBoard = {
   nativeDrc?: Observation
   topPolygonEvidence?: TopPolygonEvidence
   pouredCopperEvidence?: PouredCopperEvidence
+  footprintFillEvidence?: { boardRevision: string; manifestRevision: string; exportDigest: string; fills: FootprintFill[] }
   limits: string[]
 }
 
@@ -56,6 +58,13 @@ const pouredCopperEvidenceSchema = Type.Object({ ...manufacturingRevisions,
   islands: Type.Array(Type.Object({ id: Type.String({ minLength: 1, maxLength: 128 }),
     edgeWidthNm: Type.Integer({ minimum: 1, maximum: 1_000_000_000 }) }, { additionalProperties: false }), { maxItems: 256 }),
 }, { additionalProperties: false })
+const fillId = Type.String({ minLength: 1, maxLength: 128 })
+const coordinateNm = Type.Integer({ minimum: -1_000_000_000, maximum: 1_000_000_000 })
+const footprintFillEvidenceSchema = Type.Object({ ...manufacturingRevisions, fills: Type.Array(Type.Object({
+  id: fillId, ownerId: fillId, footprintUuid: fillId, layer: Type.Union([Type.Literal(1), Type.Literal(2)]), net: fillId,
+  contourNm: Type.Array(Type.Tuple([coordinateNm, coordinateNm]), { minItems: 4, maxItems: 4 }),
+  edgeWidthNm: Type.Integer({ minimum: 0, maximum: 1_000_000_000 }),
+}, { additionalProperties: false }), { maxItems: 256 }) }, { additionalProperties: false })
 
 function inspectionScript(target: PcbInspectTarget, checkDrc: boolean, readComponentIdentity: boolean) {
   return `
@@ -203,7 +212,8 @@ function checkObservation(data: NativeBoard, target: PcbInspectTarget) {
         return isObservation(row) && (row.status !== 'observed' || Array.isArray(row.value))
        }) || ![data.stackup, data.netlist, data.rules].every(isObservation) || data.nativeDrc !== undefined && !isObservation(data.nativeDrc) ||
        data.topPolygonEvidence !== undefined && !Value.Check(topPolygonEvidenceSchema, data.topPolygonEvidence) ||
-       data.pouredCopperEvidence !== undefined && !Value.Check(pouredCopperEvidenceSchema, data.pouredCopperEvidence)) {
+        data.pouredCopperEvidence !== undefined && !Value.Check(pouredCopperEvidenceSchema, data.pouredCopperEvidence) ||
+        data.footprintFillEvidence !== undefined && !Value.Check(footprintFillEvidenceSchema, data.footprintFillEvidence)) {
     throw new Error('EDA 未返回可核对的目标 PCB 快照。')
   }
   return data
@@ -217,8 +227,62 @@ export function topPolygonTerminals(data: NativeBoard) {
     center: [pad.X, pad.Y], rotation: pad.Rotation, shape: pad.Pad }))
 }
 
+export async function verifyFootprintFillCanvas(target: PcbInspectTarget, fills: FootprintFill[], invoke = invokeEasyedaCli) {
+  const expected = fills.map(({ id, ownerId, footprintUuid, layer, net, contourNm, edgeWidthNm }) => ({
+    id, ownerId, footprintUuid, layer, net, contourNm, bounds: rectangleBounds(contourNm), edgeWidthNm,
+  }))
+  const matched = await invoke<boolean>(`
+const {target,expected}=${JSON.stringify({ target, expected })};
+async function guard(){const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(d?.uuid!==target.pcbUuid||d.parentProjectUuid!==target.projectUuid)throw Error('封装填充核验已失去活动目标。');}
+await guard();
+const page=await eda.pcb_Primitive.findPrimitives({types:['Fill'],layers:[1,2],limit:1000});
+if(page?.hasMore!==false || !Array.isArray(page.items))return false;
+const owned=page.items.filter(row=>row.componentId);
+if(owned.length!==expected.length || new Set(expected.map(row=>row.id)).size!==expected.length)return false;
+const selection=eda.pcb_SelectControl;
+const owners=new Map();
+const nm=v=>Math.sign(v)*Math.round(Math.abs(v)*25400);
+function sameContour(path,expected){
+  const ring=Array.isArray(path)&&path.length===1?path[0]:null;
+  if(!Array.isArray(ring)||ring.length!==11||ring[2]!=='L')return false;
+  const coordinates=[...ring.slice(0,2),...ring.slice(3)];
+  if(!coordinates.every(Number.isFinite))return false;
+  const points=Array.from({length:5},(_,i)=>[nm(coordinates[2*i]),nm(coordinates[2*i+1])]);
+  if(String(points.pop())!==String(points[0]))return false;
+  return expected.some((_,offset)=>[1,-1].some(step=>points.every((p,i)=>String(p)===String(expected[(offset+i*step+4)%4]))));
+}
+for(const fill of expected){
+  const hits=owned.filter(row=>row.primitiveId===fill.id);
+  const row=hits[0];
+  if(hits.length!==1 || row.type!=='Fill' || row.componentId!==fill.ownerId || row.layerId!==fill.layer || row.net!==fill.net || !fill.bounds)return false;
+  if(!owners.has(fill.ownerId)){
+    const part=await eda.pcb_PrimitiveComponent.get(fill.ownerId);
+    owners.set(fill.ownerId,part?.getState_PrimitiveId()===fill.ownerId ? part.getState_Footprint()?.uuid : null);
+  }
+  if(owners.get(fill.ownerId)!==fill.footprintUuid)return false;
+  const bounds=[row.bbox?.left,row.bbox?.bottom,row.bbox?.right,row.bbox?.top];
+  if(!bounds.every((v,i)=>Number.isFinite(v) && Math.abs(v*25400-fill.bounds[i]-(i<2?-1:1)*fill.edgeWidthNm/2)<=1))return false;
+  await guard();
+  const existing=await selection.getAllSelectedPrimitives_PrimitiveId();
+  if(!Array.isArray(existing)||existing.length)throw Error('封装填充轮廓核验需要活动画布没有选中的图元。');
+  try {
+    if(await selection.doSelectPrimitives(fill.id)!==true)return false;
+    const items=await selection.getSelectedPrimitives();
+    const item=items?.[0];
+    if(items?.length!==1 || item.globalIndex!==fill.id || item.pcbItemPrimitiveType!=='Polygon' || item.type!=='Fill Region' ||
+       item.layerId!==fill.layer || item.net!==fill.net || nm(item.strokeWidth)!==fill.edgeWidthNm ||
+       !sameContour(item.pathString,fill.contourNm))return false;
+  } finally {
+    await guard();
+    await selection.clearSelected();
+  }
+}
+await guard();return true;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 30_000 })
+  if (matched !== true) throw new Error('原生画布无法确认封装实心填充的归属、网络、图层或边界。')
+}
+
 async function inspectManufacturingEvidence(target: PcbInspectTarget, signal: AbortSignal | undefined, invoke: typeof invokeEasyedaCli,
-  withFolder: typeof withEasyedaPcbFolder, topPolygons: boolean, pouredCopper: boolean) {
+   withFolder: typeof withEasyedaPcbFolder, topPolygons: boolean, pouredCopper: boolean, footprintFills = false) {
   return withFolder(target, async path => {
     let data: NativeBoard | undefined
     let archive: Buffer | undefined
@@ -227,7 +291,7 @@ async function inspectManufacturingEvidence(target: PcbInspectTarget, signal: Ab
       const layers = data.stackup.status === 'observed' ? (data.stackup.value as { layers?: { kind: string; layerId: number }[] }).layers : undefined
       if (!Array.isArray(layers) || JSON.stringify(layers.filter(layer => layer.kind === 'copper').map(layer => layer.layerId)) !== '[1,2]' ||
           !['clean', 'unmarked'].includes(data.draftState)) throw new Error('制造几何核验要求活动两层文件夹 PCB，并且无已知未保存草稿。')
-      if (data.topPolygonEvidence || data.pouredCopperEvidence) throw new Error('活动画布不能自行提供制造核验证据。')
+      if (data.topPolygonEvidence || data.pouredCopperEvidence || data.footprintFillEvidence) throw new Error('活动画布不能自行提供制造核验证据。')
       archive = await exportPcbManufacturingArchive(target, invoke)
       if (JSON.stringify(data) !== JSON.stringify(await inspectEasyedaPcb(target, signal, invoke))) {
         throw new Error('活动 PCB 在制造导出期间发生变化。')
@@ -236,9 +300,22 @@ async function inspectManufacturingEvidence(target: PcbInspectTarget, signal: Ab
     }, signal, topPolygons, pouredCopper)
     if (!data || !archive || saved.parity !== 'matched') throw new Error('制造几何核验未取得一致的活动 PCB 与保存版。')
     const revisions = { boardRevision: saved.boardRevision, manifestRevision: saved.manifestRevision }
+    let footprintFillEvidence
+    if (footprintFills) {
+      if (saved.unsupportedFootprintCopper) throw new Error('存在无法核验的封装内嵌铜形。')
+      await verifyFootprintFillCanvas(target, saved.footprintFills ?? [], invoke)
+      const confirmed = await compareSavedPcb(path, target, async () => {
+        const current = await inspectEasyedaPcb(target, signal, invoke)
+        if (JSON.stringify(current) !== JSON.stringify(data)) throw new Error('封装填充核验期间画布发生变化。')
+        return current
+      }, signal)
+      if (confirmed.parity !== 'matched' || confirmed.sourceRevision !== saved.sourceRevision) throw new Error('封装填充核验期间保存版发生变化。')
+      footprintFillEvidence = { ...confirmFootprintFills(archive, saved.footprintFills ?? []), ...revisions }
+    }
     return checkObservation({ ...data,
       ...(topPolygons ? { topPolygonEvidence: { ...confirmSolidTopPolygons(archive, saved.topPolygonContours ?? []), ...revisions } } : {}),
       ...(pouredCopper ? { pouredCopperEvidence: { ...confirmPouredCopper(archive, saved.pouredContours ?? []), ...revisions } } : {}),
+      ...(footprintFillEvidence ? { footprintFillEvidence } : {}),
     }, target)
   })
 }
@@ -378,10 +455,11 @@ export function createPcbInspectTool(workspace: string, projectUuid: string, inv
         }
         signal?.throwIfAborted()
         const checkDrc = !!input.checkDrc || !!input.compareDrcTo
-        const verifyManufacturing = input.verifyTopPolygons || input.verifyPouredCopper
-        if (input.verifyTopPolygons && input.verifyPouredCopper) throw new Error('请分别核验实心多边形焊盘和覆铜。')
+        const requestedProofs = [input.verifyTopPolygons, input.verifyPouredCopper, input.verifyFootprintFills].filter(Boolean)
+        const verifyManufacturing = requestedProofs.length > 0
+        if (requestedProofs.length > 1) throw new Error('请分别核验实心多边形焊盘、覆铜和封装实心填充。')
         if (verifyManufacturing && (input.snapshotId || input.compareSaved || input.compareSchematic || checkDrc ||
-            input.verifyPouredCopper && input.connection)) {
+            (input.verifyPouredCopper || input.verifyFootprintFills) && input.connection)) {
           throw new Error('制造几何证据只能随新采集的活动 PCB 或单独的连通核对获取。')
         }
         if (input.connection) {
@@ -408,7 +486,8 @@ export function createPcbInspectTool(workspace: string, projectUuid: string, inv
         const cached = input.snapshotId !== undefined
         const baseline = input.compareDrcTo ? await readPcbObservation(workspace, input.target, input.compareDrcTo, signal) : undefined
         const data = input.snapshotId ? await readPcbObservation(workspace, input.target, input.snapshotId, signal)
-          : verifyManufacturing ? await inspectManufacturingEvidence(input.target, signal, invoke, withFolder, !!input.verifyTopPolygons, !!input.verifyPouredCopper)
+          : verifyManufacturing ? await inspectManufacturingEvidence(input.target, signal, invoke, withFolder,
+            !!input.verifyTopPolygons, !!input.verifyPouredCopper, !!input.verifyFootprintFills)
             : await inspectEasyedaPcb(input.target, signal, invoke, checkDrc)
         const snapshotId = input.snapshotId ?? await storeSnapshot(workspace, data, signal)
         const summarize = (r: Observation) => r.status === 'observed' && Array.isArray(r.value) ? { status: r.status, count: r.value.length }
@@ -418,7 +497,7 @@ export function createPcbInspectTool(workspace: string, projectUuid: string, inv
           counts: Object.fromEntries(inventories.map(kind => [kind, summarize(data.objects[kind])])),
           stackup: data.stackup.status, netlist: data.netlist.status, rules: data.rules.status, limits: data.limits,
           nativeDrc: summarizeDrc(data, baseline, input.compareDrcTo), topPolygonEvidence: data.topPolygonEvidence,
-          pouredCopperEvidence: data.pouredCopperEvidence, readyForWrite: false })
+          pouredCopperEvidence: data.pouredCopperEvidence, footprintFillEvidence: data.footprintFillEvidence, readyForWrite: false })
       } catch (error) {
         signal?.throwIfAborted()
         return respond({ error: error instanceof Error ? error.message : String(error) }, true)

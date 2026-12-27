@@ -406,6 +406,22 @@ class ThroughViaTests(unittest.TestCase):
 
 
 class PouredCopperTests(unittest.TestCase):
+    def test_verified_footprint_fill_projects_the_gerber_region_without_native_bbox_stroke(self):
+        data = native_fixture()
+        owner = data['objects']['components']['value'][0]['PrimitiveId']
+        region = [[1000, 2000], [1000, 6000], [9000, 6000], [9000, 2000]]
+        entry = {'id': owner + 'fill', 'ownerId': owner, 'footprintUuid': 'template', 'layer': 2, 'net': 'VDD',
+                 'contourNm': region, 'edgeWidthNm': 5080}
+        proof = {key: 'a' * 64 for key in ('boardRevision', 'manifestRevision', 'exportDigest')}
+        data['footprintFillEvidence'] = {**proof, 'fills': [entry]}
+        projected = project_observation(data)
+        fill, = projected.poured_copper
+        self.assertTrue(projected.parts[0].locked)
+        self.assertEqual((fill.id, fill.layer, fill.net, fill.region.edge_width), (entry['id'], 'Bottom', 'VDD', 0))
+        self.assertEqual(fill.region.outer.vertices, tuple(point(*p) for p in region))
+        entry['contourNm'] = [region[i] for i in (0, 2, 1, 3)]
+        self.assertFalse(project_observation(data).poured_copper)
+
     def test_fixed_pour_proves_same_net_contact_but_excludes_the_void(self):
         base = fixture()
         island = PouredCopper('poured', 'Top', 'VDD', PolygonRegion(rectangle(8, 8, 16, 16),

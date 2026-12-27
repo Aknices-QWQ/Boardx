@@ -6,7 +6,7 @@ import { inflateRawSync } from 'node:zlib'
 import { digest } from './design-store.js'
 import { invokeEasyedaCli } from './easyeda-cli.js'
 import type { PcbInspectTarget } from './pcb-inspect.js'
-import type { BottomSmdPad, FootprintTrack, NonPlatedSlot, PouredContour } from './pcb-saved-source.js'
+import type { BottomSmdPad, FootprintFill, FootprintTrack, NonPlatedSlot, PouredContour } from './pcb-saved-source.js'
 
 const maxArchive = 2 * 1024 * 1024
 // A flash origin and its macro vertices are each quantized on the 10 nm export grid.
@@ -134,6 +134,8 @@ function copperEvidence(source: string) {
   const flashes: Point[][] = [], bounds: Box[] = []
   const smdFlashes: { centerNm: Point; sizeNm: Point; shape: 'R' | 'O' }[] = []
   const tracks: { pointsNm: Point[]; widthNm: number }[] = []
+  const regions: Point[][] = []
+  let region: Point[] | undefined
   let selected: Aperture | undefined
   let format = false, metric = false, last: Point | undefined
   const lines = source.trim().split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('G04'))
@@ -142,6 +144,20 @@ function copperEvidence(source: string) {
     if (line === '%FSLAX45Y45*%' && !format) { format = true; continue }
     if (line === '%MOMM*%' && format && !metric) { metric = true; continue }
     if (!metric) throw new Error('制造铜层单位或精度不受支持。')
+    if (region) {
+      if (line === 'G37*' && region.length >= 4 && String(region.pop()) === String(region[0])) {
+        regions.push(region)
+        bounds.push(box(region, exportToleranceNm))
+        region = undefined
+        last = undefined
+        continue
+      }
+      const point = /^G01X(-?\d{1,9})Y(-?\d{1,9})D0([12])\*$/.exec(line)
+      if (!point || region.length > 256 || (point[3] === '2') !== !region.length) throw new Error('制造铜层实心区域无法核验。')
+      region.push([Number(point[1]) * 10, Number(point[2]) * 10])
+      continue
+    }
+    if (line === 'G36*') { region = []; continue }
     if (line === 'G75*' || line === '%LPD*%') continue
     const macro = /^%AM(PolygonMacro\d+)\*4,1,(\d+),([^*]+)\*%$/.exec(line)
     if (macro) {
@@ -184,8 +200,27 @@ function copperEvidence(source: string) {
     }
     last = point
   }
-  if (!metric) throw new Error('制造铜层单位或精度不受支持。')
-  return { flashes, bounds, smdFlashes, tracks }
+  if (!metric || region) throw new Error('制造铜层单位、精度或区域结束标记不受支持。')
+  return { flashes, bounds, smdFlashes, tracks, regions }
+}
+
+export function confirmFootprintFills(archive: Buffer, fills: FootprintFill[]) {
+  const layers = unzipEvidence(archive)
+  const drills = [...drillBounds(layers[2]!, 'PLATED'), ...drillBounds(layers[3]!, 'NON_PLATED')]
+  for (const layer of [1, 2]) {
+    const expected = fills.filter(fill => fill.layer === layer)
+    if (!expected.length) continue
+    const { regions } = copperEvidence(layers[layer - 1]!)
+    const used = new Set<number>()
+    for (const { id, contourNm } of expected) {
+      const hits = regions.flatMap((ring, i) => sameContour(contourNm, ring) ? [i] : [])
+      if (hits.length !== 1 || used.has(hits[0]!) || drills.some(drill => touches(box(contourNm, exportToleranceNm), drill))) {
+        throw new Error(`制造包无法核验封装实心填充：${id}。`)
+      }
+      used.add(hits[0]!)
+    }
+  }
+  return { exportDigest: digest(archive), fills }
 }
 
 export function confirmFootprintTracks(archive: Buffer, tracks: FootprintTrack[]) {

@@ -16,6 +16,7 @@ export type BottomOvalPad = BottomRectPad & { kind: 'oval' }
 export type BottomSmdPad = BottomRectPad | BottomOvalPad
 export type FootprintTrack = { id: string; ownerId: string; footprintUuid: string; localId: string;
   layer: 1 | 2; net: string; widthNm: number; pointsNm: [number[], number[]] }
+export type FootprintFill = Omit<PouredContour, 'layer'> & { footprintUuid: string; layer: 1 | 2 }
 type SlotRecord = Omit<NonPlatedSlot, 'id'> & { number: string; landNm: number; locked: boolean }
 const observedKeys = ['components', 'pads', 'lines', 'polylines', 'vias', 'throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'] as const
 const optionalGeometry = new Set<string>(['throughPads', 'platedSlots', 'nonPlatedHoles', 'poured'])
@@ -158,6 +159,13 @@ function polygonContour(path: unknown, place: (x: number, y: number) => number[]
   return JSON.stringify(ring) < JSON.stringify(reverse) ? ring : reverse
 }
 
+export function rectangleBounds(points: number[][]) {
+  if (points.length !== 4 || points.some((p, i) => p.filter((v, j) => v === points[(i + 1) % 4]![j]).length !== 1)) return
+  const xs = points.map(p => p[0]!), ys = points.map(p => p[1]!)
+  if (new Set(xs).size !== 2 || new Set(ys).size !== 2 || new Set(points.map(String)).size !== 4) return
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+}
+
 function polygonThroughPad(path: unknown, drill: unknown, x: unknown, y: unknown, place: (x: number, y: number) => number[]) {
   const ring = polygonContour(path, place)
   const hole = nm(drill)
@@ -243,6 +251,8 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   const componentRows = new Map<string, Row>()
   const footprints = new Map<string, Map<string, unknown>>()
   const footprintLines = new Map<string, Map<string, unknown>>()
+  const footprintFillRows = new Map<string, Map<string, unknown>>()
+  const footprintFills: FootprintFill[] = []
   const footprintsWithUnsupportedCopper = new Set<string>()
   const embeddedTracks: FootprintTrack[] = []
   const padLinks: { id: string; owner: string; number: string; pin: string; emptyRecord: boolean }[] = []
@@ -287,7 +297,14 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
         put(lines, header.id, line)
         footprintLines.set(footprintUuid, lines)
       }
-    } else if (footprintUuid && ['FILL', 'POLY', 'ARC', 'REGION', 'POUR', 'VIA'].includes(text(header.type))) {
+    } else if (footprintUuid && header.type === 'FILL') {
+      const fill = body()
+      if (fill.layerId === 1 || fill.layerId === 2) {
+        const entries = footprintFillRows.get(footprintUuid) ?? new Map<string, unknown>()
+        put(entries, header.id, fill)
+        footprintFillRows.set(footprintUuid, entries)
+      }
+    } else if (footprintUuid && ['POLY', 'ARC', 'REGION', 'POUR', 'VIA'].includes(text(header.type))) {
       const { layerId } = body()
       if (layerId === 1 || layerId === 2 || header.type === 'VIA') footprintsWithUnsupportedCopper.add(footprintUuid)
     } else if (inBoard) {
@@ -370,6 +387,28 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     const footprint = footprints.get(footprintId)
     if (!footprint) continue
     const rotation = angle(component.angle)
+    const mirror = component.layerId === 2 ? -1 : 1
+    for (const [localId, value] of footprintFillRows.get(footprintId) ?? []) {
+      const fill = record(value)
+      const id = owner + localId
+      if ((component.layerId !== 1 && component.layerId !== 2) || rotation % 90_000_000 ||
+          fill.fillStyle !== 'SOLID' || typeof fill.netName !== 'string' || !fill.netName ||
+          fill.isBridgingCopper !== false || !Array.isArray(fill.networkList) || fill.networkList.length ||
+          !Array.isArray(fill.refs) || fill.refs.some(ref => ref !== null) ||
+          !Array.isArray(fill.path) || fill.path.length !== 1 || typeof fill.width !== 'number' || fill.width < 0) {
+        footprintsWithUnsupportedCopper.add(footprintId)
+        continue
+      }
+      const place = placeContour(component, rotation)
+      const contourNm = polygonContour(fill.path[0], (x, y) => place(x, mirror * y))
+      if (!contourNm || !rectangleBounds(contourNm)) {
+        footprintsWithUnsupportedCopper.add(footprintId)
+        continue
+      }
+      const layer = (mirror === 1 ? fill.layerId : 3 - (fill.layerId as number)) as 1 | 2
+      footprintFills.push({ id, ownerId: owner, footprintUuid: footprintId, layer, net: fill.netName,
+        contourNm, edgeWidthNm: nm(fill.width) })
+    }
     for (const [localId, value] of footprintLines.get(footprintId) ?? []) {
       const line = record(value)
       if ((component.layerId !== 1 && component.layerId !== 2) || rotation % 90_000_000 ||
@@ -457,6 +496,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   }
   return { saved: board, unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints,
     bottomRectPads, bottomOvalPads, embeddedTracks: embeddedTracks.sort((a, b) => a.id.localeCompare(b.id)),
+    footprintFills: footprintFills.sort((a, b) => a.id.localeCompare(b.id)),
     unsupportedFootprintCopper: [...componentFootprints.values()].some(id => typeof id === 'string' && footprintsWithUnsupportedCopper.has(id)) }
 }
 
@@ -554,7 +594,7 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   checkTopPolygons = false, checkPouredCopper = false, placement?: PlacementIdentityTarget) {
   const { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, saved,
     unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints,
-    bottomRectPads, bottomOvalPads, embeddedTracks, unsupportedFootprintCopper } =
+    bottomRectPads, bottomOvalPads, embeddedTracks, footprintFills, unsupportedFootprintCopper } =
     await readSavedPcbBaseline(projectPath, target, capture, checkTopPolygons, signal)
   const live = record(observation)
   const identity = record(live.target)
@@ -727,6 +767,7 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
     ...(bottomRectPads.length ? { bottomRectPads: checkedBottomRects } : {}),
     ...(bottomOvalPads.length ? { bottomOvalPads: checkedBottomOvals } : {}),
     ...(embeddedTracks.length ? { embeddedTracks: checkedTracks } : {}),
+    ...(footprintFills.length ? { footprintFills } : {}),
     ...(unsupportedFootprintCopper ? { unsupportedFootprintCopper: true } : {}),
     ...(placementIdentity ? { placementIdentity } : {}),
     ...(checkTopPolygons ? { topPolygonContours } : {}),

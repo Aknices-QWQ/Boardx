@@ -388,6 +388,16 @@ test('checks a flipped footprint track against the instance footprint, layer, ne
   Object.assign(owner, { Footprint: { uuid: 'library' } })
   await writeFile(pcbPath, saved.replace(local, `${local}|\r\n${line('FILL', { layerId: 1 }, 'fill')}`))
   assert.equal((await compare()).unsupportedFootprintCopper, true)
+  const fill = { layerId: 1, netName: 'GND', fillStyle: 'SOLID', width: 0.2, isBridgingCopper: false, networkList: [], refs: [null],
+    path: [[20, -55, 'L', 35, -55, 35, -15, 20, -15, 20, -55]] }
+  await writeFile(pcbPath, saved.replace(local, `${local}|\r\n${line('FILL', fill, 'fill')}`))
+  const fixed = await compare()
+  assert.equal(fixed.parity, 'matched')
+  assert.equal(fixed.unsupportedFootprintCopper, undefined)
+  assert.deepEqual(fixed.footprintFills, [{ id: 'c1fill', ownerId: 'c1', footprintUuid: 'library', layer: 2, net: 'GND', edgeWidthNm: 5080,
+    contourNm: [[20_701_000, -3_048_000], [20_701_000, -2_667_000], [21_717_000, -2_667_000], [21_717_000, -3_048_000]] }])
+  await writeFile(pcbPath, saved.replace(local, `${local}|\r\n${line('FILL', { ...fill, isBridgingCopper: true }, 'fill')}`))
+  assert.equal((await compare()).unsupportedFootprintCopper, true)
 })
 
 test('rejects concurrent board or manifest changes and a file with the wrong PCB identity', async t => {

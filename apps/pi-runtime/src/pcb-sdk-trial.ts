@@ -11,9 +11,9 @@ import { Type } from '@sinclair/typebox'
 import { Value } from '@sinclair/typebox/value'
 import { invokeEasyedaCli, withOfflinePcbTrial } from './easyeda-cli.js'
 import { inspectPcbConnection, rectangularPour } from './pcb-connectivity.js'
-import { inspectEasyedaPcb, readPcbObservation, summarizeDrc, topPolygonTerminals, type PcbInspectTarget } from './pcb-inspect.js'
-import { compareSavedPcb, matchRepouredContours, type BottomSmdPad, type FootprintTrack, type NonPlatedSlot, type PouredContour } from './pcb-saved-source.js'
-import { confirmBottomSmdPads, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
+import { inspectEasyedaPcb, readPcbObservation, summarizeDrc, topPolygonTerminals, verifyFootprintFillCanvas, type PcbInspectTarget } from './pcb-inspect.js'
+import { compareSavedPcb, matchRepouredContours, rectangleBounds, type BottomSmdPad, type FootprintFill, type FootprintTrack, type NonPlatedSlot, type PouredContour } from './pcb-saved-source.js'
+import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
 import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
 
@@ -262,7 +262,7 @@ function segmentRectDistance(a: number[], b: number[], center: number[], size: n
   return Math.min(endDistance(a), endDistance(b), ...[low[0]!, high[0]!].flatMap(x => [low[1]!, high[1]!].map(y => cornerDistance(x, y))))
 }
 
-async function readDefaultCopperClearance(target: PcbInspectTarget, nets: string[], layer: 1 | 2, copper: 'SMD Pad' | 'Track') {
+async function readDefaultCopperClearance(target: PcbInspectTarget, nets: string[], layer: 1 | 2, copper: 'SMD Pad' | 'Track' | 'Fill Region/Teardrop') {
   return invokeEasyedaCli<{ rule: string; clearanceNm: number }>(`
 const {target,nets,layer,copper}=${JSON.stringify({ target, nets: [...new Set(nets.filter(Boolean))], layer, copper })};
 async function guard(){const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(d?.uuid!==target.pcbUuid||d.parentProjectUuid!==target.projectUuid)throw Error('试验 PCB 已失去活动目标。');}
@@ -324,6 +324,30 @@ async function checkFootprintTrackClearance(target: PcbInspectTarget, operations
       if (gap <= constraint.clearanceNm + 1) {
         throw new Error(`走线与跨网封装铜线间距不足：${op.net} / ${track.net}，${track.id}，${Math.floor(gap)} nm，规则要求 ${constraint.clearanceNm} nm（${constraint.rule}）。`)
       }
+    }
+    constraints.push({ layer, ...constraint })
+  }
+  return constraints
+}
+
+async function checkFootprintFillClearance(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, fills: FootprintFill[]) {
+  const additions = operations.filter(op => op.type === 'drawTrace')
+  const constraints = []
+  for (const layer of [1, 2] as const) {
+    const added = additions.filter(op => op.layer === (layer === 1 ? 'Top' : 'Bottom'))
+    const foreign = fills.filter(fill => fill.layer === layer && added.some(op => op.net !== fill.net))
+    if (!foreign.length) continue
+    const constraint = await readDefaultCopperClearance(target, [...added.map(op => op.net), ...foreign.map(fill => fill.net)], layer, 'Fill Region/Teardrop')
+    for (const op of added) for (const fill of foreign) {
+      if (op.net === fill.net) continue
+      const bounds = rectangleBounds(fill.contourNm)
+      if (!bounds) throw new Error(`封装填充 ${fill.id} 不是已核验矩形。`)
+      const center = [(bounds[0]! + bounds[2]!) / 2, (bounds[1]! + bounds[3]!) / 2]
+      const size = [bounds[2]! - bounds[0]!, bounds[3]! - bounds[1]!]
+      const gap = Math.min(...op.pointsNm.slice(1).map((end, i) => segmentRectDistance(op.pointsNm[i]!, end, center, size))) - op.widthNm / 2
+      const nativeSize = size.map(value => value + fill.edgeWidthNm)
+      const nativeGap = Math.min(...op.pointsNm.slice(1).map((end, i) => segmentRectDistance(op.pointsNm[i]!, end, center, nativeSize))) - op.widthNm / 2
+      if (nativeGap <= constraint.clearanceNm + 1) throw new Error(`走线与跨网封装填充间距不足：${op.net} / ${fill.net}，${fill.id}，原生包围盒 ${Math.floor(nativeGap)} nm，Gerber 铜距 ${Math.floor(gap)} nm，规则要求 ${constraint.clearanceNm} nm（${constraint.rule}）。`)
     }
     constraints.push({ layer, ...constraint })
   }
@@ -461,13 +485,15 @@ async function verifyPouredArtwork(target: PcbInspectTarget, observation: Observ
   return result
 }
 
-async function verifyFixedArtwork(target: PcbInspectTarget, observation: Observation, slots: NonPlatedSlot[], pads: BottomSmdPad[], tracks: FootprintTrack[], signal?: AbortSignal) {
+async function verifyFixedArtwork(target: PcbInspectTarget, observation: Observation, slots: NonPlatedSlot[], pads: BottomSmdPad[], tracks: FootprintTrack[], fills: FootprintFill[], signal?: AbortSignal) {
   signal?.throwIfAborted()
-  if (!slots.length && !pads.length && !tracks.length) return {}
+  if (!slots.length && !pads.length && !tracks.length && !fills.length) return {}
   const archive = await exportPcbManufacturingArchive(target)
   const slotArtwork = slots.length ? confirmNonPlatedSlots(archive, slots) : undefined
   const bottomArtwork = pads.length ? confirmBottomSmdPads(archive, pads) : undefined
   const footprintArtwork = tracks.length ? confirmFootprintTracks(archive, tracks) : undefined
+  const footprintFillArtwork = fills.length ? confirmFootprintFills(archive, fills) : undefined
+  if (footprintFillArtwork) await verifyFootprintFillCanvas(target, fills)
   if (footprintArtwork) {
     const owners = [...new Map(tracks.map(track => [track.ownerId, track.footprintUuid]))]
     const matched = await invokeEasyedaCli<boolean>(`
@@ -485,7 +511,7 @@ return true;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, 
   if (unchangedObjects(await inspectEasyedaPcb(target, signal)) !== unchangedObjects(observation)) {
     throw new Error('试验 PCB 在固定铜形及非镀槽孔制造导出期间发生变化。')
   }
-  return { slotArtwork, bottomArtwork, footprintArtwork }
+  return { slotArtwork, bottomArtwork, footprintArtwork, footprintFillArtwork }
 }
 
 export async function runPcbSdkTrial(workspace: string, sourcePath: string, target: PcbInspectTarget, planId: string, signal?: AbortSignal) {
@@ -522,10 +548,27 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
   const slots = baseline.nonPlatedSlots ?? []
   const bottomPads = [...baseline.bottomRectPads ?? [], ...baseline.bottomOvalPads ?? []]
   const embeddedTracks = baseline.embeddedTracks ?? []
+  const footprintFills = baseline.footprintFills ?? []
   if (baseline.unsupportedFootprintCopper) throw new Error('试验无法核验封装中的其他内嵌铜形。')
-  if (embeddedTracks.length && patch.operations.some(op => op.type === 'move' ||
-      op.type === 'placeThroughVia' && embeddedTracks.some(track => op.net !== track.net))) {
-    throw new Error('封装铜线试验只允许新增走线及与全部封装铜线同网的通孔。')
+  const fillEvidence = observed.footprintFillEvidence
+  if ((footprintFills.length || fillEvidence?.fills.length) && (!fillEvidence || fillEvidence.boardRevision !== baseline.boardRevision ||
+      fillEvidence.manifestRevision !== baseline.manifestRevision || JSON.stringify(fillEvidence.fills) !== JSON.stringify(footprintFills))) {
+    throw new Error('封装填充缺少当前保存版的制造证据，请用 pcb_inspect.verifyFootprintFills 重新采集并规划。')
+  }
+  if ((embeddedTracks.length || footprintFills.length) && patch.operations.some(op => op.type === 'move' ||
+      op.type === 'placeThroughVia' && [...embeddedTracks, ...footprintFills].some(copper => op.net !== copper.net))) {
+    throw new Error('封装铜形试验只允许新增走线及与全部已核验封装铜形同网的通孔。')
+  }
+  if (footprintFills.length && patch.operations.some(op => op.type === 'drawTrace' &&
+      op.pointsNm.slice(1).some(([x, y], i) => x !== op.pointsNm[i]![0] && y !== op.pointsNm[i]![1]))) {
+    throw new Error('封装矩形填充试验仅核验水平和垂直走线。')
+  }
+  for (const via of vias) for (const fill of footprintFills) {
+    const [left, bottom, right, top] = rectangleBounds(fill.contourNm)!
+    const [x, y] = via.atNm
+    if (Math.hypot(Math.max(left! - x, x - right!, 0), Math.max(bottom! - y, y - top!, 0)) <= via.drillNm / 2 + 20) {
+      throw new Error(`新增镀通孔钻孔会与封装填充 ${fill.id} 相交。`)
+    }
   }
   if (patch.operations.some(op => op.type === 'move' && slots.some(slot => slot.ownerId === op.partId))) {
     throw new Error('试验不能移动包含固定非镀槽孔的器件。')
@@ -553,7 +596,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
     if (copied.manifestRevision !== baseline.manifestRevision || copied.boardRevision !== baseline.boardRevision) {
       throw new Error('复制前后源工程的保存版本不同，不运行试验。')
     }
-    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, pours, slots, bottomPads, embeddedTracks,
+    const checked = await checkTrial(dest, trialTarget, observed, patch, vias, pours, slots, bottomPads, embeddedTracks, footprintFills,
       () => { trialWriteAttempted = true }, signal)
     await assertSourceUnchanged()
     const evidence = { planId, candidateId: candidate.candidateId, sourceTarget: target, trialTarget, trialManifest: dest,
@@ -574,7 +617,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
 
 async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed: Observation, patch: typeof patchSchema.static,
    vias: ThroughVia[], pours: PouredContour[], slots: NonPlatedSlot[], bottomPads: BottomSmdPad[],
-   embeddedTracks: FootprintTrack[], onWrite: () => void, signal?: AbortSignal) {
+   embeddedTracks: FootprintTrack[], footprintFills: FootprintFill[], onWrite: () => void, signal?: AbortSignal) {
   signal?.throwIfAborted()
   const topPolygons = topPolygonTerminals(observed)
   const checked = await withOfflinePcbTrial(dest, trialTarget, async () => {
@@ -584,8 +627,9 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     if (!baselineDrc || baselineDrc.status === 'unknown') throw new Error('试验副本未取得完整原生 DRC 基线。')
     const trackConstraints = await readTrackConstraints(trialTarget, patch.operations)
     const viaConstraints = vias.length ? await readViaConstraints(trialTarget, vias) : undefined
-    const fixedArtwork = await verifyFixedArtwork(trialTarget, before, slots, bottomPads, embeddedTracks, signal)
+    const fixedArtwork = await verifyFixedArtwork(trialTarget, before, slots, bottomPads, embeddedTracks, footprintFills, signal)
     const footprintTrackClearance = embeddedTracks.length ? await checkFootprintTrackClearance(trialTarget, patch.operations, embeddedTracks) : undefined
+    const footprintFillClearance = footprintFills.length ? await checkFootprintFillClearance(trialTarget, patch.operations, footprintFills) : undefined
     const bottomPadClearance = await checkBottomPadClearance(trialTarget, patch.operations, bottomPads)
     if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm, new Set(topPolygons.map(pad => pad.id)), slots)
     signal?.throwIfAborted()
@@ -599,7 +643,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     try {
       if (applied.readbackError) throw new Error(applied.readbackError)
       if (pours.length && !repoured) throw new Error('未确认原生重铺结果。')
-      staged = await checkStagedTrial(trialTarget, before, applied, patch, topPolygons, pours, signal)
+      staged = await checkStagedTrial(trialTarget, before, applied, patch, topPolygons, pours, footprintFills, bottomPads, signal)
       signal?.throwIfAborted()
     } catch (error) {
       // The mutation returned; no subsequent native write has been sent.
@@ -640,18 +684,19 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     if (saved.unsupportedFootprintCopper || JSON.stringify(saved.embeddedTracks ?? []) !== JSON.stringify(embeddedTracks)) {
       throw new Error('保存后的封装铜形或归属与基线不同。')
     }
+    if (JSON.stringify(saved.footprintFills ?? []) !== JSON.stringify(footprintFills)) throw new Error('保存后的封装填充或归属与基线不同。')
     return { applied, saved, groupId, ...staged, committedCanvas, drc: committedDrc, trackConstraints, viaConstraints,
-      ...fixedArtwork, bottomPadClearance, footprintTrackClearance }
+      ...fixedArtwork, bottomPadClearance, footprintTrackClearance, footprintFillClearance }
   })
   signal?.throwIfAborted()
   const reopened = await withOfflinePcbTrial(dest, trialTarget, async () => {
-    const checkDrc = !!(checked.repour || slots.length || bottomPads.length || embeddedTracks.length)
+    const checkDrc = !!(checked.repour || slots.length || bottomPads.length || embeddedTracks.length || footprintFills.length)
     const canvas = await inspectEasyedaPcb(trialTarget, signal, undefined, checkDrc)
     if (unchangedObjects(canvas) !== unchangedObjects(checked.observation)) throw new Error('试验副本重开后原生状态不同。')
     const saved = await compareSavedPcb(dest, trialTarget, async () => canvas, signal)
     if (saved.parity !== 'matched' || saved.sourceRevision !== checked.saved.sourceRevision) throw new Error('试验副本重开后保存版本不同。')
     const artwork = checked.repour ? await verifyPouredArtwork(trialTarget, canvas, checked.repour.contours, signal) : undefined
-    const fixedArtwork = await verifyFixedArtwork(trialTarget, canvas, slots, bottomPads, embeddedTracks, signal)
+    const fixedArtwork = await verifyFixedArtwork(trialTarget, canvas, slots, bottomPads, embeddedTracks, footprintFills, signal)
     if (checkDrc) {
       const replayDrc = summarizeDrc(canvas, checked.committedCanvas)
       if (!replayDrc || !('removedCount' in replayDrc) || replayDrc.difference !== 'no_new_violations' || replayDrc.removedCount !== 0) {
@@ -659,7 +704,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
       }
     }
     for (const { endpoints, proof } of checked.connections) {
-      const repeated = await inspectPcbConnection(trialTarget, endpoints, signal, undefined, topPolygons, checked.repour?.contours)
+      const repeated = await inspectPcbConnection(trialTarget, endpoints, signal, undefined, topPolygons, checked.repour?.contours, footprintFills, bottomPads)
       if (repeated.status !== 'connected' || JSON.stringify(repeated.path) !== JSON.stringify(proof.path)) {
         throw new Error('试验副本重开后未能重现铜路径。')
       }
@@ -681,12 +726,15 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     ...(bottomPadArtwork ? { bottomPadClearance: checked.bottomPadClearance } : {}),
     ...(checked.footprintArtwork ? { footprintTrackArtwork: { before: checked.footprintArtwork, reopened: reopened.footprintArtwork },
       footprintTrackClearance: checked.footprintTrackClearance } : {}),
+    ...(checked.footprintFillArtwork ? { footprintFillArtwork: { before: checked.footprintFillArtwork, reopened: reopened.footprintFillArtwork },
+      footprintFillClearance: checked.footprintFillClearance } : {}),
     nativeCommandGroup: { groupId: checked.groupId, status: 'committed' }, trackConstraints: checked.trackConstraints,
     viaConstraints: checked.viaConstraints }
 }
 
 async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observation, applied: Awaited<ReturnType<typeof trialWrite>>,
-  patch: typeof patchSchema.static, topPolygons: ReturnType<typeof topPolygonTerminals>, pours: PouredContour[], signal?: AbortSignal) {
+  patch: typeof patchSchema.static, topPolygons: ReturnType<typeof topPolygonTerminals>, pours: PouredContour[],
+  footprintFills: FootprintFill[], bottomPads: BottomSmdPad[], signal?: AbortSignal) {
   const after = await inspectEasyedaPcb(trialTarget, signal, undefined, true)
   for (const kind of ['polylines', 'arcs', 'regions', 'fills', 'pours', 'poured'] as const) {
     if (kind === 'poured' && pours.length) continue
@@ -755,7 +803,7 @@ async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observati
   for (const [left, right] of patch.requiredConnections) {
     const a = endpoints.get(left), b = endpoints.get(right)
     if (!a || !b) throw new Error('试验连通端点不能在实际焊盘中唯一定位。')
-    const proof = await inspectPcbConnection(trialTarget, [a, b], signal, undefined, topPolygons, repour?.contours)
+    const proof = await inspectPcbConnection(trialTarget, [a, b], signal, undefined, topPolygons, repour?.contours, footprintFills, bottomPads)
     if (proof.status !== 'connected') {
       throw new Error(`试验副本未取得实际铜线连通证据：${JSON.stringify({ endpoints: [a, b], status: proof.status, reasons: proof.reasons })}。`)
     }

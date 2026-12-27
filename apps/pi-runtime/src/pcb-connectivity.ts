@@ -4,27 +4,25 @@
 
 import { invokeEasyedaCli } from './easyeda-cli.js'
 import type { PcbInspectTarget } from './pcb-inspect.js'
-import type { PouredContour } from './pcb-saved-source.js'
+import { rectangleBounds, type BottomSmdPad, type FootprintFill, type PouredContour } from './pcb-saved-source.js'
 
 type Connection = { partId: string; padNumber: string }
 type Terminal = { id: string; net: string; layer: number; foundLines: string[]; drillDiameter?: number;
   slot?: { width: number; length: number; rotation: number; offset: number[] } }
-type Copper = { id: string; kind: 'line' | 'pouredCopper'; layer: number } | { id: string; kind: 'throughVia' | 'throughPad' }
+type Copper = { id: string; kind: 'line' | 'pouredCopper' | 'footprintFill'; layer: number } | { id: string; kind: 'throughVia' | 'throughPad' }
 type Node = Copper & { neighbors: string[] }
 type Capture = { terminals: [Terminal, Terminal]; nodes: Node[]; reasons: string[] }
 
 export function rectangularPour(contour: PouredContour) {
-  const points = contour.contourNm
-  if (points.length !== 4 || points.some((p, i) => p.filter((v, j) => v === points[(i + 1) % 4]![j]).length !== 1)) return
-  const xs = points.map(p => p[0]!), ys = points.map(p => p[1]!)
-  if (new Set(xs).size !== 2 || new Set(ys).size !== 2 || new Set(points.map(String)).size !== 4) return
+  const bounds = rectangleBounds(contour.contourNm)
+  if (!bounds) return
   return { id: contour.id, layer: contour.layer, net: contour.net, edgeWidthNm: contour.edgeWidthNm,
-    bounds: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] }
+    bounds }
 }
 
 export async function inspectPcbConnection(target: PcbInspectTarget, terminals: [Connection, Connection], signal?: AbortSignal,
   invoke = invokeEasyedaCli, topPolygons: { id: string; net: string; shape: unknown; center: number[]; rotation: number }[] = [],
-  pours: PouredContour[] = []) {
+   pours: PouredContour[] = [], footprintFills: FootprintFill[] = [], bottomPads: BottomSmdPad[] = []) {
   if (terminals[0].partId === terminals[1].partId && terminals[0].padNumber === terminals[1].padNumber) throw new Error('需要两个不同的 PCB 焊盘。')
   signal?.throwIfAborted()
   const captured = await invoke<Capture>(`
@@ -32,6 +30,9 @@ const target = ${JSON.stringify(target)};
 const terminals = ${JSON.stringify(terminals)};
 const topPolygons = new Map(${JSON.stringify(topPolygons)}.map(pad=>[pad.id,JSON.stringify(pad)]));
 const rectangles = ${JSON.stringify(pours.map(rectangularPour).filter(Boolean))};
+const fixed = ${JSON.stringify(footprintFills.map(fill => ({ ...rectangularPour(fill), ownerId: fill.ownerId,
+  edgeWidthNm: 0 })).filter(fill => fill.bounds))};
+const bottomPads = new Map(${JSON.stringify(bottomPads.map(pad => [pad.id, pad]))});
 async function guard() {
   const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
   if (doc?.uuid !== target.pcbUuid || doc.parentProjectUuid !== target.projectUuid) throw Error('目标 PCB 未激活；核对时不切页。');
@@ -54,8 +55,7 @@ async function capture() {
   const nm=value=>BigInt(Math.sign(value)*Math.round(Math.abs(value)*25400));
   const lineGeometry=item=>[item.getState_StartX(),item.getState_StartY(),item.getState_EndX(),item.getState_EndY(),item.getState_LineWidth()];
   const validLine=g=>g.every(v=>Number.isFinite(v) && Math.abs(v*25400)<=1e9) && g[4]>0 && (g[0]!==g[2] || g[1]!==g[3]);
-  function hitsRectangle(line, rectangle) {
-    const [x1,y1,x2,y2,width]=line.map(nm);
+  function hitsRectangleNm([x1,y1,x2,y2,width], rectangle) {
     if (x1!==x2 && y1!==y2) return false;
     const [left,bottom,right,top]=rectangle.bounds.map(BigInt);
     const gap=(a,b,low,high)=>a>high && b>high ? (a<b?a:b)-high : a<low && b<low ? low-(a>b?a:b) : 0n;
@@ -63,6 +63,27 @@ async function capture() {
     // Require positive overlap beyond the 20 nm Gerber contour tolerance.
     const diameter=width+BigInt(rectangle.edgeWidthNm)-40n;
     return diameter>0n && 4n*(dx**2n+dy**2n)<diameter**2n;
+  }
+  const hitsRectangle=(line,rectangle)=>hitsRectangleNm(line.map(nm),rectangle);
+  function fixedPadContacts(p, owner) {
+    const saved=bottomPads.get(p.id);
+    if (!saved || p.layer!==2 || p.net!==saved.net || saved.ownerId!==owner) return [];
+    const oval=saved.kind==='oval';
+    if (!Array.isArray(p.shape) || p.shape[0] !== (oval?'OVAL':'RECT') || p.shape.length!==(oval?3:4) ||
+        !oval && p.shape[3]!==0 || ![...p.center,p.shape[1],p.shape[2],p.rotation].every(Number.isFinite) || p.rotation%90) return [];
+    const size=p.shape.slice(1,3).map(nm);
+    if(p.rotation%180)size.reverse();
+    const center=p.center.map(nm);
+    const close=(a,b)=>a.every((v,i)=>v-BigInt(b[i])<=1270n && BigInt(b[i])-v<=1270n);
+    if(!close(center,saved.centerNm)||!close(size,saved.sizeNm))return [];
+    const [x,y]=saved.centerNm.map(BigInt), [w,h]=saved.sizeNm.map(v=>BigInt(v));
+    return fixed.filter(fill=>{
+      if(fill.layer!==p.layer || fill.net!==p.net || fill.ownerId!==owner)return false;
+      const [left,bottom,right,top]=fill.bounds.map(BigInt);
+      if(!oval)return 2n*x+w>2n*left+40n && 2n*x-w<2n*right-40n && 2n*y+h>2n*bottom+40n && 2n*y-h<2n*top-40n;
+      const diameter=w<h?w:h, dx=(w-diameter)/2n, dy=(h-diameter)/2n;
+      return hitsRectangleNm([x-dx,y-dy,x+dx,y+dy,diameter],fill);
+    }).map(fill=>fill.id);
   }
   const observedError=nm(0.3); // Bound tenth-mil center/land rounding and drill endpoint quantization.
   const quarter=angle=>((angle/90)%4+4)%4;
@@ -267,9 +288,12 @@ async function capture() {
       throw Error('连通核对要求有网名的单层贴片焊盘或受支持的镀通孔焊盘。');
     }
     const contact=plated ? {...p,kind:'throughPad',plated} : p;
-    const adjacent=[...await pin.getConnectedPrimitives(false)];
+    const fixedContacts=!plated && pin.getState_Hole()==null && Array.isArray(special) && special.length===0 ? fixedPadContacts(p,endpoint.partId) : [];
+    // The native pad wrapper cannot decode component-owned polygon fills. For these layers,
+    // use native track/via adjacency and prove fill contacts from the verified copper shapes.
+    const adjacent=[...await pin.getConnectedPrimitives(fixed.some(fill=>fill.layer===p.layer))];
     padData.push({...p,...(plated ? plated[5] ? {slot:plated[5]} : {drillDiameter:plated[4][1]} : {}),
-      foundLines:[...new Set(adjacent.map(item=>identify(item,p.net,contact)).filter(Boolean))].sort()});
+      foundLines:[...new Set([...adjacent.map(item=>identify(item,p.net,contact)).filter(Boolean),...fixedContacts])].sort()});
   }
   if (padData[0].id === padData[1].id) throw Error('两个端点对应同一个焊盘。');
   if (padData[0].net===padData[1].net) {
@@ -289,12 +313,12 @@ async function capture() {
       }
       node.neighbors=[...new Set(adjacent.map(next=>identify(next,net,contact)).filter(next=>next && next!==node.id))].sort();
     }
-    for (const rectangle of rectangles) {
+    for (const [rectangle,kind] of [...rectangles.map(row=>[row,'pouredCopper']),...fixed.map(row=>[row,'footprintFill'])]) {
       if (rectangle.net!==padData[0].net) continue;
       const lines=queue.filter(({item,node})=>node.kind==='line' && node.layer===rectangle.layer && hitsRectangle(lineGeometry(item),rectangle));
-      if (!lines.length) continue;
-      if (observed.has(rectangle.id)) throw Error('覆铜与走线图元 ID 冲突。');
-      observed.set(rectangle.id,{id:rectangle.id,kind:'pouredCopper',layer:rectangle.layer,neighbors:lines.map(({node})=>node.id).sort()});
+      if (!lines.length && !padData.some(p=>p.foundLines.includes(rectangle.id))) continue;
+      if (observed.has(rectangle.id)) throw Error('固定铜形与走线图元 ID 冲突。');
+      observed.set(rectangle.id,{id:rectangle.id,kind,layer:rectangle.layer,neighbors:lines.map(({node})=>node.id).sort()});
       for (const {node} of lines) node.neighbors.push(rectangle.id);
     }
   }
@@ -312,7 +336,8 @@ return second;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }
   }
   const [from, to] = captured.terminals
   const limits = ['straightTracesAndPlainPlatedThroughGeometryOnly', 'platedThroughGeometryOnTwoLayerBoardsOnly', 'noWholeBoardConnectivityClaim',
-    pours.length ? 'gerberVerifiedRectangularPouredCopperContactsOnly' : 'noCopperPours']
+    pours.length ? 'gerberVerifiedRectangularPouredCopperContactsOnly' : 'noCopperPours',
+    ...(footprintFills.length ? ['gerberVerifiedRectangularFootprintFillContactsOnly'] : [])]
   if (from.net !== to.net) return { target, status: 'different_nets' as const, terminals: captured.terminals, limits }
   const nodes = new Map(captured.nodes.map(node => [node.id, node]))
   if (nodes.size !== captured.nodes.length) throw new Error('连通检查发现重复的铜图元 ID。')
@@ -331,6 +356,7 @@ return second;`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }
         lineIds: path.filter(node => node.kind === 'line').map(node => node.id),
         viaIds: path.filter(node => node.kind === 'throughVia').map(node => node.id),
         ...(pours.length ? { pouredCopperIds: path.filter(node => node.kind === 'pouredCopper').map(node => node.id) } : {}),
+        ...(footprintFills.length ? { footprintFillIds: path.filter(node => node.kind === 'footprintFill').map(node => node.id) } : {}),
         throughPadIds: path.filter(node => node.kind === 'throughPad').map(node => node.id), reasons: captured.reasons, limits }
     }
     for (const next of nodes.get(id)?.neighbors ?? []) {

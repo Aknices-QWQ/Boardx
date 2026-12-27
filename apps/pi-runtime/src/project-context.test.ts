@@ -33,13 +33,15 @@ test('confirmed constraints survive reopening, enforce revisions and invalidate 
     put(store, 'pins', 'U1 pins 12 and 13', { dependsOn: ['soc'] })
     put(store, 'sim', 'verified with 1.80 V in revision B', { type: 'knowledge', dependsOn: ['pins'], evidence: 'fixture/B' })
     assert.throws(() => put(store, 'soc', 'bad update'), /版本冲突/)
+    assert.deepEqual(put(store, 'soc', 'RK3568', { type: 'decision', expectedRevision: 1 }), { key: 'soc', revision: 1, state: 'active', invalidated: [] })
+    assert.equal(store.search('project', 'sim')[0]?.state, 'active')
     assert.throws(() => put(store, 'soc', 'RK3576', { expectedRevision: 1, dependsOn: ['sim'] }), /循环依赖/)
     assert.deepEqual(put(store, 'soc', 'RK3576', { type: 'decision', expectedRevision: 1 }),
       { key: 'soc', revision: 2, state: 'active', invalidated: ['pins', 'sim'] })
     const observation = { tool: 'pdf', action: 'read', content: [{ type: 'text' as const, text: 'historical page' }] }
-    const archive = store.archive('project', 'first-chat', observation)
+    const archive = store.archive('project', 'first-chat', observation, 'pdf/read file=fixture.pdf page=1')
     assert.ok(archive)
-    assert.equal(store.archive('project', 'first-chat', observation), archive)
+    assert.equal(store.archive('project', 'first-chat', observation, 'pdf/read file=fixture.pdf page=10'), archive)
     store.close()
     store = new ProjectContextStore(path)
     store.bindSession('project', 'second-chat')
@@ -49,6 +51,9 @@ test('confirmed constraints survive reopening, enforce revisions and invalidate 
     assert.deepEqual(store.search('project', 'SIM'), [{ key: 'sim', revision: 2, state: 'stale' }])
     assert.deepEqual(store.search('project', 'fixture/B'), [])
     assert.deepEqual(store.readObservation('project', 'first-chat', archive), observation)
+    assert.deepEqual(store.findObservations('project', 'first-chat', 'page=1'), [{ archiveId: archive, location: 'pdf/read file=fixture.pdf page=1' }])
+    assert.deepEqual(store.findObservations('project', 'second-chat', 'page=1'), [])
+    assert.deepEqual(store.findObservations('other-project', 'first-chat', 'page=1'), [])
     assert.equal(store.readObservation('project', 'second-chat', archive), undefined)
     assert.equal(store.readObservation('other-project', 'first-chat', archive), undefined)
     store.command('project', { ...source, conversation: 'second-chat' }, '/memory forget {"key":"soc","expectedRevision":2}')
@@ -207,7 +212,7 @@ test('Pi retains tool pairs, reopens the transcript, reads archived evidence and
   const content = Array.from({ length: 45 }, (_, pin) => `Fixture pin ${pin}: VDD 1.80 V, original coordinate ${pin * 10},180 mil.\n`).join('').repeat(5)
   const png = createCanvas(40, 30).toBuffer('image/png').toString('base64')
   const payloads: { input: { type?: string; role?: string; call_id?: string; output?: unknown }[] }[] = []
-  let mode: 'observe' | 'recall' | 'finish' = 'observe'
+  let mode: 'observe' | 'recall' | 'discover' | 'recover-found' | 'finish' = 'observe'
   let turn = 0
   let archiveId: string | undefined
   const stream = runtime.streamSimple.bind(runtime)
@@ -219,10 +224,21 @@ test('Pi retains tool pairs, reopens the transcript, reads archived evidence and
     const sent = payload.input.filter(item => item.type === 'function_call').map(item => item.call_id)
     const replied = payload.input.filter(item => item.type === 'function_call_output').map(item => item.call_id)
     assert.deepEqual(sent, replied)
-    if (mode === 'observe' && turn < 14) return toolReply(String(++turn), 'pdf', { action: 'read' })
+    if (mode === 'observe' && turn < 14) return toolReply(String(++turn), 'pdf', { action: 'read', page: turn })
     if (mode === 'recall' && !json.includes('historical: true')) {
       mode = 'finish'
       return toolReply('restore', 'project_context', { action: 'observation', archiveId, imageIndex: 0 })
+    }
+    if (mode === 'discover') {
+      assert.doesNotMatch(JSON.stringify(payload.input.filter(item => item.role !== 'system' && item.role !== 'developer')), /obs_[0-9]+/)
+      mode = 'recover-found'
+      return toolReply('find', 'project_context', { action: 'find_observations', query: 'page=1' })
+    }
+    if (mode === 'recover-found') {
+      assert.match(json, /pdf\/read page=1/)
+      assert.match(json, new RegExp(archiveId!))
+      mode = 'finish'
+      return toolReply('restore-after-compact', 'project_context', { action: 'observation', archiveId })
     }
     return textReply()
   } })
@@ -235,7 +251,7 @@ test('Pi retains tool pairs, reopens the transcript, reads archived evidence and
     return (await createAgentSession({ cwd, agentDir: cwd, resourceLoader, modelRuntime: runtime, model: selected,
       sessionManager: SessionManager.open(existing, cwd, cwd), noTools: 'builtin', settingsManager: SettingsManager.inMemory({
         cacheWarming: 'off', transport: 'sse', compaction: { enabled: false },
-      }), customTools: [{ name: 'pdf', label: 'Fixture PDF', description: 'Read the fixture', parameters: Type.Object({ action: Type.String() }),
+      }), customTools: [{ name: 'pdf', label: 'Fixture PDF', description: 'Read the fixture', parameters: Type.Object({ action: Type.String(), page: Type.Integer() }),
         execute: async () => ({ content: [{ type: 'text' as const, text: content }, { type: 'image' as const, mimeType: 'image/png', data: png }], details: {} }),
       }, ...(context ? [context.tool] : [])],
     })).session
@@ -272,7 +288,16 @@ test('Pi retains tool pairs, reopens the transcript, reads archived evidence and
     const restored = JSON.stringify(payloads.at(-1))
     assert.match(restored, /original coordinate 0,180 mil/)
     assert.ok(restored.includes(png))
+    resumed.sessionManager.appendCompaction('The previous PDF study was completed.', null, 50_000)
   } finally { resumed.dispose() }
+
+  mode = 'discover'
+  const afterCompaction = await create(true)
+  try {
+    await afterCompaction.prompt('Find the historical PDF page 1 and verify its coordinate.')
+    assert.equal(afterCompaction.getLastAssistantText(), 'done', JSON.stringify(afterCompaction.messages.at(-1)))
+    assert.match(JSON.stringify(payloads.at(-1)), /original coordinate 0,180 mil/)
+  } finally { afterCompaction.dispose() }
 
   put(store, 'power.vdd', 'The confirmed supply is 3.30 V', { expectedRevision: 1 })
   const newChat = await create(true, join(cwd, 'new-chat.jsonl'), 'new', runtime.getModel('fixture', 'alternate')!)

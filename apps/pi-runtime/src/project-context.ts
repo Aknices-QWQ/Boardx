@@ -11,13 +11,23 @@ import { type ContextSource, type Observation, ProjectContextStore } from './pro
 const readActions: Readonly<Record<string, ReadonlySet<string>>> = {
   pdf: new Set(['info', 'search', 'read', 'view']),
   schematic_operations: new Set(['query_graph', 'read_image', 'get_context', 'list_objects', 'get_simulation_netlist', 'get_connectivity', 'search_devices']),
+  pcb_operations: new Set(['get_context', 'read_objects']),
 }
 const archiveLabel = '[Boardx 已卸载历史观察]'
 const pageSize = 5_000
 
+function observationLocation(tool: string, action: string, args: Record<string, unknown>) {
+  const target = args.target && typeof args.target === 'object' ? args.target as Record<string, unknown> : {}
+  const coordinates = [
+    ['file', args.file], ['page', args.page], ['sheet', target.sheetId ?? target.sheetName],
+    ['board', target.pcbUuid ?? args.pcbUuid], ['project', target.projectUuid],
+  ].flatMap(([name, value]) => typeof value === 'number' || typeof value === 'string' ? [`${name}=${String(value).slice(0, 120)}`] : [])
+  return [`${tool}/${action}`, ...coordinates].join(' ')
+}
+
 function observationCandidates(context: BoundaryContextPreview) {
-  const calls = new Map<string, { action: string; tool: string; turn: number; page?: number }>()
-  const candidates: { entry: string; value: Observation; bytes: number; turn: number; page?: number }[] = []
+  const calls = new Map<string, { action: string; tool: string; turn: number; location: string; page?: number }>()
+  const candidates: { entry: string; value: Observation; bytes: number; turn: number; location: string; page?: number }[] = []
   let turn = 0
   for (const { sourceEntry, messages } of context.contextEntries) {
     for (const message of messages) {
@@ -28,7 +38,7 @@ function observationCandidates(context: BoundaryContextPreview) {
           const action = part.arguments.action
           if (typeof action === 'string' && Object.hasOwn(readActions, part.name) && readActions[part.name].has(action)) {
             const page = part.name === 'pdf' && typeof part.arguments.page === 'number' ? part.arguments.page : undefined
-            calls.set(part.id, { action, tool: part.name, turn, page })
+            calls.set(part.id, { action, tool: part.name, turn, page, location: observationLocation(part.name, action, part.arguments) })
           }
         }
       }
@@ -38,13 +48,14 @@ function observationCandidates(context: BoundaryContextPreview) {
       calls.delete(message.toolCallId)
       if (message.content.some(part => part.type === 'text' && part.text.startsWith(archiveLabel))) continue
       const bytes = message.content.reduce((sum, part) => sum + Buffer.byteLength(part.type === 'text' ? part.text : part.data), 0)
-      if (bytes >= 2_048) candidates.push({ entry: sourceEntry.id, value: { tool: call.tool, action: call.action, content: message.content }, bytes, turn: call.turn, page: call.page })
+      if (bytes >= 2_048) candidates.push({ entry: sourceEntry.id, value: { tool: call.tool, action: call.action, content: message.content },
+        bytes, turn: call.turn, page: call.page, location: call.location })
     }
   }
   return candidates.filter(candidate => turn - candidate.turn >= 4)
 }
 
-export function archiveOldObservations(context: BoundaryContextPreview, window: number, save: (value: Observation) => string | undefined,
+export function archiveOldObservations(context: BoundaryContextPreview, window: number, save: (value: Observation, location: string) => string | undefined,
   previous?: { input: number; output: number; cacheRead: number; cacheWrite: number; reserve: number }) {
   const candidates = observationCandidates(context)
   const bytes = candidates.reduce((sum, observation) => sum + observation.bytes, 0)
@@ -58,7 +69,7 @@ export function archiveOldObservations(context: BoundaryContextPreview, window: 
   let archivedBytes = 0
   for (const candidate of candidates) {
     if (edits.length >= 64 || (edits.length > 0 && archivedBytes + candidate.bytes > 12 * 1024 * 1024)) break
-    const id = save(candidate.value)
+    const id = save(candidate.value, candidate.location)
     if (!id) continue
     const { tool, action, content } = candidate.value
     const images = content.filter(part => part.type === 'image').length
@@ -71,7 +82,7 @@ export function archiveOldObservations(context: BoundaryContextPreview, window: 
 }
 
 const parameters = Type.Object({
-  action: Type.Union([Type.Literal('search'), Type.Literal('observation')]),
+  action: Type.Union([Type.Literal('search'), Type.Literal('observation'), Type.Literal('find_observations')]),
   query: Type.Optional(Type.String({ maxLength: 120 })),
   archiveId: Type.Optional(Type.String({ pattern: '^(?:obs_[1-9][0-9]{0,14}|[0-9a-f]{64})$' })),
   offset: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -85,7 +96,7 @@ export function createProjectContext(store: ProjectContextStore, project: string
     ? (kind, data) => store.recordProfile(project, { conversation, reply } satisfies ContextSource, kind, data) : undefined
   const tool: ToolDefinition<typeof parameters> = {
     name: 'project_context', label: '工程上下文', parameters,
-    description: '只读工程上下文。search 按 key、器件号或简短原文检索当前有效记忆；observation 接收历史结果里的 archiveId，例如 obs_23。文本按 nextOffset 翻页，imageIndex 从 0 开始按需恢复图片。历史观察不是当前工程状态。',
+    description: '只读工程上下文。search 按 key、器件号或简短原文检索当前有效记忆；find_observations 按文件、页码、目标或工具查找本会话归档，例如 page=1；observation 按 archiveId（例如 obs_23）读取。文本用 nextOffset 翻页，imageIndex 从 0 恢复图片。历史观察不是当前工程状态。',
     promptSnippet: '按需用 project_context 查工程记忆或旧工具结果。执行写入前通过当前 SDK 核对目标与版本。',
     async execute(_callId, args, signal, _update, ctx) {
       signal?.throwIfAborted()
@@ -93,6 +104,11 @@ export function createProjectContext(store: ProjectContextStore, project: string
         const rows = store.search(project, args.query ?? '')
         note?.('memory.retrieved', { matched: rows.length, keys: rows.map(({ key, revision }) => ({ key, revision })) })
         return { content: [textPart(JSON.stringify({ evidence: rows, origin: 'user_confirmed_project_memory' }))], details: {} }
+      }
+      if (args.action === 'find_observations') {
+        const rows = store.findObservations(project, conversation, args.query ?? '')
+        note?.('context.observation.found', { matched: rows.length })
+        return { content: [textPart(JSON.stringify({ historical: true, matches: rows }))], details: {} }
       }
       const result = args.archiveId && store.readObservation(project, conversation, args.archiveId)
       if (!result) return { content: [textPart('此会话没有该归档结果。')], details: {}, isError: true }
@@ -135,8 +151,8 @@ export function createProjectContext(store: ProjectContextStore, project: string
     pi.on('turn_end', ({ context, entries, outcome, message }, ctx) => {
       if (outcome !== 'completed' || !ctx.model || process.env.BOARDX_CONTEXT_POLICY === 'observe') return
       const lastUsage = message.role === 'assistant' ? { ...message.usage, reserve: Math.max(ctx.model.maxTokens, 16_384) } : undefined
-      const { edits, bytes } = archiveOldObservations(context, ctx.model.contextWindow, value => {
-        try { return store.archive(project, conversation, value) }
+      const { edits, bytes } = archiveOldObservations(context, ctx.model.contextWindow, (value, location) => {
+        try { return store.archive(project, conversation, value, location) }
         catch { note?.('context.observation.unavailable', { tool: value.tool, action: value.action }); return undefined }
       }, lastUsage)
       if (!edits.length) return

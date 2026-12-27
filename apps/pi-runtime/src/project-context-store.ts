@@ -45,7 +45,7 @@ function memoryInput(data: Record<string, unknown>): MemoryInput {
   if (data.dependsOn !== undefined && (!Array.isArray(data.dependsOn) || data.dependsOn.length > 12)) throw new Error('dependsOn 最多列出 12 个 key。')
   return {
     key: memoryKey(data.key), type, text: data.text.trim(), expectedRevision: version(data.expectedRevision),
-    dependsOn: [...new Set((data.dependsOn as unknown[] | undefined ?? []).map(memoryKey))], evidence: data.evidence as string | undefined,
+    dependsOn: [...new Set((data.dependsOn as unknown[] | undefined ?? []).map(memoryKey))].sort(), evidence: data.evidence as string | undefined,
   }
 }
 
@@ -62,7 +62,7 @@ export class ProjectContextStore {
     this.db = new DatabaseSync(path, { timeout: 2000 })
     try {
       const schema = this.db.prepare('PRAGMA user_version').get()?.user_version
-      if (schema !== 0 && schema !== 1 && schema !== 2) throw new Error('不支持此版本的工程记忆数据库。')
+      if (typeof schema !== 'number' || schema < 0 || schema > 3) throw new Error('不支持此版本的工程记忆数据库。')
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;')
       this.transaction(() => {
         this.db.exec(`
@@ -83,6 +83,10 @@ export class ProjectContextStore {
           ref INTEGER PRIMARY KEY, project TEXT NOT NULL, conversation TEXT NOT NULL, id TEXT NOT NULL,
           UNIQUE(project, conversation, id), FOREIGN KEY(project, id) REFERENCES observations(project, id)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS observation_locations (
+          ref INTEGER NOT NULL, location TEXT NOT NULL, PRIMARY KEY(ref,location),
+          FOREIGN KEY(ref) REFERENCES observation_refs(ref)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS context_sessions (
           conversation TEXT PRIMARY KEY, project TEXT NOT NULL
         ) STRICT;
@@ -96,7 +100,7 @@ export class ProjectContextStore {
           INSERT INTO observation_refs(project,conversation,id) SELECT project,conversation,id FROM observation_access;
           DROP TABLE observation_access;
         `)
-        this.db.exec('PRAGMA user_version=2;')
+        this.db.exec('PRAGMA user_version=3;')
       })
     } catch (error) {
       this.db.close()
@@ -143,6 +147,10 @@ export class ProjectContextStore {
       if (previous?.revision !== expectedRevision) throw new Error(`版本冲突：${key} 的当前版本为 ${previous?.revision ?? '不存在'}；请先用 /memory list 核对。`)
       if (!input && !previous) throw new Error('找不到要撤销的记忆。')
       if (!previous && heads.size >= maxHeadCount) throw new Error('工程记忆条目已达到当前版本的上限。')
+      if (input && previous?.state === 'active' && previous.type === input.type && previous.text === input.text &&
+          previous.evidence === (input.evidence ?? null) && JSON.stringify((JSON.parse(previous.dependencies) as string[]).sort()) === JSON.stringify(input.dependsOn)) {
+        return { key, revision: previous.revision, state: previous.state, invalidated: [] }
+      }
       const invalidated = new Set([key])
       for (const target of invalidated) {
         for (const row of heads.values()) {
@@ -233,7 +241,7 @@ export class ProjectContextStore {
     } catch { /* Optional diagnostic storage must not affect the task. */ }
   }
 
-  archive(project: string, conversation: string, value: Observation): string | undefined {
+  archive(project: string, conversation: string, value: Observation, location = `${value.tool}/${value.action}`): string | undefined {
     const content = JSON.stringify(value)
     const bytes = Buffer.byteLength(content)
     if (bytes > maxArchiveBytes) return undefined
@@ -247,8 +255,20 @@ export class ProjectContextStore {
       }
       this.db.prepare('INSERT OR IGNORE INTO observation_refs(project,conversation,id) VALUES(?,?,?)').run(project, conversation, id)
       const ref = this.db.prepare('SELECT ref FROM observation_refs WHERE project=? AND conversation=? AND id=?').get(project, conversation, id)?.ref
-      return typeof ref === 'number' ? `obs_${ref}` : undefined
+      if (typeof ref !== 'number') return undefined
+      this.db.prepare('INSERT OR IGNORE INTO observation_locations VALUES(?,?)').run(ref, location.slice(0, 400))
+      return `obs_${ref}`
     })
+  }
+
+  findObservations(project: string, conversation: string, query: string) {
+    const term = query.trim().toLowerCase().slice(0, 120)
+    const exactField = /^(?:page=[0-9]+|(?:sheet|board|project)=[^\s]+)$/.test(term)
+    const matches = exactField ? "instr(' '||lower(l.location)||' ',' '||?||' ')" : 'instr(lower(l.location),?)'
+    return (this.db.prepare(`SELECT r.ref,l.location FROM observation_refs r LEFT JOIN observation_locations l USING(ref)
+      WHERE r.project=? AND r.conversation=? AND (?='' OR ${matches}>0)
+      ORDER BY r.ref DESC,l.location LIMIT 12`).all(project, conversation, term, term) as { ref: number; location: string | null }[])
+      .map(({ ref, location }) => ({ archiveId: `obs_${ref}`, location }))
   }
 
   readObservation(project: string, conversation: string, id: string): Observation | undefined {

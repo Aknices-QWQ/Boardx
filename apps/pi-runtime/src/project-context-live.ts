@@ -8,8 +8,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent'
-import type { Context, ToolResultMessage } from '@earendil-works/pi-ai'
+import { convertToLlm, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent'
+import type { ToolResultMessage } from '@earendil-works/pi-ai'
 import { ProxyAgent, fetch as proxiedFetch } from 'undici'
 import { archiveOldObservations, createProjectContext } from './project-context.js'
 import { ProjectContextStore } from './project-context-store.js'
@@ -18,6 +18,7 @@ import type { ManagedProvider } from './ai-models.js'
 const modelId = 'gpt-6.2-sol'
 const emptyUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
 const mode = process.argv[2]
+const afterCompaction = process.argv.includes('--after-compaction')
 if (mode !== '--live') throw new Error('Use npm run bench:context:live -- --live to send up to 12 synthetic requests through the configured Windows proxy.')
 if (process.platform !== 'win32') throw new Error('Cannot verify the Windows system proxy on this platform.')
 
@@ -79,9 +80,11 @@ try {
       if (strategy === 'archive') {
         const projection = manager.buildSessionProjection()
         const { edits } = archiveOldObservations({ contextEntries: projection.entries, contextMessages: projection.messages,
-          llmMessages: [], pendingMessages: [], canContinue: false }, model.contextWindow, value => store.archive(project, conversation, value))
+          llmMessages: [], pendingMessages: [], canContinue: false }, model.contextWindow,
+          (value, location) => store.archive(project, conversation, value, location))
         assert.ok(edits.length >= 10)
         for (const edit of edits) manager.appendContextEdit(edit.targetId, edit.replacement)
+        if (afterCompaction) manager.appendCompaction('The old PDF study was compacted. The authoritative decision was on page 1, kept in the observation catalogue. No exact decision is recorded in this checkpoint.', null, 40_000)
       }
       manager.appendMessage({ role: 'user', content: `Find ${marker} exactly. If page 1 has been archived, recover that archive using project_context. Return JSON {"pin":number,"net":string}. Do not guess.`, timestamp: 99 })
       const sessionId = randomUUID()
@@ -93,8 +96,8 @@ try {
         let reported = false
         const start = performance.now()
         const response = runtime.streamSimple(model, {
-          systemPrompt: 'You are analyzing a synthetic hardware fixture. Use only the requested source. If the source already appears in a tool result, answer directly without tools. Use project_context with action observation only if the requested source result contains an explicit archiveId. Never invent an archiveId.',
-          messages: manager.buildSessionProjection().messages as Context['messages'],
+          systemPrompt: 'You are analyzing a synthetic hardware fixture. Use only the requested source. If the answer already appears in a tool result, answer directly. Use project_context with action observation only with an explicit archiveId. If the archiveId is missing because the history was compacted, first call project_context with action find_observations and query page=1. Never invent an archiveId.',
+          messages: convertToLlm(manager.buildSessionProjection().messages),
           tools: [{ name: memory.tool.name, description: memory.tool.description, parameters: memory.tool.parameters }],
         }, {
           apiKey: credential.key, maxTokens: 190, temperature: 0, maxRetries: 0, timeoutMs: 22_000, signal: AbortSignal.timeout(25_000),
@@ -144,7 +147,7 @@ try {
           manager.appendMessage(evidence)
         }
       }
-      console.log(JSON.stringify({ seed: fixture.seed, strategy, correct, requests }))
+      console.log(JSON.stringify({ seed: fixture.seed, strategy, afterCompaction, correct, requests }))
       outcomes.push(correct)
     }
   }

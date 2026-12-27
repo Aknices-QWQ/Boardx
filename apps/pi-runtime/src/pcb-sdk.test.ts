@@ -209,6 +209,8 @@ test('native through-via trial resolves network limits and rejects ambiguous or 
       getCurrentRuleConfiguration: async () => ({ config: {
         Physics: { 'Via Size': { standard: { isSetDefault: true, unit: 'mm', form: {
           viaInnerdiameterMin: 0.2999994, viaInnerdiameterMax: 1, viaOuterdiameterMin: 0.499999, viaOuterdiameterMax: 2,
+        } }, custom: { unit: 'mm', form: {
+          viaInnerdiameterMin: 0.4572, viaInnerdiameterMax: 1, viaOuterdiameterMin: 0.8128, viaOuterdiameterMax: 2,
         } } } },
         Spacing: { 'Other Spacing': { standard: { isSetDefault: true, unit: 'mil', form: { hole2Hole: 10 } } } },
       } }),
@@ -216,8 +218,9 @@ test('native through-via trial resolves network limits and rejects ambiguous or 
       getRegionRules: async () => state.regions,
     },
   }
-  const read = (drillNm: number) => readViaConstraints(target, [{ type: 'placeThroughVia', id: 'via', net: 'GND', atNm: [0, 0],
-    drillNm, diameterNm: 600_000 }], async code => new Function('eda', `return (async()=>{${code}})()`)(eda))
+  const read = (drillNm: number, diameterNm = 600_000, atNm: [number, number] = [0, 0]) =>
+    readViaConstraints(target, [{ type: 'placeThroughVia', id: 'via', net: 'GND', atNm, drillNm, diameterNm }],
+      async code => new Function('eda', `return (async()=>{${code}})()`)(eda))
   assert.deepEqual(await read(300_000), { holeSpacingNm: 254_000, sizes: [{ id: 'via', rule: 'standard',
     drillNm: [300_000, 1_000_000], diameterNm: [499_999, 2_000_000] }] })
   await assert.rejects(read(127_000), /超出原生尺寸规则/)
@@ -226,8 +229,17 @@ test('native through-via trial resolves network limits and rejects ambiguous or 
   state.group = 'standard'
   state.regions = [widthRegion]
   assert.equal((await read(300_000)).sizes[0]?.rule, 'standard')
+  state.regions = [{ ...widthRegion, Track: null, 'Via Size': 'custom' }]
+  assert.equal((await read(300_000)).sizes.length, 1)
+  await assert.rejects(read(300_000, 600_000, [1_000_000, 0]), { viaSizeViolation: { id: 'via', rule: 'custom',
+    drillNm: [457_200, 1_000_000], diameterNm: [812_800, 2_000_000], regionId: widthRegion.name, name: widthRegion.constraintName,
+    actualDrillNm: 300_000, actualDiameterNm: 600_000 } })
+  await assert.rejects(read(508_000, 762_000, [1_000_000, 0]), /超出原生尺寸规则 custom/)
+  await assert.rejects(read(381_000, 914_400, [51_000, 0]), /超出原生尺寸规则 custom/)
+  const accepted = await read(508_000, 914_400, [1_000_000, 0])
+  assert.deepEqual(accepted.sizes.map(row => row.rule), ['standard', 'custom'])
   state.regions = [{ ...widthRegion, 'Via Size': 'custom' }]
-  await assert.rejects(read(300_000), /区域规则覆盖/)
+  await assert.rejects(read(300_000), /区域覆盖规则/)
   state.regions = []
   state.layers = [1, 3, 2]
   await assert.rejects(read(300_000), /两层板/)

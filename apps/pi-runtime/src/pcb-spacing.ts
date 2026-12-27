@@ -37,9 +37,9 @@ function regionBounds(shape: RuleRow): Bounds {
 const regionRuleFields = ['Safe Spacing', 'Copper Safe Spacing', 'Plane Safe Spacing', 'Other Spacing', 'Track',
   'Differential Pair', 'Via Size', 'Plane Zone', 'Copper Zone', 'Creepage Distance', 'Height']
 
-function trackOnlyRegion(row: RuleRow) {
-  return row.type === 'region' && explicit(row.Track) && regionRuleFields.every(field =>
-    field === 'Track' || row[field] === null) &&
+function onlyRegionRule(row: RuleRow, rule: 'Track' | 'Via Size') {
+  return row.type === 'region' && explicit(row[rule]) && regionRuleFields.every(field =>
+    field === rule || row[field] === null) &&
     Object.keys(row).every(field => ['type', 'name', 'constraintName'].includes(field) || regionRuleFields.includes(field))
 }
 
@@ -57,10 +57,16 @@ function bottomRegionGeometry(regions: RuleRow[], shapes: RuleRow[]) {
   })
 }
 
-export function bottomTrackWidthRegions(assignments: unknown, regionShapes: unknown) {
+function bottomSizeRegionGeometry(assignments: unknown, regionShapes: unknown) {
   const regions = rows(assignments), shapes = rows(regionShapes)
-  if (!regions || !shapes || !regions.every(trackOnlyRegion)) throw new Error('无法核验走线的区域覆盖规则。')
-  const bounds = bottomRegionGeometry(regions, shapes)
+  if (!regions || !shapes || !regions.every(row => onlyRegionRule(row, 'Track') || onlyRegionRule(row, 'Via Size'))) {
+    throw new Error('无法核验区域覆盖规则；仅支持单独绑定线宽或通孔尺寸的矩形区域。')
+  }
+  return bottomRegionGeometry(regions, shapes)
+}
+
+export function bottomTrackWidthRegions(assignments: unknown, regionShapes: unknown) {
+  const bounds = bottomSizeRegionGeometry(assignments, regionShapes).filter(({ row }) => explicit(row.Track))
   return (track: { layer: string; widthNm: number; pointsNm: number[][] }) => {
     if (track.layer !== 'Bottom') return []
     return bounds.flatMap(region => {
@@ -68,6 +74,16 @@ export function bottomTrackWidthRegions(assignments: unknown, regionShapes: unkn
         intersects(boundsOf([track.pointsNm[i]!, end], track.widthNm / 2), region.box) ? [i] : [])
       return segmentIndices.length ? [{ rule: region.row.Track as string, regionId: region.id, name: region.name, segmentIndices }] : []
     })
+  }
+}
+
+export function bottomViaSizeRegions(assignments: unknown, regionShapes: unknown) {
+  const bounds = bottomSizeRegionGeometry(assignments, regionShapes).filter(({ row }) => explicit(row['Via Size']))
+  return (via: { atNm: number[]; diameterNm: number }) => {
+    // Boundary cases keep both the network limit and each potentially applicable regional limit.
+    const copper = boundsOf([via.atNm], via.diameterNm / 2)
+    return bounds.filter(region => intersects(copper, region.box))
+      .map(region => ({ rule: region.row['Via Size'] as string, regionId: region.id, name: region.name }))
   }
 }
 
@@ -151,7 +167,7 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
     }) }]
   })
   const regionRules = bottomRegionGeometry(regions, shapes).flatMap(({ row, id, name, box }) => {
-    if (trackOnlyRegion(row)) return []
+    if (onlyRegionRule(row, 'Track') || onlyRegionRule(row, 'Via Size')) return []
     const setting = row[safeSpacing]
     if (!explicit(setting)) throw new Error('底层区域安全间距绑定无法核验。')
     return [{ box, spacing: constraint(setting, 'region', { name, regionId: id }) }]

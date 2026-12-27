@@ -339,6 +339,8 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 **矩形线宽正例超时后的只读复验：**在不重发原写入的情况下重开同一 10 mil 试验副本，保存版与画布匹配，C2.2 至 C1.2 的 GND 铜路径连通，原生 DRC **43→42，新增 0**。源和副本的板及清单 SHA-256 在只读复验前后不变。补充证据见 `sdk-track-region-product-inside10-reconciled.json`；原 `trial_incomplete` 回执保留，未取得 `verified_on_copy` 产品回执。
 
+**矩形通孔尺寸区域：**嘉立创底层正交矩形 `BX_Via_Region` 只绑定 `Via Size`，规则 `BX_Regional_Via` 的孔径和外径下限分别为 **18 mil（457200 nm）**、**32 mil（812800 nm）**。原生 DRC 对区域内 15/30 mil 报该规则；区域内 20/36 mil 与区域外 15/30 mil 无尺寸违规，区域外 5/12 mil 命中全板 `viaSize`。产品核对区域身份、层和轮廓，对铜环包围盒可能相交的普通通孔同时检查网络与区域孔径、外径上下限；区域边界相交保守检查。15/30 mil 产品负例返回 `viaSizeViolation`、`trialWriteAttempted: false`，拒绝副本的 5 个文件 SHA-256 与源一致。20/36 mil 正例落盘一枚普通通孔和全部五段计划走线，独立只读重开后保存版与画布匹配，C2.2 → C1.2 的 GND 路径经过该通孔，DRC 43→42、零新增；产品第一次试验因嘉立创命令空间未就绪保留 `trial_incomplete`。该区域不改变线宽、铜间距或孔距绑定。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-via-region-product-evidence.json`。
+
 **固定实心覆铜与避空：**在两层本地副本上用嘉立创建立一个 GND 覆铜边框和一条只禁覆铜的区域。重铺后 `PCB/POURED` 和重开画布按子岛 ID 匹配 **2/2**。两者的覆铜结果坐标单位都是 10 mil；边框和区域定义仍用 mil。顶层 Gerber 有两条独立 `G36/G37` 填充轮廓，并各自使用 **8 mil（0.2032 mm）** 的圆孔径描边；底层没有对应覆铜。计入描边后两岛之间的净避空为 **80.2 mil**。SDK 按填充结果和真实描边建模，每个岛是单独的铜图元。
 
 `pcb_inspect {target, verifyPouredCopper:true}` 将三方证据绑定到板与清单版本；普通快照不会据覆铜边框推定铜。用 `pcb_sdk_run` 复验 `C1.2 → C2.2 / GND`：两段走线经同岛接触，候选无硬违规；终点落在避空或另一同网岛均只报告 `CONNECTION_OPEN`。对照移除制造证据后，正例也报告开路。按夹具 `Track → Copper/Plane Zone` **0.254 mm** 规则检查：顶层 **6 mil** 报告 `COPPER_CLEARANCE`，**12 mil** 通过；同一位置的底层线不与该覆铜比较。证据见本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/` 下 `sdk-pour-channel-evidence.json`、`sdk-pour-candidates.json` 和 `sdk-pour-clearance.json`。此范围只覆盖制造核验的简单直线实心铜岛；圆角的封闭避空、网格铜、复杂 Gerber 和重铺后的原生路径验收仍未覆盖。

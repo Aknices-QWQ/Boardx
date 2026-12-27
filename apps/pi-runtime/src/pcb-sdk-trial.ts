@@ -16,7 +16,7 @@ import { compareSavedPcb, matchRepouredContours, rectangleBounds, type BottomSmd
 import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
 import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
-import { bottomPadSpacingRules, bottomTrackWidthRegions } from './pcb-spacing.js'
+import { bottomPadSpacingRules, bottomTrackWidthRegions, bottomViaSizeRegions } from './pcb-spacing.js'
 
 const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
 const id = Type.String({ pattern: '\\S', maxLength: 256 })
@@ -84,10 +84,11 @@ const readRegionShapes = `Array.isArray(regions) && regions.length
   : []`
 
 export async function readViaConstraints(target: PcbInspectTarget, vias: ThroughVia[], invoke = invokeEasyedaCli) {
-  const { holeSpacingNm, sizes, regions, shapes } = await invoke<{ holeSpacingNm: number;
-    sizes: { id: string; rule: string; drillNm: [number, number]; diameterNm: [number, number] }[]; regions: unknown; shapes: unknown }>(`
+  type NativeViaRule = { unit: string; form?: Record<string, unknown> }
+  const { spacing, rules, selections, regions, shapes } = await invoke<{ spacing: NativeViaRule;
+    rules: Record<string, NativeViaRule>; selections: string[]; regions: unknown; shapes: unknown }>(`
 const target=${JSON.stringify(target)};
-const vias=${JSON.stringify(vias)};
+const nets=${JSON.stringify(vias.map(via => via.net))};
 async function guard() {
   const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();
   if (d?.uuid!==target.pcbUuid || d.parentProjectUuid!==target.projectUuid) throw Error('试验 PCB 已失去活动目标。');
@@ -107,36 +108,47 @@ function select(category, name) {
   if (rows.length!==1) throw Error('无法唯一解析原生通孔规则。');
   return rows[0];
 }
-function toNm(value, unit, round) {
-  const scale=unit==='mm'?1000000:unit==='mil'?25400:0;
-  if (!scale || !Number.isFinite(value) || value<0 || value*scale>1e9) throw Error('原生通孔规则尺寸无法核验。');
-  const scaled=value*scale, nearest=Math.round(scaled);
-  return round(Math.abs(scaled-nearest)<1e-6?nearest:scaled);
-}
 const [,spacing]=select(config?.Spacing?.['Other Spacing'],null);
-const holeSpacingNm=toNm(spacing.form?.hole2Hole,spacing.unit,Math.ceil);
-const sizes=vias.map(via=>{
+const rules=config?.Physics?.['Via Size'];
+const selections=nets.map(net=>{
   const rows=networks.flatMap(row=>Array.isArray(row?.sub)?row.sub.map(member=>({member,parent:row})):[{member:row}])
-    .filter(row=>row.member?.name===via.net);
-  if (rows.length!==1) throw Error('无法唯一核对通孔网络规则：'+via.net);
+    .filter(row=>row.member?.name===net);
+  if (rows.length!==1) throw Error('无法唯一核对通孔网络规则：'+net);
   const {member,parent}=rows[0], setting=member['Via Size'];
   if ((setting!==null && (typeof setting!=='string' || !setting)) || (parent && parent['Via Size']!==setting)) {
-    throw Error('通孔网络与分组尺寸规则不一致：'+via.net);
+    throw Error('通孔网络与分组尺寸规则不一致：'+net);
   }
-  const [rule,value]=select(config?.Physics?.['Via Size'],setting);
-  const form=value.form??{};
-  const drillNm=[toNm(form.viaInnerdiameterMin,value.unit,Math.ceil),toNm(form.viaInnerdiameterMax,value.unit,Math.floor)];
-  const diameterNm=[toNm(form.viaOuterdiameterMin,value.unit,Math.ceil),toNm(form.viaOuterdiameterMax,value.unit,Math.floor)];
-  if (drillNm[0]<=0 || diameterNm[0]<=0 || via.drillNm<drillNm[0] || via.drillNm>drillNm[1] ||
-      via.diameterNm<diameterNm[0] || via.diameterNm>diameterNm[1] || via.diameterNm<=via.drillNm) {
-    throw Error('通孔孔径或外径超出原生尺寸规则 '+rule+'：'+via.id);
-  }
-  return {id:via.id,rule,drillNm,diameterNm};
+  return select(rules,setting)[0];
 });
-return {holeSpacingNm,sizes,regions,shapes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
-  // A verified Track-only region has no via-size or hole-spacing assignment.
-  try { bottomTrackWidthRegions(regions, shapes) }
-  catch (cause) { throw new Error('通孔试验无法核验区域规则覆盖。', { cause }) }
+return {spacing,rules,selections,regions,shapes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
+  const regional = bottomViaSizeRegions(regions, shapes)
+  const toNm = (value: unknown, unit: string | undefined, round: (n: number) => number) => {
+    const scale = unit === 'mm' ? 1_000_000 : unit === 'mil' ? 25_400 : 0
+    if (!scale || typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value * scale > 1e9) {
+      throw new Error('原生通孔规则尺寸无法核验。')
+    }
+    const scaled = value * scale, nearest = Math.round(scaled)
+    return round(Math.abs(scaled - nearest) < 1e-6 ? nearest : scaled)
+  }
+  const holeSpacingNm = toNm(spacing?.form?.hole2Hole, spacing?.unit, Math.ceil)
+  const sizes = vias.flatMap((via, i) => {
+    const checks = [{ rule: selections[i]!, regionId: undefined, name: undefined }, ...regional(via)]
+    return checks.map(({ rule, regionId, name }) => {
+      const value = Object.hasOwn(rules ?? {}, rule) ? rules[rule] : undefined
+      const form = value?.form
+      const drillNm: [number, number] = [toNm(form?.viaInnerdiameterMin, value?.unit, Math.ceil), toNm(form?.viaInnerdiameterMax, value?.unit, Math.floor)]
+      const diameterNm: [number, number] = [toNm(form?.viaOuterdiameterMin, value?.unit, Math.ceil), toNm(form?.viaOuterdiameterMax, value?.unit, Math.floor)]
+      const bounds = { id: via.id, rule, drillNm, diameterNm, ...(regionId ? { regionId, name } : {}) }
+      if (drillNm[0] <= 0 || diameterNm[0] <= 0 || drillNm[0] > drillNm[1] || diameterNm[0] > diameterNm[1] ||
+          via.drillNm < drillNm[0] || via.drillNm > drillNm[1] || via.diameterNm < diameterNm[0] ||
+          via.diameterNm > diameterNm[1] || via.diameterNm <= via.drillNm) {
+        throw Object.assign(new Error(`通孔孔径或外径超出原生尺寸规则 ${rule}：${via.id}`), {
+          viaSizeViolation: { ...bounds, actualDrillNm: via.drillNm, actualDiameterNm: via.diameterNm },
+        })
+      }
+      return bounds
+    })
+  })
   return { holeSpacingNm, sizes }
 }
 
@@ -653,6 +665,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
       rollbackVerified: error instanceof Error && 'rollbackVerified' in error && error.rollbackVerified === true,
       ...(error instanceof Error && 'spacingViolation' in error ? { spacingViolation: error.spacingViolation } : {}),
       ...(error instanceof Error && 'widthViolation' in error ? { widthViolation: error.widthViolation } : {}),
+      ...(error instanceof Error && 'viaSizeViolation' in error ? { viaSizeViolation: error.viaSizeViolation } : {}),
       error: error instanceof Error ? error.message : String(error) }
     await writeFile(join(cloneDir, 'trial-failure.json'), JSON.stringify(failure, null, 2), { flag: 'wx' }).catch(() => undefined)
     throw Object.assign(new Error(`${failure.error} 试验记录：${cloneDir}`), { trialFailure: failure })

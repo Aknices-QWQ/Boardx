@@ -78,6 +78,7 @@ flowchart LR
 | --- | --- | --- |
 | `pcb_inspect` | `{target, snapshotId?}`；可用 `compareSaved`、`compareSchematic`、`checkDrc`、`compareDrcTo` 或 `connection` 做专项核对 | 带来源和覆盖的快照摘要、文件引用或专项证据。详见 [§12](#12-agent-规划原生核对与恢复)。 |
 | `pcb_sdk_run` | Agent 用 `{target, snapshotId, scope, source? , scriptPath?}`，源码或文件二选一；也可仅传 `{target, planId}` 重放已有计划。 | 解释受限 `run(project, pcb)` 并独立复验，返回计划 ID、候选或拒绝原因。 |
+| `pcb_sdk_run` 发布副本 | `{target, planId, publish:{artifactId,directory}}`；只读核对可在 `publish` 内加 `checkOnly:true`，或传 `{target,publicationId}`。 | 将已验收副本发布到工作区内的新目录，不覆盖活动源板或现有目录。 |
 | `pcb_apply` | 拟实现 `{target, candidateId, operationId}` | 校验候选、目标、权限及版本，进入共享写入队列。当前不注册。 |
 | `pcb_history` | `{action, pcbUuid?, operationId?}`；`list`, `get`, `reconcile` | 查绑定工程的写入记录；`reconcile` 只读原会话终止回执和保存证据。自动撤销与逆候选尚未实现。 |
 
@@ -293,6 +294,10 @@ Agent 入口把候选登记为内容寻址的 `planId`。`pcb_sdk_run {target, p
 **活动板替换反例：**A 读到基线 `R1.x=195 mil`；B 的独立嘉立创 CLI 在核对与替换之间将 R1 改为 197 mil 并成功保存。A 用已验证的候选调用 `File.Replace`，返回成功；活动画布及重开的保存版都回到 195 mil，候选通孔落盘，但 B 的编辑在活动目标上消失。替换生成的前一版备份另行复制重开可找回 197 mil；不能在活动会话上自动恢复备份，因为还可能覆盖替换后的新编辑。
 
 **发布独立副本实测：**A 将同一已验证候选暂存到独立目录，B 在源夹具保存 R1=197 mil。目标目录已存在时，同卷目录移动失败，暂存件、既有目标和 B 的编辑均保留。发布到新目录时，在移动完成后让发布进程以 73 退出，模拟成功回执丢失；通过预先记录的逐文件摘要及嘉立创重开验收找回发布结果，无需再发起发布。B 重开仍为 197 mil；A 的副本保存版匹配，两通孔铜路径保持连通，DRC 42→41、零新增。该试验验证独立工程发布及进程退出恢复，不证明原板的按版本提交或断电持久性。`pcb_apply` 保持关闭。证据：本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-no-shared-command-group-evidence.json`。
+
+**产品发布入口（Windows）：**成功的 `trial:true` 返回 `artifactId`，绑定工程、计划、候选、原生保存版和副本目录清单；发布时按清单重新核对所复制的路径和文件 SHA-256。`directory` 是工作区下的新目录名，不能落在源 EDA 工程目录内。Boardx 先持久登记绑定工作区及目的地的 `publicationId`，然后进行唯一一次同卷、不替换已有目录的移动。`published_copy` 回执给出 `.eprj3` 路径和文件清单摘要，`readyForWrite` 仍为 `false`。成功回执丢失时，使用相同发布参数加 `checkOnly:true`（即使还没有看到 `publicationId`），或直接用 `publicationId` 核对。若目的地不存在、与记录冲突、文件已变化，分别报告 `publication_unconfirmed`、`destination_conflict`、`published_files_changed`；已登记的发布不会自动重发。发布操作不调用 EDA，断电恢复不在当前验收范围。
+
+**产品入口实机验收：**两层候选在嘉立创离线副本里验收后生成包含 5 个文件的凭证；已有目的地的文件保留，正常发布返回 `published_copy`。另一次发布在目录移动后以 73 退出且没有输出回执；新进程通过 `checkOnly:true` 返回 `published_copy`，同请求及 `publicationId` 均核对为同一发布。嘉立创重开该 `.eprj3` 后，保存版匹配，`C3.2 → C2.2 / GND` 仍经同两枚通孔连通。源工程和用户会话未变。证据见本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-product-publication-verified-recovery.json`。
 
 **通孔持久化：**用原生探针在单独副本提交一个 `+3V3` 通孔（15 mil 钻孔、30 mil 外径）及两面走线。`.epcb2` 有实际 `VIA/NORMAL` 记录，原生画布关闭重开后仍返回同一过孔、尺寸和顶底层走线邻接；DRC 保持 42 项，新增 0 项。保存版核对实测匹配 1/1，在内存调整观察孔径即可检出差异，板文件哈希不变。源文件与用户会话未变。
 

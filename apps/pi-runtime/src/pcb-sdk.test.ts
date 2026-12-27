@@ -10,9 +10,56 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { createPcbSdkTool, runTrustedPcbSdk } from './pcb-sdk.js'
 import { readTrackConstraints, readViaConstraints, runPcbSdkTrial } from './pcb-sdk-trial.js'
+import { inspectPcbPublication, movePcbCopyWithoutReplace, publishPcbCopy, registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
 
 const target = { projectUuid: 'project', pcbUuid: 'board' }
 const areaNm: [number, number][] = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]]
+
+test('verified PCB copy publication binds file contents and recovers a lost move response without overwriting', { skip: process.platform !== 'win32' }, async t => {
+  const { root } = await fixture(t, '')
+  const folder = join(root, 'trial')
+  const manifest = join(folder, 'sample.eprj3')
+  const board = join(folder, 'pcb', 'PCB1.epcb2')
+  await mkdir(join(folder, 'pcb'), { recursive: true })
+  await writeFile(manifest, 'verified manifest')
+  await writeFile(board, 'verified board')
+  const hash = (source: string) => createHash('sha256').update(source).digest('hex')
+  const planId = hash('plan'), candidateId = hash('candidate')
+  const { artifactId } = await registerVerifiedPcbCopy(root, { planId, candidateId, sourceTarget: target, trialManifest: manifest,
+    sourceManifest: join(root, 'source', 'sample.eprj3'),
+    saved: { pcbName: 'PCB1', manifestRevision: hash('verified manifest'), boardRevision: hash('verified board') } })
+  await assert.rejects(publishPcbCopy(root, target, hash('other plan'), artifactId, 'Different plan'), /计划不匹配/)
+  const occupied = join(root, 'Occupied')
+  await mkdir(occupied)
+  await assert.rejects(publishPcbCopy(root, target, planId, artifactId, 'Occupied'), /未覆盖/)
+  await writeFile(board, 'changed')
+  await assert.rejects(publishPcbCopy(root, target, planId, artifactId, 'Changed trial'), /摘要已变化/)
+  await writeFile(board, 'verified board')
+  let moves = 0
+  const first = await publishPcbCopy(root, target, planId, artifactId, 'Published project', undefined, async (staged, destination) => {
+    moves++
+    await movePcbCopyWithoutReplace(staged, destination)
+    throw new Error('move reply lost')
+  })
+  assert.equal(first.status, 'published_copy')
+  const tool = createPcbSdkTool(root, target.projectUuid, async () => assert.fail('publication must not access EDA'))
+  const status = await tool.execute('status', { target, publicationId: first.publicationId }, undefined, undefined, undefined as never)
+  assert.deepEqual(status.details, first)
+  const byRequest = await tool.execute('status', { target, planId,
+    publish: { artifactId, directory: 'Published project', checkOnly: true } }, undefined, undefined, undefined as never)
+  assert.deepEqual(byRequest.details, first)
+  const retry = await publishPcbCopy(root, target, planId, artifactId, 'Published project', undefined, async () => { moves++ })
+  assert.deepEqual(retry, first)
+  assert.equal(moves, 1)
+  await writeFile(join(root, 'Published project', 'pcb', 'PCB1.epcb2'), 'edited after publication')
+  assert.equal((await inspectPcbPublication(root, target, first.publicationId)).status, 'published_files_changed')
+  await assert.rejects(movePcbCopyWithoutReplace(folder, occupied))
+  assert.equal(await readFile(manifest, 'utf8'), 'verified manifest')
+  const unclear = await publishPcbCopy(root, target, planId, artifactId, 'Unknown state', undefined, async () => { throw new Error('uncertain move') })
+  assert.equal(unclear.status, 'publication_unconfirmed')
+  assert.deepEqual(await publishPcbCopy(root, target, planId, artifactId, 'Unknown state', undefined, async () => { moves++ }), unclear)
+  assert.equal(moves, 1)
+})
 
 test('trial checks explicit network and layer width bounds even when native DRC does not list a width violation', async () => {
   const state = { region: false, rule: 'default' }

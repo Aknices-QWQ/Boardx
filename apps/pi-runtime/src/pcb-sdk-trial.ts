@@ -14,6 +14,7 @@ import { inspectPcbConnection } from './pcb-connectivity.js'
 import { inspectEasyedaPcb, readPcbObservation, summarizeDrc, type PcbInspectTarget } from './pcb-inspect.js'
 import { compareSavedPcb } from './pcb-saved-source.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
+import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
 
 const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
 const id = Type.String({ pattern: '\\S', maxLength: 256 })
@@ -360,8 +361,10 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
     await assertSourceUnchanged()
     const evidence = { planId, candidateId: candidate.candidateId, sourceTarget: target, trialTarget, trialManifest: dest,
       status: 'verified_on_copy', sourceUnchanged: true, trialWriteAttempted, ...checked, readyForWrite: false }
-    await writeFile(join(cloneDir, 'trial-receipt.json'), JSON.stringify(evidence, null, 2), { flag: 'wx' })
-    return evidence
+    const publication = await registerVerifiedPcbCopy(workspace, { ...evidence, sourceManifest: source }, signal)
+    const receipt = { ...evidence, ...publication }
+    await writeFile(join(cloneDir, 'trial-receipt.json'), JSON.stringify(receipt, null, 2), { flag: 'wx' })
+    return receipt
   } catch (error) {
     const sourceUnchanged = await assertSourceUnchanged().then(() => true, () => false)
     const failure = { planId, trialTarget, trialManifest: dest, status: 'trial_incomplete', sourceUnchanged, trialWriteAttempted,

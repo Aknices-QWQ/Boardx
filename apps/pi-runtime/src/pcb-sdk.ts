@@ -13,6 +13,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { DesignStore } from './design-store.js'
 import { readPcbObservation } from './pcb-inspect.js'
 import { withEasyedaPcbFolder } from './easyeda-cli.js'
+import { inspectPcbPublication, publishPcbCopy } from './pcb-sdk-publication.js'
 import { executePython, resolveBundledPythonPath } from './python-runtime.js'
 
 const identifier = Type.String({ pattern: '\\S', maxLength: 256 })
@@ -42,6 +43,10 @@ const agentSchema = Type.Object({
 }, { additionalProperties: false })
 const candidateLookupSchema = Type.Object({ target: requestSchema.properties.target, planId: snapshotIdSchema }, { additionalProperties: false })
 const trialSchema = Type.Object({ target: requestSchema.properties.target, planId: snapshotIdSchema, trial: Type.Literal(true) }, { additionalProperties: false })
+const publishSchema = Type.Object({ target: requestSchema.properties.target, planId: snapshotIdSchema,
+  publish: Type.Object({ artifactId: snapshotIdSchema, directory: Type.String({ minLength: 1, maxLength: 80 }), checkOnly: Type.Optional(Type.Boolean()) },
+    { additionalProperties: false }) }, { additionalProperties: false })
+const publicationLookupSchema = Type.Object({ target: requestSchema.properties.target, publicationId: snapshotIdSchema }, { additionalProperties: false })
 const candidateSchema = Type.Object({ candidateId: snapshotIdSchema, label: Type.String({ minLength: 1, maxLength: 100 }), score: Type.Number(),
   changeSet: Type.Record(Type.String(), Type.Unknown()), issues: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Unknown()))),
   traceLengthNm: Type.Optional(Type.Number()) })
@@ -204,7 +209,7 @@ export async function verifyRecordedPlan(root: string, target: Static<typeof req
   }
 }
 
-const toolSchema = Type.Union([agentSchema, candidateLookupSchema, trialSchema])
+const toolSchema = Type.Union([agentSchema, candidateLookupSchema, trialSchema, publishSchema, publicationLookupSchema])
 
 type TrialRunner = (workspace: string, manifest: string, target: Static<typeof requestSchema>['target'], planId: string, signal?: AbortSignal) => Promise<unknown>
 
@@ -215,13 +220,22 @@ export function createPcbSdkTool(workspace: string, projectUuid: string, withPcb
   }): ToolDefinition<typeof toolSchema> {
   return {
     name: pcbSdkToolName, label: 'PCB SDK 规划', executionMode: 'sequential',
-    description: '解释 PCB 受限 Python 生成复验计划，或传 planId 重验/在隔离离线副本中试验候选。隔离试验不改原工程。',
+    description: '解释 PCB 受限 Python、重验或试验候选；可将已验证副本发布为新工程目录，并只读核对发布结果。不会改原工程。',
     promptSnippet: '调用前加载 pcb-sdk 技能。先用 pcb_inspect 获取快照 ID，再指定编辑范围；可以传 planId 重验或 trial:true 在封闭副本执行候选。这些结果不表示用户 PCB 已提交。',
     parameters: toolSchema,
     async execute(_id, input, signal) {
       const respond = (details: unknown, isError = false) => ({ content: [{ type: 'text' as const, text: JSON.stringify(details) }], details, isError })
       try {
         signal?.throwIfAborted()
+        if (Value.Check(publicationLookupSchema, input) && input.target.projectUuid === projectUuid) {
+          const result = await inspectPcbPublication(workspace, input.target, input.publicationId, signal)
+          return respond(result, result.status !== 'published_copy')
+        }
+        if (Value.Check(publishSchema, input) && input.target.projectUuid === projectUuid) {
+          const { artifactId, directory, checkOnly } = input.publish
+          const result = await publishPcbCopy(workspace, input.target, input.planId, artifactId, directory, signal, undefined, checkOnly)
+          return respond(result, result.status !== 'published_copy')
+        }
         if (Value.Check(candidateLookupSchema, input) && input.target.projectUuid === projectUuid) {
           return respond(await verifyRecordedPlan(await realpath(workspace), input.target, input.planId, signal))
         }

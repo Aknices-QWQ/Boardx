@@ -89,11 +89,9 @@ function platedSlot(shape: unknown, hole: unknown[], x: unknown, y: unknown, rot
     width, length, slotRotation % 180_000_000, nm(offsetX), nm(offsetY)]
 }
 
-function polygonThroughPad(path: unknown, drill: unknown, x: unknown, y: unknown, place: (x: number, y: number) => number[]) {
+function polygonContour(path: unknown, place: (x: number, y: number) => number[]) {
   if (!Array.isArray(path) || path.length < 9 || path.length > 513 || path.length % 2 !== 1 || path[2] !== 'L' ||
       path[0] !== path.at(-2) || path[1] !== path.at(-1)) return
-  const hole = nm(drill)
-  if (hole <= 0) return
   const coordinates = [path[0], path[1], ...path.slice(3, -2)]
   const points: number[][] = []
   for (let i = 0; i < coordinates.length; i += 2) {
@@ -107,7 +105,20 @@ function polygonThroughPad(path: unknown, drill: unknown, x: unknown, y: unknown
     point[0] === points[best]![0] && point[1]! < points[best]![1]! ? i : best, 0)
   const ring = [...points.slice(start), ...points.slice(0, start)]
   const reverse = [ring[0], ...ring.slice(1).reverse()]
-  return ['polygon', units(x, 10), units(y, 10), hole, JSON.stringify(ring) < JSON.stringify(reverse) ? ring : reverse]
+  return JSON.stringify(ring) < JSON.stringify(reverse) ? ring : reverse
+}
+
+function polygonThroughPad(path: unknown, drill: unknown, x: unknown, y: unknown, place: (x: number, y: number) => number[]) {
+  const ring = polygonContour(path, place)
+  const hole = nm(drill)
+  if (ring && hole > 0) return ['polygon', units(x, 10), units(y, 10), hole, ring]
+}
+
+function placeContour(component: Row, rotation: number) {
+  return (x: number, y: number) => {
+    const [rx, ry] = [[x, y], [-y, x], [-x, -y], [y, -x]][rotation / 90_000_000]!
+    return [rx! + (component.x as number), ry! + (component.y as number)]
+  }
 }
 
 function canvasThroughPad(item: Row) {
@@ -142,11 +153,7 @@ function savedThroughPad(pad: Row, pose: number[], component: Row) {
   } else if (hole.holeType === 'ROUND' && hole.width === hole.height && pad.padOffsetX === 0 && pad.padOffsetY === 0) {
     let geometry
     if (land.padType === 'POLYGON' && angle(pad.padAngle) === 0) {
-      const place = (x: number, y: number) => {
-        const [rx, ry] = [[x, y], [-y, x], [-x, -y], [y, -x]][rotation / 90_000_000]!
-        return [rx! + (component.x as number), ry! + (component.y as number)]
-      }
-      geometry = polygonThroughPad(land.path, hole.width, position[0], position[1], place)
+      geometry = polygonThroughPad(land.path, hole.width, position[0], position[1], placeContour(component, rotation))
     } else {
       geometry = plainThroughPad(shape, hole.width, ...position)
     }
@@ -154,13 +161,14 @@ function savedThroughPad(pad: Row, pose: number[], component: Row) {
   }
 }
 
-function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId: string) {
+function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId: string, checkTopPolygons: boolean) {
   const board = maps()
   const designators = new Map<string, unknown>()
   const componentFootprints = new Map<string, unknown>()
   const componentRows = new Map<string, Row>()
   const footprints = new Map<string, Map<string, unknown>>()
   const padLinks: { id: string; owner: string; number: string; pin: string }[] = []
+  const solidTopPolygons = new Map<string, number[][]>()
   let docFound = false
   let metaFound = false
   let inBoard = false
@@ -242,11 +250,19 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     const pose = board.components.get(owner) as number[] | undefined
     const pad = typeof footprintId === 'string' ? footprints.get(footprintId)?.get(pin) as Row | undefined : undefined
     if (!pose || !pad || pad.num !== number) continue
+    const land = pad.defaultPad as Row | undefined
+    const hole = pad.hole as Row | undefined
+    if (checkTopPolygons && pad.layerId === 1 && pose[0] === 1 && pose[3]! % 90_000_000 === 0 && pad.padType === 'NORMAL' &&
+        land?.padType === 'POLYGON' && hole?.holeType === 'ROUND' && hole.width === 0 && hole.height === 0 &&
+        pad.padAngle === 0 && Array.isArray(pad.specialPad) && pad.specialPad.length === 0) {
+      const ring = polygonContour(land.path, placeContour(componentRows.get(owner)!, pose[3]!))
+      if (ring) solidTopPolygons.set(id, ring)
+    }
     const geometry = savedThroughPad(pad, pose, componentRows.get(owner)!)
     if (geometry) put(board[geometry.category], id, geometry.geometry)
   }
   for (const [id, pose] of board.components) board.components.set(id, [designators.get(id) ?? null, pose])
-  return { saved: board, unsupportedVias }
+  return { saved: board, unsupportedVias, solidTopPolygons }
 }
 
 async function fileBytes(file: string, limit: number) {
@@ -261,7 +277,8 @@ async function fileBytes(file: string, limit: number) {
   return bytes
 }
 
-async function readSavedPcbBaseline(projectPath: string, target: Target, capture: () => Promise<unknown>, signal?: AbortSignal) {
+async function readSavedPcbBaseline(projectPath: string, target: Target, capture: () => Promise<unknown>, checkTopPolygons: boolean,
+  signal?: AbortSignal) {
   signal?.throwIfAborted()
   const root = dirname(projectPath)
   if (!projectPath.toLowerCase().endsWith('.eprj3') || createHash('sha256').update(root).digest('hex') !== target.projectUuid) {
@@ -287,7 +304,7 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
   const path = join(root, 'pcb', `${title}.epcb2`)
   const limit = 32 * 1024 * 1024
   const bytes = await fileBytes(path, limit)
-  const parsed = parseSavedBoard(new TextDecoder('utf-8', { fatal: true }).decode(bytes), target.pcbUuid, title, boardId)
+  const parsed = parseSavedBoard(new TextDecoder('utf-8', { fatal: true }).decode(bytes), target.pcbUuid, title, boardId, checkTopPolygons)
   const observation = await capture()
   signal?.throwIfAborted()
   if (!(await fileBytes(path, limit)).equals(bytes) || !(await fileBytes(projectPath, 4 * 1024 * 1024)).equals(manifest)) {
@@ -299,8 +316,9 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
   return { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, ...parsed }
 }
 
-export async function compareSavedPcb(projectPath: string, target: Target, capture: () => Promise<unknown>, signal?: AbortSignal) {
-  const { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, saved, unsupportedVias } = await readSavedPcbBaseline(projectPath, target, capture, signal)
+export async function compareSavedPcb(projectPath: string, target: Target, capture: () => Promise<unknown>, signal?: AbortSignal, checkTopPolygons = false) {
+  const { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, saved, unsupportedVias, solidTopPolygons } =
+    await readSavedPcbBaseline(projectPath, target, capture, checkTopPolygons, signal)
   const live = record(observation)
   const identity = record(live.target)
   if (live.source !== 'live' || live.schemaVersion !== 1 || live.units !== 'mil' || identity.projectUuid !== target.projectUuid ||
@@ -317,6 +335,7 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   }
   const actual = maps()
   const owned = new Map<string, Row>()
+  const topPolygonContours: { id: string; contourNm: number[][] }[] = []
   const topOwners = new Set<string>()
   for (const row of rows('components')) {
     put(actual.components, row.PrimitiveId, [row.Designator, [integer(row.Layer), nm(row.X), nm(row.Y), angle(row.Rotation)]])
@@ -337,6 +356,15 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
       continue
     }
     put(actual.pads, row.PrimitiveId, [pad.ParentComponentPrimitiveId, text(row.PadNumber), net(row.Net)])
+    if (checkTopPolygons && solidTopPolygons.has(text(row.PrimitiveId))) {
+      const contourNm = solidTopPolygons.get(text(row.PrimitiveId))!
+      const canvas = (item: Row) => item.Layer === 1 && Array.isArray(item.SpecialPad) && item.SpecialPad.length === 0 &&
+        Array.isArray(item.Pad) && item.Pad.length === 2 && item.Pad[0] === 'POLYGON'
+        ? polygonContour(item.Pad[1], (x, y) => [x, y]) : undefined
+      if ([pad, row].every(item => JSON.stringify(canvas(item)) === JSON.stringify(contourNm))) {
+        topPolygonContours.push({ id: text(row.PrimitiveId), contourNm })
+      }
+    }
     if (topOwners.has(text(pad.ParentComponentPrimitiveId))) {
       const geometry = canvasThroughPad(pad)
       const globalGeometry = canvasThroughPad(row)
@@ -375,6 +403,7 @@ export async function compareSavedPcb(projectPath: string, target: Target, captu
   }
   signal?.throwIfAborted()
   return { target, pcbName: title, boardName, draftState: live.draftState, sourceRevision, manifestRevision, boardRevision,
+    ...(checkTopPolygons ? { topPolygonContours } : {}),
     parity: differences.length ? 'different' : unobserved.length ? 'unknown' : 'matched',
     checked: Object.fromEntries(observedKeys.filter(kind => !unobserved.includes(kind) &&
       (kind !== 'throughPads' && kind !== 'platedSlots' || saved[kind].size || actual[kind].size)).map(kind => [kind, { saved: saved[kind].size, canvas: actual[kind].size }])),

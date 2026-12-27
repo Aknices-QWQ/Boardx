@@ -12,12 +12,14 @@ type Copper = { id: string; kind: 'line'; layer: number } | { id: string; kind: 
 type Node = Copper & { neighbors: string[] }
 type Capture = { terminals: [Terminal, Terminal]; nodes: Node[]; reasons: string[] }
 
-export async function inspectPcbConnection(target: PcbInspectTarget, terminals: [Connection, Connection], signal?: AbortSignal, invoke = invokeEasyedaCli) {
+export async function inspectPcbConnection(target: PcbInspectTarget, terminals: [Connection, Connection], signal?: AbortSignal,
+  invoke = invokeEasyedaCli, topPolygons: { id: string; net: string; shape: unknown; center: number[]; rotation: number }[] = []) {
   if (terminals[0].partId === terminals[1].partId && terminals[0].padNumber === terminals[1].padNumber) throw new Error('需要两个不同的 PCB 焊盘。')
   signal?.throwIfAborted()
   const captured = await invoke<Capture>(`
 const target = ${JSON.stringify(target)};
 const terminals = ${JSON.stringify(terminals)};
+const topPolygons = new Map(${JSON.stringify(topPolygons)}.map(pad=>[pad.id,JSON.stringify(pad)]));
 async function guard() {
   const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
   if (doc?.uuid !== target.pcbUuid || doc.parentProjectUuid !== target.projectUuid) throw Error('目标 PCB 未激活；核对时不切页。');
@@ -235,8 +237,11 @@ async function capture() {
     const p={id:pin.getState_PrimitiveId(),net:pin.getState_Net(),layer:pin.getState_Layer(),
       center:[pin.getState_X(),pin.getState_Y()],shape:pin.getState_Pad(),rotation:pin.getState_Rotation()};
     const plated=platedPad(pin);
+    const special=pin.getState_SpecialPad?.();
+    const confirmedTop=p.layer===1 && Array.isArray(special) && special.length===0 &&
+      JSON.stringify({id:p.id,net:p.net,center:p.center,rotation:p.rotation,shape:p.shape})===topPolygons.get(p.id);
     if (typeof p.id!=='string' || typeof p.net!=='string' || !p.net ||
-        !plated && (![1,2].includes(p.layer) || pin.getState_Hole()!=null)) {
+        !plated && !confirmedTop && (![1,2].includes(p.layer) || pin.getState_Hole()!=null)) {
       throw Error('连通核对要求有网名的单层贴片焊盘或受支持的镀通孔焊盘。');
     }
     const contact=plated ? {...p,kind:'throughPad',plated} : p;

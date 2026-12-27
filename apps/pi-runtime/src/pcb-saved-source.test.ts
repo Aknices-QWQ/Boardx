@@ -174,6 +174,29 @@ test('verifies a round drilled polygon by its rotated contour and rejects a chan
   assert.deepEqual((await compare()).differences, [{ category: 'throughPads', id: 'c1pin', status: 'changed' }])
 })
 
+test('solid top polygon contours require zero saved drill and matching canvas polygon copies', async t => {
+  const { projectPath, pcbPath, source, observation } = await fixture(t)
+  const footprint = line('PAD', { layerId: 1, num: '1', padType: 'NORMAL', padAngle: 0,
+    hole: { holeType: 'ROUND', width: 0, height: 0 }, specialPad: [],
+    defaultPad: { padType: 'POLYGON', path: [-120, -10, 'L', -80, -10, -80, 10, -120, 10, -120, -10] } }, 'pin')
+  const attr = line('ATTR', { parentId: 'c1', key: 'Footprint', value: 'library' })
+  const saved = source.replace(line('COMPONENT', { x: 900 }, 'c1'), footprint).replace(
+    line('ATTR', { parentId: 'c1', key: 'Designator', value: 'C1' }), `${attr}|\r\n${line('ATTR', { parentId: 'c1', key: 'Designator', value: 'C1' })}`)
+  await writeFile(pcbPath, saved)
+  const native = { Layer: 1, Hole: ['ROUND', 14.17], SpecialPad: [],
+    Pad: ['POLYGON', [20, -87.6, 'L', 20, -47.6, 40, -47.6, 40, -87.6, 20, -87.6]] }
+  Object.assign(observation.objects.components.value[0]!.pads[0]!, native)
+  const global = observation.objects.pads.value[0]!
+  Object.assign(global, native)
+  const inspect = () => compareSavedPcb(projectPath, observation.target, async () => observation, undefined, true)
+  assert.deepEqual((await inspect()).topPolygonContours?.map(pad => pad.id), ['c1pin'])
+  await writeFile(pcbPath, saved.replace('"width":0,"height":0', '"width":14,"height":14'))
+  assert.deepEqual((await inspect()).topPolygonContours, [])
+  await writeFile(pcbPath, saved)
+  Object.assign(global, { Layer: 2 })
+  assert.deepEqual((await inspect()).topPolygonContours, [])
+})
+
 test('rejects concurrent board or manifest changes and a file with the wrong PCB identity', async t => {
   const { compare, projectPath, pcbPath, source, manifest, observation } = await fixture(t)
   await assert.rejects(compare(async () => {

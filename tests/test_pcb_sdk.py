@@ -364,6 +364,26 @@ class ThroughViaTests(unittest.TestCase):
 
 
 class PlatedPadTests(unittest.TestCase):
+    def test_solid_polygon_evidence_enables_top_copper_without_a_barrel(self):
+        data = native_fixture()
+        pad = data['objects']['components']['value'][0]['pads'][1]
+        pad.update(Pad=['POLYGON', [180, 80, 'L', 216, 80, 216, 140, 180, 140, 180, 80]], X=200, Y=110)
+        self.assertEqual(len(project_observation(data).parts[0].pads), 1)
+        data['topPolygonEvidence'] = dict(boardRevision='a'*64, manifestRevision='b'*64, exportDigest='c'*64, padIds=['c.2'])
+        snap = project_observation(data)
+        scope = Scope('solid', snap.outline.outer, (), {'VDD'}, {'Top', 'Bottom'})
+        board = Board(snap, scope)
+        terminal = board.part('C1').pad('2')
+        self.assertFalse(terminal.through)
+        self.assertIsNone(terminal.drill)
+        for layer, connected in (('Top', True), ('Bottom', False)):
+            draft = board.fork(layer)
+            draft.trace(net='VDD', layer=layer, width=mil(5), points=[point(mil(140), mil(110)), terminal.center])
+            draft.require_connection('c.1', 'c.2')
+            self.assertEqual('CONNECTION_OPEN' not in codes(draft.check()), connected)
+        data['topPolygonEvidence']['boardRevision'] = 'unbound'
+        self.assertEqual(len(project_observation(data).parts[0].pads), 1)
+
     def test_round_drilled_polygon_uses_its_real_contour_and_two_layers(self):
         data = native_fixture()
         c = data['objects']['components']['value'][0]

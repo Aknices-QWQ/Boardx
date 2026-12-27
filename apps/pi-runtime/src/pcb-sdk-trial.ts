@@ -11,7 +11,7 @@ import { Type } from '@sinclair/typebox'
 import { Value } from '@sinclair/typebox/value'
 import { invokeEasyedaCli, withOfflinePcbTrial } from './easyeda-cli.js'
 import { inspectPcbConnection } from './pcb-connectivity.js'
-import { inspectEasyedaPcb, readPcbObservation, summarizeDrc, type PcbInspectTarget } from './pcb-inspect.js'
+import { inspectEasyedaPcb, readPcbObservation, summarizeDrc, topPolygonTerminals, type PcbInspectTarget } from './pcb-inspect.js'
 import { compareSavedPcb } from './pcb-saved-source.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
 import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
@@ -127,7 +127,7 @@ const sizes=vias.map(via=>{
 return {holeSpacingNm,sizes};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid }, { verifiesProject: true, timeoutMs: 25_000 })
 }
 
-function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: number) {
+function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: number, solidTopPolygons: Set<string>) {
   const { pads, vias: existing } = before.objects
   if (pads.status !== 'observed' || existing.status !== 'observed' || !Array.isArray(pads.value) || !Array.isArray(existing.value)) {
     throw new Error('通孔试验缺少焊盘与过孔钻孔清单。')
@@ -145,7 +145,7 @@ function checkDrillSpacing(before: Observation, vias: ThroughVia[], spacing: num
   const turn = (x: number, y: number, angle: number) => [[x, y], [-y, x], [-x, -y], [y, -x]][(angle / 90 % 4 + 4) % 4]!
   const known = existing.value.map(row => drill(row.PrimitiveId, row.X, row.Y, mil(row.HoleDiameter)))
   for (const pad of pads.value) {
-    if (pad.Hole === null) continue
+    if (pad.Hole === null || solidTopPolygons.has(pad.PrimitiveId)) continue
     const hole = pad.Hole
     if (!Array.isArray(hole) || !(hole[0] === 'ROUND' && hole.length === 2 || hole[0] === 'SLOT' && hole.length === 3)) {
       throw new Error('通孔试验不能核对未知的焊盘钻孔。')
@@ -358,8 +358,13 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
   }
   const observed = await readPcbObservation(workspace, target, plan.snapshotId, signal)
   const source = await realpath(sourcePath)
-  const baseline = await compareSavedPcb(source, target, async () => observed, signal)
+  const topPolygons = observed.topPolygonEvidence
+  const baseline = await compareSavedPcb(source, target, async () => observed, signal, !!topPolygons)
   if (baseline.parity !== 'matched') throw new Error('源工程磁盘版本和候选快照不同。')
+  if (topPolygons && (topPolygons.boardRevision !== baseline.boardRevision || topPolygons.manifestRevision !== baseline.manifestRevision ||
+      topPolygons.padIds.some(id => !baseline.topPolygonContours?.some(pad => pad.id === id)))) {
+    throw new Error('已核验的顶层多边形焊盘证据与当前保存版不一致，请重新采集。')
+  }
   const parent = join(tmpdir(), 'opencode')
   await mkdir(parent, { recursive: true })
   const cloneDir = await realpath(await mkdtemp(join(parent, 'boardx-pcb-trial-')))
@@ -396,6 +401,7 @@ export async function runPcbSdkTrial(workspace: string, sourcePath: string, targ
 async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed: Observation, patch: typeof patchSchema.static,
   vias: ThroughVia[], onWrite: () => void, signal?: AbortSignal) {
   signal?.throwIfAborted()
+  const topPolygons = topPolygonTerminals(observed)
   const checked = await withOfflinePcbTrial(dest, trialTarget, async () => {
     const before = await inspectEasyedaPcb(trialTarget, signal, undefined, true)
     if (unchangedObjects(before) !== unchangedObjects(observed)) throw new Error('试验副本的原生几何、规则或网表与候选基线不同。')
@@ -403,7 +409,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     if (!baselineDrc || baselineDrc.status === 'unknown') throw new Error('试验副本未取得完整原生 DRC 基线。')
     const trackConstraints = await readTrackConstraints(trialTarget, patch.operations)
     const viaConstraints = vias.length ? await readViaConstraints(trialTarget, vias) : undefined
-    if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm)
+    if (viaConstraints) checkDrillSpacing(before, vias, viaConstraints.holeSpacingNm, new Set(topPolygons.map(pad => pad.id)))
     signal?.throwIfAborted()
     onWrite()
     const groupId = await trialGroup(trialTarget, 'begin')
@@ -413,7 +419,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     let staged
     try {
       if (applied.readbackError) throw new Error(applied.readbackError)
-      staged = await checkStagedTrial(trialTarget, before, applied, patch, signal)
+      staged = await checkStagedTrial(trialTarget, before, applied, patch, topPolygons, signal)
       signal?.throwIfAborted()
     } catch (error) {
       // The mutation returned; no subsequent native write has been sent.
@@ -438,8 +444,10 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
         throw new Error(`试验副本提交后 DRC 检查未通过：${JSON.stringify(committedDrc)}`)
       }
       return canvas
-    }, signal)
-    if (saved.parity !== 'matched') throw new Error('试验副本保存版与实际画布不同。')
+    }, signal, topPolygons.length > 0)
+    if (saved.parity !== 'matched' || topPolygons.some(pad => !saved.topPolygonContours?.some(contour => contour.id === pad.id))) {
+      throw new Error('试验副本保存版与实际画布不同。')
+    }
     return { applied, saved, groupId, ...staged, drc: committedDrc, trackConstraints, viaConstraints }
   })
   signal?.throwIfAborted()
@@ -449,7 +457,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     const saved = await compareSavedPcb(dest, trialTarget, async () => canvas, signal)
     if (saved.parity !== 'matched' || saved.sourceRevision !== checked.saved.sourceRevision) throw new Error('试验副本重开后保存版本不同。')
     for (const { endpoints, proof } of checked.connections) {
-      const repeated = await inspectPcbConnection(trialTarget, endpoints, signal)
+      const repeated = await inspectPcbConnection(trialTarget, endpoints, signal, undefined, topPolygons)
       if (repeated.status !== 'connected' || JSON.stringify(repeated.path) !== JSON.stringify(proof.path)) {
         throw new Error('试验副本重开后未能重现铜路径。')
       }
@@ -462,7 +470,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
 }
 
 async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observation, applied: Awaited<ReturnType<typeof trialWrite>>,
-  patch: typeof patchSchema.static, signal?: AbortSignal) {
+  patch: typeof patchSchema.static, topPolygons: ReturnType<typeof topPolygonTerminals>, signal?: AbortSignal) {
   const after = await inspectEasyedaPcb(trialTarget, signal, undefined, true)
   for (const kind of ['polylines', 'arcs', 'regions', 'fills', 'pours', 'poured'] as const) {
     if (before.objects[kind].status !== 'observed' || JSON.stringify(before.objects[kind]) !== JSON.stringify(after.objects[kind])) {
@@ -516,7 +524,7 @@ async function checkStagedTrial(trialTarget: PcbInspectTarget, before: Observati
   for (const [left, right] of patch.requiredConnections) {
     const a = endpoints.get(left), b = endpoints.get(right)
     if (!a || !b) throw new Error('试验连通端点不能在实际焊盘中唯一定位。')
-    const proof = await inspectPcbConnection(trialTarget, [a, b], signal)
+    const proof = await inspectPcbConnection(trialTarget, [a, b], signal, undefined, topPolygons)
     if (proof.status !== 'connected') {
       throw new Error(`试验副本未取得实际铜线连通证据：${JSON.stringify({ endpoints: [a, b], status: proof.status, reasons: proof.reasons })}。`)
     }

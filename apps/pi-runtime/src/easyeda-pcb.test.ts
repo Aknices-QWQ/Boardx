@@ -243,6 +243,56 @@ test('lost-session recovery requires repeated read-only evidence and explicit us
   } finally { journal.close() }
 })
 
+test('lost route receipt reports exact current segment matches and does not complete or resend the route', async () => {
+  const journal = new PcbWriteJournal(':memory:')
+  const input = { action: 'write' as const, target, operationId: 'partial-route', operation: { type: 'route' as const,
+    net: 'GND', layer: 1, width: 10, points: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 10 }] } }
+  try {
+    journal.reserve(target.projectUuid, target.pcbUuid, input.operationId, input)
+    journal.invoking(target.projectUuid, input.operationId, 'closed-native-session')
+    journal.settle(target.projectUuid, input.operationId, 'reconcile_required', { details: { status: 'reconcile_required', saved: null }, isError: true })
+    const line = { PrimitiveId: 'first', Net: 'GND', Layer: 1, LineWidth: 10, StartX: 10, StartY: 0, EndX: 0, EndY: 0 }
+    let rows = [line, { ...line, PrimitiveId: 'wrong-width', LineWidth: 11, StartX: 10, StartY: 0, EndX: 10, EndY: 10 }]
+    let changeDuringConfirmation = false
+    const noDispatch = async () => assert.fail('recovery must never dispatch the original request')
+    const tool = createPcbHistoryTool(journal, target.projectUuid, noDispatch, undefined, {
+      assertSessionClosed: async id => assert.equal(id, 'closed-native-session'),
+      inspectSaved: async (requested, _signal, invoke, _folder, read) => {
+        assert.deepEqual(requested, target)
+        await invoke!('read-only')
+        read!({ objects: { lines: { status: 'observed', value: rows } }, netlist: { status: 'observed' },
+          rules: { status: 'observed' }, stackup: { status: 'observed' } } as never)
+        return { parity: 'matched', draftState: 'unmarked', pcbName: 'PCB1', sourceRevision: 'saved-revision' } as never
+      },
+      invoke: async (_code, _target, options) => { options?.beforeInvoke?.('different-session'); return undefined as never },
+      ask: async ([question]) => {
+        assert.match(question!.title, /1\/3/)
+        if (changeDuringConfirmation) rows = [{ ...line, EndX: 1 }]
+        return { answers: [{ question: question!, answer: { selected: ['接受当前状态并解除暂停'] } }], supplement: '' }
+      },
+    })
+    const read = () => tool.execute('route', { action: 'inspect_recovery', operationId: input.operationId }, undefined, undefined, undefined as never)
+    const accept = (evidenceId: string) => tool.execute('route', { action: 'resolve_recovery', operationId: input.operationId, evidenceId }, undefined, undefined, undefined as never)
+    const initial = (await read()).details as any
+    assert.deepEqual(initial.recoveryEvidence.current.segments.map((segment: any) => segment.matchingLineId), ['first', null, null])
+    rows.push({ ...line, PrimitiveId: 'duplicate' })
+    assert.match(JSON.stringify((await read()).details), /歧义/)
+    rows.pop()
+    changeDuringConfirmation = true
+    assert.match(JSON.stringify((await accept(initial.recoveryEvidence.evidenceId)).details), /确认期间/)
+    assert.equal(journal.get(target.projectUuid, input.operationId)?.status, 'reconcile_required')
+    changeDuringConfirmation = false
+    rows = [line]
+    const fresh = (await read()).details as any
+    const accepted = await accept(fresh.recoveryEvidence.evidenceId)
+    assert.equal(accepted.isError, false)
+    assert.equal((accepted.details as any).originalOutcome, 'unknown')
+    const replayed = await createPcbTool(noDispatch, journal, target.projectUuid).execute('retry', input, undefined, undefined, undefined as never)
+    assert.equal(replayed.isError, true)
+    assert.deepEqual(replayed.details, accepted.details)
+  } finally { journal.close() }
+})
+
 test('create with project only, rename literally, and delete an ordinary Board PCB', async () => {
   const {run, pcb, state} = fixture()
   const created = await run({action:'create_pcb', target:{projectUuid:target.projectUuid}})

@@ -493,18 +493,35 @@ type RecoveryOptions = {
   invoke?: typeof invokeEasyedaCli
 }
 
+type Route = Extract<NonNullable<PcbRequest['operation']>, { type: 'route' }>
+const sameCoordinate = (left: unknown, right: unknown) =>
+  typeof left === 'number' && typeof right === 'number' && Math.abs(left - right) < 1 / 25_400 / 2
+
+function matchesRouteSegment(row: Record<string, unknown>, route: Route, index: number) {
+  const a = route.points[index]!, b = route.points[index + 1]!
+  const endpoints = (start: typeof a, end: typeof a) => sameCoordinate(row.StartX, start.x) && sameCoordinate(row.StartY, start.y) &&
+    sameCoordinate(row.EndX, end.x) && sameCoordinate(row.EndY, end.y)
+  return row.Layer === route.layer && (row.Net ?? '') === route.net && sameCoordinate(row.LineWidth, route.width) &&
+    (endpoints(a, b) || endpoints(b, a))
+}
+
+type CurrentRecoveryState = { type?: 'moveComponent'; ref: string; x: number; y: number; rotation: number; layer: number } |
+  { type: 'route'; net: string; layer: number; width: number; matchedCount: number;
+    segments: { index: number; start: Route['points'][number]; end: Route['points'][number]; matchingLineId: string | null }[] }
+
 async function inspectLostSessionWrite(row: NonNullable<ReturnType<PcbWriteJournal['get']>>, options: RecoveryOptions, signal?: AbortSignal) {
   if ((row.status !== 'reconcile_required' && row.status !== 'invoking') || !row.sessionId || !row.pcbUuid) {
     throw new Error('此记录不是可人工核对的未决 PCB 写入。')
   }
   const request: unknown = JSON.parse(row.request)
-  if (!Value.Check(requestSchema, request) || request.action !== 'write' || request.operation?.type !== 'moveComponent') {
-    throw new Error('人工解除暂仅支持可独立核对的器件移动。')
+  if (!Value.Check(requestSchema, request) || request.action !== 'write' ||
+      (request.operation?.type !== 'moveComponent' && request.operation?.type !== 'route')) {
+    throw new Error('人工解除暂仅支持可独立核对的器件移动和直线走线。')
   }
   const operation = request.operation
   const assertClosed = options.assertSessionClosed ?? assertEasyedaSessionClosed
   await assertClosed(row.sessionId)
-  let current: { ref: string; x: number; y: number; rotation: number; layer: number } | undefined
+  let current: CurrentRecoveryState | undefined
   let canvasRevision: string | undefined
   let currentSessionId: string | undefined
   const capture: typeof invokeEasyedaCli = (code, selection, invocation) => (options.invoke ?? invokeEasyedaCli)(code, selection, {
@@ -516,15 +533,32 @@ async function inspectLostSessionWrite(row: NonNullable<ReturnType<PcbWriteJourn
         [data.netlist, data.rules, data.stackup].some(entry => entry.status !== 'observed')) {
       throw new Error('PCB 当前状态的原生观测不完整，保持写入暂停。')
     }
-    const parts = data.objects.components
-    const matches = parts.status === 'observed' && Array.isArray(parts.value)
-      ? parts.value.filter(item => item.PrimitiveId === operation.primitiveId) : []
-    const part = matches[0]
-    if (matches.length !== 1 || !part || typeof part.Designator !== 'string' ||
-        ![part.X, part.Y, part.Rotation, part.Layer].every(Number.isFinite)) {
-      throw new Error('无法独立核对原操作器件的当前姿态，保持写入暂停。')
+    if (operation.type === 'route') {
+      const lines = data.objects.lines
+      if (lines.status !== 'observed' || !Array.isArray(lines.value)) throw new Error('无法独立核对当前走线，保持写入暂停。')
+      const rows = lines.value
+      const used = new Set<string>()
+      const segments = operation.points.slice(1).map((end, index) => {
+        const matches = rows.filter(line => matchesRouteSegment(line, operation, index))
+        const matchingLineId: string | null = matches[0]?.PrimitiveId ?? null
+        if (matches.length > 1 || matches.length === 1 && (typeof matchingLineId !== 'string' || !matchingLineId || used.has(matchingLineId))) {
+          throw new Error('当前走线与请求线段的精确对应存在歧义，保持写入暂停。')
+        }
+        if (matchingLineId) used.add(matchingLineId)
+        return { index: index + 1, start: operation.points[index]!, end, matchingLineId }
+      })
+      current = { type: 'route', net: operation.net, layer: operation.layer, width: operation.width, matchedCount: used.size, segments }
+    } else {
+      const parts = data.objects.components
+      const matches = parts.status === 'observed' && Array.isArray(parts.value)
+        ? parts.value.filter(item => item.PrimitiveId === operation.primitiveId) : []
+      const part = matches[0]
+      if (matches.length !== 1 || !part || typeof part.Designator !== 'string' ||
+          ![part.X, part.Y, part.Rotation, part.Layer].every(Number.isFinite)) {
+        throw new Error('无法独立核对原操作器件的当前姿态，保持写入暂停。')
+      }
+      current = { ref: part.Designator, x: part.X, y: part.Y, rotation: part.Rotation, layer: part.Layer }
     }
-    current = { ref: part.Designator, x: part.X, y: part.Y, rotation: part.Rotation, layer: part.Layer }
     canvasRevision = createHash('sha256').update(JSON.stringify(data)).digest('hex')
   })
   if (!current || !canvasRevision || !currentSessionId || currentSessionId === row.sessionId || saved.parity !== 'matched' ||
@@ -543,7 +577,6 @@ async function verifyRecoveredPcbWrite(target: { projectUuid: string; pcbUuid: s
   if (input.action !== 'write' || !operation || report.applied?.length !== 1) throw new Error('暂不能独立确认该类 PCB 写入。')
   const entry = report.applied[0] as { type?: unknown; id?: unknown; to?: { x: number; y: number; rotation: number; layer: number }; segments?: { id?: unknown }[] }
   if (entry?.type !== operation.type) throw new Error('原生回执与 PCB 操作类型不一致。')
-  const close = (left: unknown, right: unknown) => typeof left === 'number' && typeof right === 'number' && Math.abs(left - right) < 1 / 25_400 / 2
   const result = await inspectSavedPcb(target, signal, undefined, undefined, data => {
     if (operation.type === 'route') {
       const { lines } = data.objects
@@ -553,11 +586,7 @@ async function verifyRecoveredPcbWrite(target: { projectUuid: string; pcbUuid: s
       }
       for (const [index, segment] of entry.segments.entries()) {
         const row = lines.value.find(item => item.PrimitiveId === segment.id)
-        const a = operation.points[index]!, b = operation.points[index + 1]!
-        const endpoints = (start: typeof a, end: typeof a) => close(row.StartX, start.x) && close(row.StartY, start.y) &&
-          close(row.EndX, end.x) && close(row.EndY, end.y)
-        if (!row || typeof segment.id !== 'string' || row.Layer !== operation.layer || (row.Net ?? '') !== operation.net || !close(row.LineWidth, operation.width) ||
-            (!endpoints(a, b) && !endpoints(b, a))) throw new Error('实际走线与原请求不一致。')
+        if (!row || typeof segment.id !== 'string' || !matchesRouteSegment(row, operation, index)) throw new Error('实际走线与原请求不一致。')
       }
     } else {
       const { components } = data.objects
@@ -565,8 +594,9 @@ async function verifyRecoveredPcbWrite(target: { projectUuid: string; pcbUuid: s
         ? components.value.find(item => item.PrimitiveId === entry.id) : undefined
       const to = entry.to
       const expectedId = operation.type === 'moveComponent' ? operation.primitiveId : entry.id
-      if (!row || typeof expectedId !== 'string' || row.PrimitiveId !== expectedId || !to || !close(row.X, operation.x ?? to.x) || !close(row.Y, operation.y ?? to.y) ||
-          row.Layer !== (operation.layer ?? to.layer) || !close((row.Rotation - (operation.rotation ?? to.rotation)) % 360, 0)) {
+      if (!row || typeof expectedId !== 'string' || row.PrimitiveId !== expectedId || !to || !sameCoordinate(row.X, operation.x ?? to.x) ||
+          !sameCoordinate(row.Y, operation.y ?? to.y) || row.Layer !== (operation.layer ?? to.layer) ||
+          !sameCoordinate((row.Rotation - (operation.rotation ?? to.rotation)) % 360, 0)) {
         throw new Error('实际器件位置、图层或角度与原请求不一致。')
       }
     }
@@ -604,8 +634,11 @@ export function createPcbHistoryTool(journal: PcbWriteJournal, projectUuid: stri
           if (input.evidenceId !== evidence.evidenceId) throw new Error('恢复证据版本已变化，保持写入暂停。')
           const accept = '接受当前状态并解除暂停'
           const { current, saved } = evidence
+          const display = current.type === 'route'
+            ? `走线 ${current.net.slice(0, 40) || '无网络'} L${current.layer}，当前精确匹配 ${current.matchedCount}/${current.segments.length} 段；未匹配段不会补画`
+            : `${current.ref.slice(0, 40)} 当前 (${current.x}, ${current.y}) mil，层 ${current.layer}，${current.rotation}°`
           const answer = await recovery.ask!([{ type: 'single', options: [accept, '保持写入暂停'],
-            title: `${saved.pcbName.slice(0, 40)}：${current.ref.slice(0, 40)} 当前 (${current.x}, ${current.y}) mil，层 ${current.layer}，${current.rotation}°；保存版匹配（${saved.sourceRevision.slice(0, 12)}）。接受当前状态会解除暂停；原操作不会重发，也不会标为成功。`,
+            title: `${saved.pcbName.slice(0, 40)}：${display}；保存版匹配（${saved.sourceRevision.slice(0, 12)}）。接受当前状态会解除暂停；原操作不会重发，也不会标为成功。`,
           }], signal)
           signal?.throwIfAborted()
           const selected = answer?.answers[0]?.answer

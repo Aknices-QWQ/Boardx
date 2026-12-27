@@ -20,6 +20,9 @@ const boundsOf = (points: number[][], radius: number): Bounds => {
   return [Math.min(...x) - radius, Math.min(...y) - radius, Math.max(...x) + radius, Math.max(...y) + radius]
 }
 const intersects = (a: Bounds, b: Bounds) => a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+// Region bounds round outward. Keep at least one nanometre clear of that rounding and the boundary.
+const insideRegion = (copper: Bounds, region: Bounds) => copper[0] > region[0] + 1 && copper[1] > region[1] + 1 &&
+  copper[2] < region[2] - 1 && copper[3] < region[3] - 1
 
 function regionBounds(shape: RuleRow): Bounds {
   const path: unknown = shape.path
@@ -135,12 +138,18 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
     const padBox = boundsOf([pad.centerNm], 0).map((v, i) => v + (i < 2 ? -1 : 1) * pad.sizeNm[i % 2]! / 2) as Bounds
     const traceBox = boundsOf([a, b], track.widthNm / 2)
     const matchedRegions = regionRules.filter(region => intersects(traceBox, region.box) || intersects(padBox, region.box))
+    const exactPair = matchedPairs.length === 1 && matchedPairs[0]?.exact
     // Native DRC gives one exact pair precedence over a synchronized class on one side.
-    const overridesClass = !matchedRegions.length && matchedPairs.length === 1 && matchedPairs[0]?.exact &&
+    const overridesClass = !matchedRegions.length && exactPair &&
       ((trackRules.length === 0 && synchronizedClass(padRules)) || (padRules.length === 0 && synchronizedClass(trackRules)))
+    // A lone spacing region takes precedence only for an entirely contained pair with no competing network bindings.
+    const region = matchedRegions[0]
+    const overridesPair = exactPair && !trackRules.length && !padRules.length && matchedRegions.length === 1 && region &&
+      insideRegion(traceBox, region.box) && insideRegion(padBox, region.box)
     const options = [fallback]
     if (!overridesClass) options.push(...trackRules, ...padRules)
-    options.push(...matchedPairs.map(({ spacing }) => spacing), ...matchedRegions.map(({ spacing }) => spacing))
+    if (!overridesPair) options.push(...matchedPairs.map(({ spacing }) => spacing))
+    options.push(...matchedRegions.map(({ spacing }) => spacing))
     return options.reduce((strictest, current) => current.clearanceNm > strictest.clearanceNm ? current : strictest)
   }
 }

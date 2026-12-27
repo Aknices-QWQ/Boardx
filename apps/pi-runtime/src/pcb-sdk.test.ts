@@ -93,6 +93,27 @@ test('an exact native network pair takes precedence over a synchronized class ev
   assert.equal(withRegion(track, [0, 0], [1, 0], pad).rule, 'classRule')
 })
 
+test('a single spacing region takes precedence over an exact net pair only when it fully contains both copper objects', () => {
+  const table = (gap: number, isSetDefault = false) => ({ isSetDefault, unit: 'mm', row: ['SMD Pad'], column: ['Track'],
+    tables: { '1': { status: 1, content: [[gap]] } } })
+  const config = { Spacing: { 'Safe Spacing': { standard: table(0.15, true), low: table(0.85), high: table(1.35) } } }
+  const nets = ['+3V3', 'GND'].map(name => ({ name, type: 'net', 'Safe Spacing': 'default' }))
+  const pair = { net1: { type: 'net', name: '+3V3' }, net2: { type: 'net', name: 'GND' }, rule: 'high' }
+  const region = { name: 'r', constraintName: 'local', 'Safe Spacing': 'low' }
+  const shape = { PrimitiveId: 'r', RegionName: 'local', Layer: 2, RuleType: [9], path: ['R', 0, 100, 100, 100, 0, 0] }
+  const track = { net: 'GND', widthNm: 127_000 }
+  const pad = { id: 'p', ownerId: 'c', net: '+3V3', centerNm: [1_700_000, 1_100_000], sizeNm: [1_200_000, 600_000] }
+  const a = [700_000, 2_000_000], b = [1_400_000, 2_000_000]
+  const choose = bottomPadSpacingRules(config, { nets, pairs: [pair], regions: [region] }, [shape])
+  assert.deepEqual(choose(track, a, b, pad), { rule: 'low', source: 'region', name: 'local', regionId: 'r', clearanceNm: 850_000 })
+  assert.equal(choose(track, [63_500, a[1]!], b, pad).source, 'netPair')
+  assert.equal(choose(track, a, b, { ...pad, centerNm: [2_000_000, 1_100_000] }).source, 'netPair')
+  assert.equal(choose(track, a, [2_600_000, b[1]!], pad).source, 'netPair')
+  const overlap = bottomPadSpacingRules(config, { nets, pairs: [pair], regions: [region, { ...region, name: 'r2', constraintName: 'overlap' }] },
+    [shape, { ...shape, PrimitiveId: 'r2', RegionName: 'overlap' }])
+  assert.equal(overlap(track, a, b, pad).source, 'netPair')
+})
+
 test('verified PCB copy publication binds file contents and recovers a lost move response without overwriting', { skip: process.platform !== 'win32' }, async t => {
   const { root } = await fixture(t, '')
   const folder = join(root, 'trial')

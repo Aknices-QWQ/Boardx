@@ -6,7 +6,7 @@ Boardx 是基于 Tauri、React、Rust 和 Pi Runtime 的自主硬件设计工作
 
 ## 当前阶段
 
-`REQ-076` 已完成：不修改 `AGENTS.md`，通过 `scripts/daily-github-push.ps1` 和 Windows 计划任务 `Boardx-DailyGitHubPush` 每日 23:30 检查并推送本地 `main` 到 GitHub `origin/main`；仅推送已提交内容，使用系统代理，不强制推送，失败写入 `.boardx/daily-github-push.log`。见 `DEC-047`、`CHANGE-261`。
+`REQ-076` 已完成：通过 `scripts/daily-github-push.ps1` 和 Windows 计划任务 `Boardx-DailyGitHubPush` 每日 23:30 检查并推送本地 `main` 到 GitHub `origin/main`；仅推送已提交内容，没有系统代理时停止，失败写入 `.boardx/daily-github-push.log`。见 `DEC-047`、`CHANGE-264`。
 
 `REQ-075` 已完成：Boardx 第一方代码和自有 `schematic` SDK 随附副本采用 AGPL-3.0-only 及第 7 条来源署名和衍生版本标识条款，Tauri 构建包含两份许可文件。见 `DEC-046`、`CHANGE-263`。
 
@@ -205,7 +205,7 @@ Boardx 是基于 Tauri、React、Rust 和 Pi Runtime 的自主硬件设计工作
 
 ## 最近更新
 
-2026-12-27 完成 `REQ-076`：创建每日 23:30 的 Windows 计划任务自动推送 `main` 到 GitHub，不修改 `AGENTS.md`，并首次提交当前工作区改动。见 `DEC-047`、`CHANGE-261`。
+2026-12-27 完成 `REQ-076`：创建每日 23:30 的 Windows 计划任务自动推送 `main` 到 GitHub，并创建首次快照 `796015b`。见 `DEC-047`、`CHANGE-264`。
 
 2026-12-27 完成 `REQ-075`：Boardx 自有代码采用 AGPL-3.0-only 和来源保护附加条款。见 `DEC-046`、`CHANGE-261`。
 

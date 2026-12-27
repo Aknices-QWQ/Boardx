@@ -374,7 +374,7 @@
 ## DEC-047：以 Windows 每日计划任务自动推送 main 到 GitHub
 
 - 决定：不修改 `AGENTS.md`；新增 `scripts/daily-github-push.ps1` 和 Windows 计划任务 `Boardx-DailyGitHubPush`，每日 23:30（本机时区）检查并推送本地 `main` 到 `origin/main`。仅在存在未推送提交时执行普通推送；使用系统代理，不使用强制推送，不自动提交未提交改动，失败写入日志并保留现状。
-- 状态：已实施，见 `CHANGE-261`。
+- 状态：已实施，见 `CHANGE-264`。
 - 依据：用户于 2026-12-27 在当前对话授予“最高权限”，表示可不修改 `AGENTS.md`、创建定时任务即可，方案由模型选择，并要求先提交一次。
 - 日期：2026-12-27
-- 关联记录：`REQ-072`、`REQ-076`、`CHANGE-261`。
+- 关联记录：`REQ-072`、`REQ-076`、`CHANGE-264`。

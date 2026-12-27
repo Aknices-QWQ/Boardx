@@ -1654,18 +1654,18 @@
 - 验证：GNU 正文逐字节一致；核对 152 个文件去除新增声明后与工作区原内容一致；前端构建、Pi Runtime 类型检查、聊天测试 7/7、Tauri 离线 `cargo check` 通过，并检查 Tauri 构建输出的两份许可文件。未发布。
 - 操作者：OpenCode
 
-### 2026-12-27 | CHANGE-261
-
-- 对象：新增 `REQ-076`、`DEC-047`（`.project/requirements.md`、`.project/decisions.md`）、`scripts/daily-github-push.ps1`、Windows 计划任务 `Boardx-DailyGitHubPush`、`.gitignore`、项目摘要，以及本次整库提交。
-- 变化：新增每日 GitHub 自动推送任务（每日 23:30 检查并推送 `main` 到 `origin/main`），不修改 `AGENTS.md`；首次提交并推送当前工作区改动。
-- 依据：用户在当前对话明确说出“最高权限”，同意创建定时任务并说“先提交一次”；由模型决定采用 Windows 计划任务。
-- 验证：计划任务已注册；脚本首次实跑完成推送；`git status` 与推送结果已核对。
-- 操作者：OpenCode
-
 ### 2026-12-27 | CHANGE-263
 
 - 对象：`REQ-075`、`DEC-046`、项目摘要、随 Boardx 分发的 `schematic` SDK、README 和附加许可条款。
 - 变化：将此前待确认的 SDK 副本纳入 Boardx 自有代码授权范围，保留作者署名、原项目链接和版本记录。
 - 依据：用户确认 SDK 为本人编写，要求继续应用许可证。
 - 验证：15 个 SDK 源文件去除新增许可声明后与原内容一致；许可链接、Python 与 EDA 脚本语法、Pi Runtime SDK 定向测试 2/2、Tauri 离线 `cargo check` 通过。
+- 操作者：OpenCode
+
+### 2026-12-27 | CHANGE-264
+
+- 对象：`REQ-076`、`DEC-047`、`scripts/daily-github-push.ps1`、Windows 计划任务 `Boardx-DailyGitHubPush`、`.gitignore`、项目摘要及首次快照 `796015b`。
+- 变化：注册每日 23:30 推送已提交的 `main` 至 `origin/main` 的 Windows 任务。脚本核对远端、不强制推送，缺少系统 HTTPS 代理时停止；日志写到 `.boardx/daily-github-push.log`。更正本项之前与许可证工作重复分配的 `CHANGE-261` 编号。
+- 依据：用户授权创建定时任务、自行选择做法并先提交一次。
+- 验证：5 个已有提交和快照 `796015b` 已推送到 GitHub。PowerShell 语法检查及模拟代理缺失、远端不符、无待推送提交、分支分叉和正常推送的测试通过。
 - 操作者：OpenCode

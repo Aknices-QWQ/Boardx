@@ -2,19 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
 
-[CmdletBinding()]
-param(
-    [string]$Repository = '',
-    [string]$Remote = 'origin',
-    [string]$Branch = 'main'
-)
-
-if (-not $Repository) {
-    $Repository = Split-Path -Parent $PSScriptRoot
-}
-
+$repository = Split-Path -Parent $PSScriptRoot
+$expectedUrl = 'https://github.com/Aknices-QWQ/Boardx'
 $ErrorActionPreference = 'Continue'
-try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
 
 $logDir = Join-Path $Repository '.boardx'
 $logFile = Join-Path $logDir 'daily-github-push.log'
@@ -31,49 +21,61 @@ function Write-Log([string]$Message) {
 try {
     $git = (Get-Command git.exe -ErrorAction Stop).Source
 
-    # Use the existing proxy environment; otherwise fall back to the Windows system proxy.
-    if (-not $env:HTTPS_PROXY -and -not $env:https_proxy -and -not $env:HTTP_PROXY -and -not $env:http_proxy) {
-        try {
-            $inet = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop
-            if ($inet.ProxyEnable -eq 1 -and $inet.ProxyServer) {
-                $server = [string]$inet.ProxyServer
-                if ($server -match '=') {
-                    $httpsEntry = ($server -split ';' | Where-Object { $_ -match '^https=' } | Select-Object -First 1)
-                    if ($httpsEntry) { $server = $httpsEntry.Substring($httpsEntry.IndexOf('=') + 1) }
-                }
-                if ($server -notmatch '^[a-zA-Z]+://') { $server = 'http://' + $server }
-                $env:HTTP_PROXY = $server
-                $env:HTTPS_PROXY = $server
-            }
-        } catch {
-            Write-Log ("Proxy settings could not be read: " + $_.Exception.Message)
-        }
+    $settings = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop
+    $proxy = [string]$settings.ProxyServer
+    if ($proxy.Contains('=')) {
+        $httpsEntry = $proxy.Split(';') | Where-Object { $_ -match '^https=' } | Select-Object -First 1
+        $proxy = $httpsEntry -replace '^https=', ''
     }
+    if ($settings.ProxyEnable -ne 1 -or $proxy -notmatch '^(https?://)?(\[[0-9a-f:]+\]|[a-z0-9.-]+):\d+$') {
+        throw 'No explicit Windows system proxy for HTTPS is configured.'
+    }
+    if ($proxy -notmatch '^https?://') { $proxy = "http://$proxy" }
+    $env:HTTPS_PROXY = $proxy
+    $env:HTTP_PROXY = $proxy
+    $env:NO_PROXY = ''
+    $env:GIT_TERMINAL_PROMPT = '0'
+    $env:GCM_INTERACTIVE = 'never'
+    $networkConfig = @('-c', "http.proxy=$proxy", '-c', "http.$expectedUrl.proxy=$proxy",
+        '-c', "remote.origin.proxy=$proxy", '-c', 'http.followRedirects=false',
+        '-c', 'http.lowSpeedLimit=1024', '-c', 'http.lowSpeedTime=90')
 
-    Push-Location -LiteralPath $Repository
+    Push-Location -LiteralPath $repository -ErrorAction Stop
     try {
-        $localRef = "refs/heads/$Branch"
-        $remoteRef = "refs/remotes/$Remote/$Branch"
-        $head = (& $git rev-parse --verify $localRef 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { throw "Local branch '$Branch' not found: $head" }
-        Write-Log "Checking $Remote/$Branch against local $Branch ($head)."
+        $fetchUrl = & $git remote get-url --all origin
+        if ($LASTEXITCODE -ne 0 -or @($fetchUrl).Count -ne 1 -or $fetchUrl -cne $expectedUrl) {
+            throw 'origin does not point to the expected GitHub repository.'
+        }
+        $pushUrl = & $git remote get-url --push --all origin
+        if ($LASTEXITCODE -ne 0 -or @($pushUrl).Count -ne 1 -or $pushUrl -cne $expectedUrl) {
+            throw 'The push URL for origin does not match the expected GitHub repository.'
+        }
 
-        $fetchOutput = (& $git fetch --no-tags $Remote 2>&1 | Out-String).Trim()
+        $localRef = 'refs/heads/main'
+        $head = (& $git rev-parse --verify $localRef 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw "Local main branch not found: $head" }
+        Write-Log "Checking origin/main against local main ($head)."
+
+        $fetchOutput = (& $git @networkConfig fetch --no-tags --no-recurse-submodules origin refs/heads/main 2>&1 | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { throw "git fetch failed: $fetchOutput" }
 
-        $aheadText = (& $git rev-list --count "${remoteRef}..${localRef}" 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { throw "git rev-list failed: $aheadText" }
-        $ahead = [int]$aheadText
-        if ($ahead -eq 0) {
-            Write-Log "Nothing to push; $Remote/$Branch is up to date."
+        $remoteHead = (& $git rev-parse --verify refs/remotes/origin/main 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw "Could not resolve origin/main: $remoteHead" }
+        & $git merge-base --is-ancestor $head $remoteHead
+        if ($LASTEXITCODE -eq 0) {
+            Write-Log 'Nothing to push; origin/main already contains local main.'
             return
         }
+        & $git merge-base --is-ancestor $remoteHead $head
+        if ($LASTEXITCODE -ne 0) { throw 'Local main and origin/main have diverged or cannot be compared.' }
 
-        Write-Log "Pushing $ahead commit(s) from $Branch to $Remote/$Branch."
-        $pushOutput = (& $git push --porcelain $Remote "${localRef}:refs/heads/$Branch" 2>&1 | Out-String).Trim()
+        Write-Log "Pushing $head to origin/main."
+        # Send normal-sized packs with a content length for compatibility with the system proxy.
+        $pushConfig = @('-c', 'http.version=HTTP/1.1', '-c', 'http.postBuffer=134217728',
+            '-c', 'remote.origin.mirror=false')
+        $pushOutput = (& $git @networkConfig @pushConfig push --porcelain --no-follow-tags --recurse-submodules=no origin "${head}:$localRef" 2>&1 | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { throw "git push failed: $pushOutput" }
-        $newHead = (& $git rev-parse --short $localRef 2>&1 | Out-String).Trim()
-        Write-Log "Push succeeded; $Remote/$Branch now includes $Branch $newHead."
+        Write-Log "Push succeeded; origin/main now includes $head."
     } finally {
         Pop-Location
     }

@@ -6,7 +6,7 @@ import { inflateRawSync } from 'node:zlib'
 import { digest } from './design-store.js'
 import { invokeEasyedaCli } from './easyeda-cli.js'
 import type { PcbInspectTarget } from './pcb-inspect.js'
-import type { BottomSmdPad, FootprintFill, FootprintTrack, NonPlatedSlot, PouredContour } from './pcb-saved-source.js'
+import { rectangleBounds, type BottomSmdPad, type FootprintFill, type FootprintTrack, type NonPlatedSlot, type PouredContour } from './pcb-saved-source.js'
 
 const maxArchive = 2 * 1024 * 1024
 // A flash origin and its macro vertices are each quantized on the 10 nm export grid.
@@ -34,7 +34,7 @@ return btoa(bytes);`, { projectUuid: target.projectUuid, documentId: target.pcbU
   return Buffer.from(encoded, 'base64')
 }
 
-function unzipEvidence(archive: Buffer) {
+function unzipEvidence(archive: Buffer, requested: readonly string[] = members) {
   const invalid = () => new Error('无法核对嘉立创制造包的 ZIP 目录。')
   if (archive.length < 22 || archive.length > maxArchive) throw invalid()
   const end = archive.length - 22
@@ -44,16 +44,18 @@ function unzipEvidence(archive: Buffer) {
   if (count > 128 || archive.readUInt16LE(end + 8) !== count || cursor + archive.readUInt32LE(end + 12) !== end) throw invalid()
   const directoryStart = cursor
   const found = new Map<string, string>()
+  let expanded = 0
   for (let i = 0; i < count; i++) {
     if (cursor + 46 > end || archive.readUInt32LE(cursor) !== 0x02014b50) throw invalid()
     const nameEnd = cursor + 46 + archive.readUInt16LE(cursor + 28)
     const next = nameEnd + archive.readUInt16LE(cursor + 30) + archive.readUInt16LE(cursor + 32)
     if (next > end) throw invalid()
     const name = archive.toString('utf8', cursor + 46, nameEnd)
-    if (members.some(member => member === name)) {
+    if (requested.includes(name)) {
       const size = archive.readUInt32LE(cursor + 24), packed = archive.readUInt32LE(cursor + 20)
       const method = archive.readUInt16LE(cursor + 10), entry = archive.readUInt32LE(cursor + 42)
-      if (found.has(name) || size > maxArchive || (method !== 0 && method !== 8) ||
+      expanded += size
+      if (found.has(name) || size > maxArchive || expanded > 8 * maxArchive || (method !== 0 && method !== 8) ||
           (archive.readUInt16LE(cursor + 8) & 1) !== 0 || entry + 30 > directoryStart || archive.readUInt32LE(entry) !== 0x04034b50) throw invalid()
       const dataAt = entry + 30 + archive.readUInt16LE(entry + 26) + archive.readUInt16LE(entry + 28)
       if (dataAt + packed > directoryStart) throw invalid()
@@ -64,8 +66,8 @@ function unzipEvidence(archive: Buffer) {
     }
     cursor = next
   }
-  if (cursor !== end || found.size !== members.length) throw invalid()
-  return members.map(name => found.get(name)!)
+  if (cursor !== end || found.size !== requested.length) throw invalid()
+  return requested.map(name => found.get(name)!)
 }
 
 const decimal = '-?\\d{1,5}(?:\\.\\d{1,8})?'
@@ -74,6 +76,7 @@ const roundNm = (mm: string) => Math.round(Number(mm) * 1_000_000)
 const box = (points: Point[], rx = 0, ry = rx): Box => [Math.min(...points.map(p => p[0]!)) - rx,
   Math.min(...points.map(p => p[1]!)) - ry, Math.max(...points.map(p => p[0]!)) + rx, Math.max(...points.map(p => p[1]!)) + ry]
 const touches = (a: Box, b: Box) => a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+const close = (a: Point, b: Point) => a.every((coordinate, i) => Math.abs(coordinate - b[i]!) <= exportToleranceNm)
 
 function drillCuts(source: string, plating: string) {
   const lines = source.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean)
@@ -114,7 +117,6 @@ export function confirmNonPlatedSlots(archive: Buffer, slots: NonPlatedSlot[]) {
   const used = new Set<number>()
   const verified = slots.map(slot => {
     const points = [slot.startNm, slot.endNm]
-    const close = (a: Point, b: Point) => a.every((coord, i) => Math.abs(coord - b[i]!) <= exportToleranceNm)
     const matches = unplated.flatMap((cut, i) => cut.points.length === 2 && Math.abs(cut.widthNm - slot.widthNm) <= exportToleranceNm &&
       (close(points[0]!, cut.points[0]!) && close(points[1]!, cut.points[1]!) ||
        close(points[0]!, cut.points[1]!) && close(points[1]!, cut.points[0]!)) ? [i] : [])
@@ -127,17 +129,21 @@ export function confirmNonPlatedSlots(archive: Buffer, slots: NonPlatedSlot[]) {
   return { exportDigest: digest(archive), slots: verified }
 }
 
-function copperEvidence(source: string) {
+type RoundFlash = { centerNm: Point; diameterNm: number }
+type CopperOperation = { bounds: Box; contourNm?: Point[]; clear?: boolean; roundFlash?: RoundFlash }
+
+function copperEvidence(source: string, allowClearRegions = false) {
   type Aperture = { polygon?: Point[]; flash?: { shape: 'R' | 'O'; sizeNm: Point }; circleNm?: number; rx: number; ry: number }
   const macros = new Map<string, Point[]>()
   const apertures = new Map<string, Aperture>()
-  const flashes: Point[][] = [], bounds: Box[] = []
+  const flashes: Point[][] = [], operations: CopperOperation[] = []
   const smdFlashes: { centerNm: Point; sizeNm: Point; shape: 'R' | 'O' }[] = []
+  const roundFlashes: RoundFlash[] = []
   const tracks: { pointsNm: Point[]; widthNm: number }[] = []
   const regions: Point[][] = []
   let region: Point[] | undefined
   let selected: Aperture | undefined
-  let format = false, metric = false, last: Point | undefined
+  let format = false, metric = false, clear = false, last: Point | undefined
   const lines = source.trim().split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('G04'))
   if (lines.pop() !== 'M02*') throw new Error('缺少制造铜层文件结束标记。')
   for (const line of lines) {
@@ -146,8 +152,8 @@ function copperEvidence(source: string) {
     if (!metric) throw new Error('制造铜层单位或精度不受支持。')
     if (region) {
       if (line === 'G37*' && region.length >= 4 && String(region.pop()) === String(region[0])) {
-        regions.push(region)
-        bounds.push(box(region, exportToleranceNm))
+        if (!clear) regions.push(region)
+        operations.push({ bounds: box(region, exportToleranceNm), contourNm: region, clear })
         region = undefined
         last = undefined
         continue
@@ -158,7 +164,8 @@ function copperEvidence(source: string) {
       continue
     }
     if (line === 'G36*') { region = []; continue }
-    if (line === 'G75*' || line === '%LPD*%') continue
+    if (line === '%LPD*%' || allowClearRegions && line === '%LPC*%') { clear = line === '%LPC*%'; continue }
+    if (line === 'G75*') continue
     const macro = /^%AM(PolygonMacro\d+)\*4,1,(\d+),([^*]+)\*%$/.exec(line)
     if (macro) {
       const coordinates = macro[3]!.split(',')
@@ -185,23 +192,116 @@ function copperEvidence(source: string) {
     const choose = /^G54D(\d+)\*$/.exec(line)
     if (choose && apertures.has(choose[1]!)) { selected = apertures.get(choose[1]!); last = undefined; continue }
     const move = /^G01X(-?\d{1,9})Y(-?\d{1,9})D0([123])\*$/.exec(line)
-    if (!move || !selected) throw new Error('制造铜层指令超出可核验范围。')
+    if (!move || !selected || clear) throw new Error('制造铜层指令超出可核验范围。')
     const point = [Number(move[1]) * 10, Number(move[2]) * 10]
     if (move[3] === '3' && selected.polygon) {
       const polygon = selected.polygon.map(([x, y]) => [x! + point[0]!, y! + point[1]!])
-      flashes.push(polygon); bounds.push(box(polygon, exportToleranceNm))
+      flashes.push(polygon); operations.push({ bounds: box(polygon, exportToleranceNm) })
     } else if (move[3] === '3') {
       if (selected.flash) smdFlashes.push({ centerNm: point, ...selected.flash })
-      bounds.push(box([point], selected.rx + exportToleranceNm, selected.ry + exportToleranceNm))
+      const roundFlash = selected.circleNm ? { centerNm: point, diameterNm: selected.circleNm } : undefined
+      if (roundFlash) roundFlashes.push(roundFlash)
+      operations.push({ bounds: box([point], selected.rx + exportToleranceNm, selected.ry + exportToleranceNm), roundFlash })
     } else if (move[3] === '1') {
       if (!last || selected.polygon) throw new Error('制造铜层线段无法核验。')
       if (selected.circleNm) tracks.push({ pointsNm: [last, point], widthNm: selected.circleNm })
-      bounds.push(box([last, point], selected.rx + exportToleranceNm, selected.ry + exportToleranceNm))
+      operations.push({ bounds: box([last, point], selected.rx + exportToleranceNm, selected.ry + exportToleranceNm) })
     }
     last = point
   }
   if (!metric || region) throw new Error('制造铜层单位、精度或区域结束标记不受支持。')
-  return { flashes, bounds, smdFlashes, tracks, regions }
+  return { flashes, bounds: operations.map(op => op.bounds), operations, smdFlashes, roundFlashes, tracks, regions }
+}
+
+type ViaArtworkTarget = { id: string; centerNm: Point; holeNm: number; landNm: number }
+type LaunchArtworkTarget = { id: string; layer: number; pointsNm: [Point, Point]; widthNm: number }
+
+function matchesStroke(a: { pointsNm: Point[]; widthNm: number }, b: { pointsNm: Point[]; widthNm: number }) {
+  const [p, q] = a.pointsNm as [Point, Point], [u, v] = b.pointsNm as [Point, Point]
+  return Math.abs(a.widthNm - b.widthNm) <= exportToleranceNm && (close(p, u) && close(q, v) || close(p, v) && close(q, u))
+}
+
+/** Local proof of an ordinary via's outer lands, plated hit and directly attached round strokes. */
+export function confirmThroughViaArtwork(archive: Buffer, via: ViaArtworkTarget, traces: LaunchArtworkTarget[]) {
+  const [top, bottom, pth, npth] = unzipEvidence(archive)
+  const fault = (message: string) => new Error(`制造包无法核验通孔 ${via.id}：${message}。`)
+  const viaBounds = box([via.centerNm], via.holeNm / 2 + exportToleranceNm)
+  const plated = drillCuts(pth!, 'PLATED').filter(cut => touches(drillBox(cut), viaBounds))
+  const selected = plated[0]
+  if (plated.length !== 1 || !selected || selected.points.length !== 1 || !close(selected.points[0]!, via.centerNm) ||
+      Math.abs(selected.widthNm - via.holeNm) > exportToleranceNm || drillBounds(npth!, 'NON_PLATED').some(bounds => touches(bounds, viaBounds))) {
+    throw fault('没有唯一且尺寸一致的镀通圆孔')
+  }
+  const layers = [top!, bottom!].map((text, index) => {
+    const layer = index + 1
+    const { roundFlashes, tracks, regions } = copperEvidence(text)
+    const flashes = roundFlashes.filter(flash => close(flash.centerNm, via.centerNm))
+    const flash = flashes[0]
+    if (flashes.length !== 1 || !flash || Math.abs(flash.diameterNm - via.landNm) > exportToleranceNm) {
+      throw fault(`第 ${layer} 层没有唯一且尺寸一致的圆形闪绘`)
+    }
+    const launches = traces.filter(trace => trace.layer === layer)
+    if (launches.some(trace => tracks.filter(stroke => matchesStroke(trace, stroke)).length !== 1)) {
+      throw fault(`第 ${layer} 层的接入走线与保存版不一致`)
+    }
+    return { layer, artworkDigest: digest(Buffer.from(text)), flash, launches, darkRegionCount: regions.length }
+  })
+  return { exportDigest: digest(archive), platedDrillDigest: digest(Buffer.from(pth!)),
+    nonPlatedDrillDigest: digest(Buffer.from(npth!)), platedHit: { centerNm: selected.points[0]!, diameterNm: selected.widthNm }, layers }
+}
+
+type ReferencePour = { id: string; ownerId: string; layer: number; net: string; contourNm: Point[]; holesNm: Point[][] }
+
+// A strict containment margin keeps equality/quantization from turning a copper edge into covered area.
+const contains = (outer: Box, inner: Box) => inner[0] > outer[0] + exportToleranceNm && inner[1] > outer[1] + exportToleranceNm &&
+  inner[2] < outer[2] - exportToleranceNm && inner[3] < outer[3] - exportToleranceNm
+
+/** Verify a rectangular plane with one clear rectangular opening and an optional concentric land.
+ * The selected window must be free of all other inner artwork and other drilled objects. */
+export function confirmViaReferenceArtwork(archive: Buffer, via: ViaArtworkTarget, plane: ReferencePour, windowNm: Box,
+  innerMembers: { layer: number; name: string }[]) {
+  const error = (reason: string) => new Error(`通孔 ${via.id} 内层制造回流几何无法核验：${reason}。`)
+  const names = innerMembers.map(member => member.name)
+  if (!names.length || names.some(name => typeof name !== 'string' || !/^[A-Za-z0-9_. -]+\.(?:gbr|g\d+|g\dl)$/i.test(name) ||
+        members.some(member => member.toLowerCase() === name.toLowerCase())) ||
+      new Set(names.map(name => name.toLowerCase())).size !== names.length || new Set(innerMembers.map(row => row.layer)).size !== names.length) {
+    throw error('制造包内层成员映射不唯一或无效')
+  }
+  const copperBox = rectangleBounds(plane.contourNm) as Box | undefined
+  const opening = plane.holesNm.length === 1 ? rectangleBounds(plane.holesNm[0]!) as Box | undefined : undefined
+  const landBounds = box([via.centerNm], via.landNm / 2)
+  if (!copperBox || !opening || windowNm.length !== 4 || !windowNm.every(Number.isSafeInteger) ||
+      !contains(copperBox, windowNm) || !contains(windowNm, opening) || !contains(opening, landBounds)) {
+    throw error('需要完整包住窗口、反焊盘及通孔的正交矩形铜面')
+  }
+  if (!innerMembers.some(row => row.layer === plane.layer)) throw error('未映射参考铜层')
+  const [pth, npth, ...copper] = unzipEvidence(archive, [...members.slice(2), ...names])
+  const others = drillCuts(pth!, 'PLATED').filter(cut => cut.points.length !== 1 || !close(cut.points[0]!, via.centerNm) ||
+    Math.abs(cut.widthNm - via.holeNm) > exportToleranceNm)
+  if ([...others, ...drillCuts(npth!, 'NON_PLATED')].some(cut => touches(windowNm, drillBox(cut)))) {
+    throw error('窗口有其它钻孔或回流孔，不能作为单通孔')
+  }
+  const layers = innerMembers.map(({ layer, name }, index) => {
+    const text = copper[index]!
+    const { operations } = copperEvidence(text, true)
+    const local = operations.filter(op => touches(windowNm, op.bounds))
+    const evidence = { layer, name, artworkDigest: digest(Buffer.from(text)) }
+    if (layer !== plane.layer) {
+      if (local.length) throw error(`第 ${layer} 层窗口内有额外铜或清除指令`)
+      return { ...evidence, status: 'empty_in_window' as const }
+    }
+    const [dark, clear, land] = local
+    if (!dark?.contourNm || dark.clear || !sameContour(plane.contourNm, dark.contourNm) ||
+        !clear?.contourNm || !clear.clear || !sameContour(plane.holesNm[0]!, clear.contourNm) || local.length > 3 ||
+        land && (!land.roundFlash || !close(land.roundFlash.centerNm, via.centerNm) ||
+          Math.abs(land.roundFlash.diameterNm - via.landNm) > exportToleranceNm)) {
+      throw error('参考层必须按顺序绘制匹配保存版的深色铜面、清除反焊盘、可选同心圆焊盘，窗口内无其它图形')
+    }
+    return { ...evidence, status: 'reference' as const, innerLand: land?.roundFlash ?? null }
+  })
+  return { windowNm, artworkToleranceNm: exportToleranceNm, layers, reference: { layer: plane.layer, id: plane.id, ownerId: plane.ownerId, net: plane.net,
+    copperBoundsNm: copperBox, antipadBoundsNm: opening, minimumClearanceToLandNm:
+      Math.min(landBounds[0] - opening[0], landBounds[1] - opening[1], opening[2] - landBounds[2], opening[3] - landBounds[3]) } }
 }
 
 export function confirmFootprintFills(archive: Buffer, fills: FootprintFill[]) {
@@ -226,16 +326,13 @@ export function confirmFootprintFills(archive: Buffer, fills: FootprintFill[]) {
 export function confirmFootprintTracks(archive: Buffer, tracks: FootprintTrack[]) {
   const layers = unzipEvidence(archive)
   const drills = [...drillBounds(layers[2]!, 'PLATED'), ...drillBounds(layers[3]!, 'NON_PLATED')]
-  const close = (a: Point, b: Point) => a.every((coordinate, i) => Math.abs(coordinate - b[i]!) <= exportToleranceNm)
   for (const layer of [1, 2]) {
     const expected = tracks.filter(track => track.layer === layer)
     if (!expected.length) continue
     const artwork = copperEvidence(layers[layer - 1]!).tracks
     const used = new Set<number>()
     for (const track of expected) {
-      const [a, b] = track.pointsNm as [Point, Point]
-      const hits = artwork.flatMap(({ pointsNm: [u, v], widthNm }, i) => Math.abs(widthNm - track.widthNm) <= exportToleranceNm &&
-        (close(a, u!) && close(b, v!) || close(a, v!) && close(b, u!)) ? [i] : [])
+      const hits = artwork.flatMap((stroke, i) => matchesStroke(track, stroke) ? [i] : [])
       if (hits.length !== 1 || used.has(hits[0]!) || drills.some(drill =>
         touches(drill, box(track.pointsNm, track.widthNm / 2 + exportToleranceNm)))) {
         throw new Error(`制造包无法核验封装铜线：${track.id}。`)

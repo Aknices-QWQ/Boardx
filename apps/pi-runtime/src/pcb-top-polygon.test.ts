@@ -3,10 +3,16 @@
 // Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { deflateRawSync } from 'node:zlib'
-import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons } from './pcb-top-polygon.js'
-import type { FootprintFill, FootprintTrack } from './pcb-saved-source.js'
+import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons, confirmThroughViaArtwork, confirmViaReferenceArtwork } from './pcb-top-polygon.js'
+import { readSavedPcbAnalysis, type FootprintFill, type FootprintTrack } from './pcb-saved-source.js'
 
 function archive(files: Record<string, string>) {
   const local = [], directory = []
@@ -56,6 +62,109 @@ test('solid top polygons require a matching dark flash, no bottom copper and no 
   assert.throws(() => confirmSolidTopPolygons(evidence(flash + '%LPC*%\n', ''), paths), /超出可核验范围/)
   assert.throws(() => confirmSolidTopPolygons(evidence(flash, '', 'G00X0Y0\n'), paths), /钻孔制造指令/)
   assert.throws(() => confirmSolidTopPolygons(evidence(flash, '').subarray(0, -1), paths), /ZIP/)
+})
+
+test('ordinary via artwork requires a unique plated hole and both matching round lands and launches', () => {
+  const via = { id: 'via', centerNm: [1_000_000, 2_000_000], holeNm: 300_000, landNm: 600_000 }
+  const trace = { id: 'lead', layer: 1, pointsNm: [[0, 2_000_000], via.centerNm] as [number[], number[]], widthNm: 127_000 }
+  const land = '%ADD10C,0.6*%\nG54D10*\nG01X100000Y200000D03*\n'
+  const stroke = '%ADD11C,0.127*%\nG54D11*\nG01X100000Y200000D02*\nG01X0Y200000D01*\n'
+  const hole = 'X1.0Y2.0\n'
+  const good = confirmThroughViaArtwork(evidence(land + stroke, land, hole), via, [trace])
+  assert.deepEqual(good.platedHit, { centerNm: via.centerNm, diameterNm: via.holeNm })
+  assert.deepEqual(good.layers.map(layer => layer.flash.diameterNm), [via.landNm, via.landNm])
+  assert.deepEqual(good.layers[0]?.launches, [trace])
+  assert.throws(() => confirmThroughViaArtwork(evidence(land + stroke, land, hole + hole), via, [trace]), /镀通圆孔/)
+  assert.throws(() => confirmThroughViaArtwork(evidence(land + stroke, land.replace('0.6', '0.5'), hole), via, [trace]), /第 2 层.*闪绘/)
+  assert.throws(() => confirmThroughViaArtwork(evidence(land + 'G01X100000Y200000D03*\n' + stroke, land, hole), via, [trace]), /第 1 层.*闪绘/)
+  assert.throws(() => confirmThroughViaArtwork(evidence(land, land, hole), via, [trace]), /接入走线/)
+})
+
+const planeOutline = [[-6, -4], [6, -4], [6, 4], [-6, 4]]
+const planeOpening = [[-.7, -.7], [.7, -.7], [.7, .7], [-.7, .7]]
+const copperRegion = (ring: number[][]) => 'G36*\n' + [...ring, ring[0]!].map(([x, y], index) =>
+  `G01X${Math.round(x! * 100_000)}Y${Math.round(y! * 100_000)}D0${index ? 1 : 2}*\n`).join('') + 'G37*\n'
+const planeArtwork = copperRegion(planeOutline) + '%LPC*%\n' + copperRegion(planeOpening) + '%LPD*%\n'
+const gnd = { id: 'island', ownerId: 'gnd-pour', layer: 15, net: 'GND',
+  contourNm: planeOutline.map(point => point.map(value => value * 1e6)), holesNm: [planeOpening.map(point => point.map(value => value * 1e6))] }
+const innerMembers = [{ layer: 15, name: 'Gerber_Inner1.G1' }, { layer: 16, name: 'Gerber_Inner2.G2' }]
+const localWindow: [number, number, number, number] = [-3e6, -2e6, 3e6, 2e6]
+const viaLand = '%ADD10C,0.6*%\nG54D10*\nG01X0Y0D03*\n'
+const launchArtwork = (end: number) => '%ADD11C,0.2*%\nG54D11*\nG01X0Y0D02*\n' + `G01X${end * 100_000}Y0D01*\n`
+const multilayerArtwork = (reference = planeArtwork, inner2 = '', drillHits = 'X0.0Y0.0\n') => archive({
+  'Gerber_TopLayer.GTL': layer + viaLand + launchArtwork(-4) + 'M02*\n',
+  'Gerber_BottomLayer.GBL': layer + viaLand + launchArtwork(4) + 'M02*\n',
+  [innerMembers[0]!.name]: layer + reference + 'M02*\n', [innerMembers[1]!.name]: layer + inner2 + 'M02*\n',
+  'Drill_PTH_Through.DRL': drill('PLATED', drillHits), 'Drill_NPTH_Through.DRL': drill('NON_PLATED', 'X8.0Y8.0\n'),
+})
+
+test('inner artwork audits a matched plane, clear antipad, optional land and locally empty second inner layer', () => {
+  const via = { id: 'via', centerNm: [0, 0], holeNm: 300_000, landNm: 600_000 }
+  const audit = (artwork: Buffer) => confirmViaReferenceArtwork(artwork, via, gnd, localWindow, innerMembers)
+  const result = audit(multilayerArtwork(planeArtwork + viaLand))
+  assert.deepEqual(result.layers.map(item => item.status), ['reference', 'empty_in_window'])
+  assert.deepEqual(result.layers.find(item => item.status === 'reference')?.innerLand, { centerNm: [0, 0], diameterNm: 600_000 })
+  assert.equal(result.reference.minimumClearanceToLandNm, 400_000)
+  assert.deepEqual(result.reference.antipadBoundsNm, [-700_000, -700_000, 700_000, 700_000])
+  assert.equal(audit(multilayerArtwork()).layers.find(item => item.status === 'reference')?.innerLand, null)
+  assert.throws(() => audit(multilayerArtwork(planeArtwork.replace('%LPC*%', '%LPD*%'))), /清除反焊盘/)
+  assert.throws(() => audit(multilayerArtwork(planeArtwork.replace('X70000', 'X69500'))), /清除反焊盘/)
+  assert.throws(() => audit(multilayerArtwork(planeArtwork + viaLand + 'G01X100000Y0D03*\n')), /其它图形/)
+  assert.throws(() => audit(multilayerArtwork(planeArtwork, viaLand)), /额外铜/)
+  assert.throws(() => audit(multilayerArtwork(planeArtwork, '', 'X0.0Y0.0\nX2.0Y0.0\n')), /其它钻孔/)
+  assert.throws(() => confirmViaReferenceArtwork(multilayerArtwork(), via, gnd, [-5e6, -5e6, 5e6, 5e6], innerMembers), /正交矩形铜面/)
+})
+
+test('multilayer via audit CLI binds the saved stack and native path to exact archive bytes and port positions', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'boardx-sipi-via-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await mkdir(join(root, 'pcb'))
+  const manifest = join(root, 'board.eprj3'), board = join(root, 'pcb', 'PCB1.epcb2')
+  await writeFile(manifest, JSON.stringify({ format: 'folder', profile: { boards: { group: { title: 'Board', uuid: 'group' } },
+    pcbs: { board: { title: 'PCB1', uuid: 'board', board: 'group' } } } }))
+  const rec = (type: string, value: object, id?: string) => `${JSON.stringify({ type, id })}||${JSON.stringify(value)}|`
+  const stack = [[1, 'TOP'], [361, 'SUBSTRATE'], [15, 'SIGNAL'], [362, 'SUBSTRATE'], [16, 'SIGNAL'], [363, 'SUBSTRATE'], [2, 'BOTTOM']] as const
+  const mil = (mm: number) => mm / .0254
+  const nativeRing = (ring: number[][]) => {
+    const [x, y, ...rest] = [...ring, ring[0]!].flatMap(point => point.map(value => mil(value) / 10))
+    return [x, y, 'L', ...rest]
+  }
+  await writeFile(board, [rec('DOCHEAD', { docType: 'PCB', uuid: 'board' }), rec('META', { title: 'PCB1', board: 'group' }),
+    ...stack.flatMap(([layerId, layerType], zIndex) => [rec('LAYER', { layerId, layerType, use: layerType !== 'SUBSTRATE' }, JSON.stringify(['LAYER', layerId])),
+      rec('LAYER_PHYS', { thickness: layerType === 'SUBSTRATE' ? 15 : 1.38, zIndex }, JSON.stringify(['LAYER_PHYS', layerId]))]),
+    rec('VIA', { viaType: 'NORMAL', ruleName: '', unusedInnerLayers: [], centerX: 0, centerY: 0, holeDiameter: mil(.3), viaDiameter: mil(.6),
+      netName: 'SIG', locked: false }, 'via'),
+    ...[1, 2].map(layerId => rec('LINE', { layerId, netName: 'SIG', startX: 0, startY: 0, endX: mil(layerId === 1 ? -4 : 4), endY: 0,
+      width: mil(.2) }, `lead${layerId}`)),
+    rec('POUR', { layerId: 15, netName: 'GND', pourType: { pourType: 'SOLID' } }, gnd.ownerId),
+    rec('POURED', { pourFill: [{ id: gnd.id, fill: true, strokeWidth: 0, path: [nativeRing(planeOutline), nativeRing(planeOpening)] }] },
+      JSON.stringify(['POURED', gnd.ownerId])),
+  ].join('\n'))
+  const source = await readSavedPcbAnalysis(manifest, 'board')
+  const zip = join(root, 'gerber.zip'), capture = join(root, 'capture.json')
+  const manufacturing = multilayerArtwork()
+  await writeFile(zip, manufacturing)
+  const record = { revision: source.sourceRevision, archive: zip, exportDigest: createHash('sha256').update(manufacturing).digest('hex'),
+    path: [{ kind: 'line', id: 'lead1', layer: 1 }, { kind: 'throughVia', id: 'via' }, { kind: 'line', id: 'lead2', layer: 2 }],
+    multilayer: { innerCopperMembers: innerMembers, reference: { layerId: 15, pourId: gnd.id, net: 'GND' }, windowNm: localWindow, portOffsetNm: 2e6 } }
+  const script = fileURLToPath(new URL('../../../tests/sipi_via_evidence.mjs', import.meta.url))
+  const loader = new URL('../node_modules/tsx/dist/loader.mjs', import.meta.url).href
+  const audit = () => spawnSync(process.execPath, ['--import', loader, script, manifest, 'board', 'via', zip, capture], { encoding: 'utf8' })
+  await writeFile(capture, JSON.stringify(record))
+  const output = audit()
+  assert.equal(output.status, 0, output.stderr)
+  const data = JSON.parse(output.stdout)
+  assert.equal(data.status, 'reference_artwork_verified')
+  assert.equal(data.solverRuns, 0)
+  assert.equal(data.source.boardRevision, source.boardRevision)
+  assert.deepEqual(data.requestedPorts.measurementCentersNm, [[-2e6, 0], [2e6, 0]])
+  assert.equal(data.requestedPorts.referenceLayer, 15)
+  await writeFile(capture, JSON.stringify({ ...record, exportDigest: 'wrong' }))
+  assert.match(audit().stderr, /Evidence digest mismatch/)
+  await writeFile(capture, JSON.stringify({ ...record, multilayer: { ...record.multilayer, innerCopperMembers: innerMembers.slice(0, 1) } }))
+  assert.match(audit().stderr, /complete inner layer\/member mapping/)
+  await writeFile(capture, JSON.stringify({ ...record, multilayer: { ...record.multilayer, portOffsetNm: 500_000 } }))
+  assert.match(audit().stderr, /measurement planes.*outside the antipad/)
 })
 
 test('independent Gerber pour proof requires both a dark region and the matching round stroke', () => {

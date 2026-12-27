@@ -243,7 +243,7 @@ function orthogonalSmd(x: unknown, y: unknown, width: unknown, height: unknown, 
   return { centerNm: [nm(x), nm(y)], sizeNm }
 }
 
-function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId: string, checkTopPolygons: boolean) {
+function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId: string, checkTopPolygons: boolean, readPhysical = false) {
   const board = maps()
   const designators = new Map<string, unknown>()
   const componentFootprints = new Map<string, unknown>()
@@ -261,6 +261,9 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
   const bottomOvalPads: BottomOvalPad[] = []
   const pourOwners = new Map<string, unknown>()
   const pourResults = new Map<string, unknown>()
+  const layerDefinitions = new Map<number, Row>()
+  const layerProperties = new Map<number, Row>()
+  let savedArcCount = 0
   let docFound = false
   let metaFound = false
   let inBoard = false
@@ -309,6 +312,19 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
       if (layerId === 1 || layerId === 2 || header.type === 'VIA') footprintsWithUnsupportedCopper.add(footprintUuid)
     } else if (inBoard) {
       switch (header.type) {
+        case 'LAYER':
+        case 'LAYER_PHYS': {
+          if (!readPhysical) break
+          const [kind, id] = JSON.parse(text(header.id)) as unknown[]
+          const key = integer(id)
+          const rows = header.type === 'LAYER' ? layerDefinitions : layerProperties
+          if (kind !== header.type || rows.has(key)) throw new Error('保存版叠层标识有歧义。')
+          rows.set(key, body())
+          break
+        }
+        case 'ARC':
+          savedArcCount += 1
+          break
         case 'META': {
           const meta = body()
           if (metaFound || meta.title !== title || meta.board !== boardId) throw new Error('PCB 文件与工程清单归属不一致。')
@@ -495,6 +511,7 @@ function parseSavedBoard(source: string, pcbUuid: string, title: string, boardId
     }
   }
   return { saved: board, unsupportedVias, unsupportedNpth, unsupportedPoured, solidTopPolygons, pouredContours, componentDevices, componentFootprints,
+    ...(readPhysical && { layerDefinitions, layerProperties, savedArcCount }),
     bottomRectPads, bottomOvalPads, embeddedTracks: embeddedTracks.sort((a, b) => a.id.localeCompare(b.id)),
     footprintFills: footprintFills.sort((a, b) => a.id.localeCompare(b.id)),
     unsupportedFootprintCopper: [...componentFootprints.values()].some(id => typeof id === 'string' && footprintsWithUnsupportedCopper.has(id)) }
@@ -552,7 +569,7 @@ async function fileBytes(file: string, limit: number) {
 }
 
 async function readSavedPcbBaseline(projectPath: string, target: Target, capture: () => Promise<unknown>, checkTopPolygons: boolean,
-  signal?: AbortSignal) {
+  signal?: AbortSignal, readPhysical = false) {
   signal?.throwIfAborted()
   const root = dirname(projectPath)
   if (!projectPath.toLowerCase().endsWith('.eprj3') || createHash('sha256').update(root).digest('hex') !== target.projectUuid) {
@@ -578,7 +595,7 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
   const path = join(root, 'pcb', `${title}.epcb2`)
   const limit = 32 * 1024 * 1024
   const bytes = await fileBytes(path, limit)
-  const parsed = parseSavedBoard(new TextDecoder('utf-8', { fatal: true }).decode(bytes), target.pcbUuid, title, boardId, checkTopPolygons)
+  const parsed = parseSavedBoard(new TextDecoder('utf-8', { fatal: true }).decode(bytes), target.pcbUuid, title, boardId, checkTopPolygons, readPhysical)
   const observation = await capture()
   signal?.throwIfAborted()
   if (!(await fileBytes(path, limit)).equals(bytes) || !(await fileBytes(projectPath, 4 * 1024 * 1024)).equals(manifest)) {
@@ -588,6 +605,56 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
   const boardRevision = createHash('sha256').update(bytes).digest('hex')
   const sourceRevision = createHash('sha256').update(JSON.stringify([target.projectUuid, target.pcbUuid, manifestRevision, boardRevision])).digest('hex')
   return { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, ...parsed }
+}
+
+/** A distinct, read-only SI/PI observation from the folder project. It is not a canvas snapshot. */
+export async function readSavedPcbAnalysis(manifest: string, pcbUuid: string, boundProject?: string, signal?: AbortSignal,
+  includeReferencePours = false) {
+  const projectPath = await realpath(manifest)
+  const projectUuid = createHash('sha256').update(dirname(projectPath)).digest('hex')
+  if (boundProject && projectUuid !== boundProject) throw new Error('保存版 PCB 路径不属于当前绑定的嘉立创文件夹工程。')
+  const target = { projectUuid, pcbUuid }
+  const data = await readSavedPcbBaseline(projectPath, target, async () => undefined, false, signal, true)
+  const isCopper = (row: Row | undefined) => row?.use === true && ['TOP', 'BOTTOM', 'SIGNAL', 'PLANE'].includes(String(row.layerType))
+  const enabledCopperLayerIds = [...(data.layerDefinitions ?? [])].filter(([, row]) => isCopper(row)).map(([id]) => id)
+  const layers = [...(data.layerProperties ?? [])].map(([layerId, physical]) => {
+    const definition = data.layerDefinitions?.get(layerId)
+    const layerType = definition?.layerType
+    const kind = layerType === 'SUBSTRATE' ? 'dielectric'
+      : isCopper(definition) ? 'copper' : 'other'
+    if (!definition || definition.layerId !== layerId || typeof layerType !== 'string') throw new Error('保存版物理层无可核验的层定义。')
+    return { ...physical, kind, layerId, layerType, layerName: definition.layerName }
+  })
+  const mil = (value: number) => value / 25_400
+  const observed = (value: unknown) => ({ status: 'observed', value })
+  const unknown = { status: 'unavailable', reason: 'outside saved-file SI/PI projection' }
+  const lines = [...data.saved.lines].map(([PrimitiveId, value]) => {
+    const [Layer, Net, LineWidth, [sx, sy], [ex, ey]] = value as [number, string, number, [number, number], [number, number]]
+    return { PrimitiveId, Layer, Net, LineWidth: mil(LineWidth), StartX: mil(sx), StartY: mil(sy), EndX: mil(ex), EndY: mil(ey) }
+  })
+  const polylines = [...data.saved.polylines].map(([PrimitiveId, value]) => {
+    const [Layer, Net, LineWidth, [x, y, ...tail]] = value as [number, string, number, number[]]
+    return { PrimitiveId, Layer, Net, LineWidth: mil(LineWidth), path: [mil(x!), mil(y!), 'L', ...tail.map(mil)] }
+  })
+  const vias = [...data.saved.vias].map(([PrimitiveId, value]) => {
+    const [Net, x, y, hole, outer] = value as [string, number, number, number, number]
+    return { PrimitiveId, Net, X: mil(x), Y: mil(y), HoleDiameter: mil(hole), Diameter: mil(outer), ViaType: 0 }
+  })
+  const referencePours = includeReferencePours && !data.unsupportedPoured ? [...data.saved.poured].map(([id, value]) => {
+    const [ownerId, layer, net, outer, holes] = value as [string, number, string, string, string[]]
+    return { id, ownerId, layer, net, contourNm: JSON.parse(outer) as number[][],
+      holesNm: holes.map(hole => JSON.parse(hole) as number[][]) }
+  }) : null
+  return { manifestRevision: data.manifestRevision, boardRevision: data.boardRevision, sourceRevision: data.sourceRevision,
+    observation: { schemaVersion: 1, source: 'saved', units: 'mil', target, pcbName: data.title, boardName: data.boardName,
+      stackup: layers.length ? observed({ layers, unit: 'mil', enabledCopperLayerIds }) : unknown,
+      ...(includeReferencePours && { referencePours }),
+      objects: { lines: observed(lines), polylines: observed(polylines), vias: data.unsupportedVias ? unknown : observed(vias),
+        arcs: data.savedArcCount ? unknown : observed([]), pads: unknown, components: unknown, regions: unknown,
+        fills: unknown, pours: unknown, poured: unknown },
+      limits: ['saved-file only; canvas, draft, manufactured copper and DRC not checked',
+        ...(data.savedArcCount ? ['saved arcs not projected'] : []), ...(data.unsupportedVias ? ['saved vias include unsupported stack geometry'] : [])] },
+  }
 }
 
 export async function compareSavedPcb(projectPath: string, target: Target, capture: () => Promise<unknown>, signal?: AbortSignal,

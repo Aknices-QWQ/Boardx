@@ -64,7 +64,7 @@ Boardx 是基于 Tauri、React、Rust 和 Pi Runtime 的自主硬件设计工作
 
 `REQ-070` 已定标仅绑定 `Via Size` 的底层矩形区域：15/30 mil 候选写前拒绝，副本 5 文件哈希不变；20/36 mil 副本保存重开后尺寸、铜路径及 DRC 通过独立核对，保留原 `trial_incomplete` 回执。见 `CHANGE-316`。
 
-`REQ-070` 已定标只修改孔距的底层矩形 `Other Spacing` 区域；产品按 30 mil 区域规则写前拒绝 17.5 mil 负例，副本 5 文件哈希不变。正例独立重开确认匹配、跨层铜路径连通、原生 DRC 零新增，保留原 `trial_incomplete` 回执。见 `CHANGE-333`。
+`REQ-070` 已定标只修改孔距的底层矩形 `Other Spacing` 区域；产品按 30 mil 区域规则写前拒绝 17.5 mil 负例，副本 5 文件哈希不变。正例在新副本返回 `verified_on_copy`，保存重开匹配、跨层铜路径连通、原生 DRC 零新增；首份 `trial_incomplete` 回执保留。见 `CHANGE-333`、`CHANGE-342`。
 
 `REQ-070` 已复验 Windows 文件锁：它未阻止嘉立创内存编辑，`save() = false` 的变更也可在解锁关闭后落盘。活动原板仍缺经验证的原生独占或条件提交机制。见 `CHANGE-295`。
 

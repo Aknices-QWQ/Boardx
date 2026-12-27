@@ -17,12 +17,12 @@ import { findModels } from './spice-models.js'
 
 const engine = { skip: process.platform !== 'win32' && !process.env.BOARDX_NGSPICE_PATH }
 const target = { projectUuid: 'fixture', sheetId: 'page' }
-function divider(first = 'R1', value = '4.7kΩ') {
+function divider(first = 'R1', value = '4.7kΩ', firstConnectedPin = '2') {
   const components = [first, 'R2'].map((designator, i) => ({ id: `id${i}`, designator, name: '', componentType: 'part', x: 0, y: 0, rotation: 0,
     properties: { Value: i ? '10kΩ' : value }, pins: ['2', '1'].map(number => ({ number, name: number, x: 0, y: 0 })) }))
   return circuitFromSheet({ project: { uuid: target.projectUuid, name: 'test' }, schematicUuid: 's', coverageIssues: [], edaApiCalls: 0,
     sheets: [{ uuid: target.sheetId, name: 'sheet', parentSchematicUuid: 's', components,
-      netlist: `PROTEL NETLIST 2.0\n(\nOUT\n${first}-2 part\nR2-1 part\n)` }] }, target)
+      netlist: `PROTEL NETLIST 2.0\n(\nOUT\n${first}-${firstConnectedPin} part\nR2-1 part\n)` }] }, target)
 }
 const bench = { ground: 'open_R2_2', sources: ['Vin open_R1_1 0 5'], analysis: ['.op'] }
 async function workspace(t: TestContext) {
@@ -38,6 +38,7 @@ async function invoke(tool: Tool, cwd: string, args: Omit<Parameters<Tool['execu
 
 test('Protel2 inspection requires explicit test boundaries and preserves SI magnitude', async t => {
   const store = new DesignStore(await workspace(t), target.projectUuid)
+  assert.throws(() => divider('R1', '1k', '9'), /未核对的引脚/)
   await assert.rejects(buildDeck(store, divider(), { ...bench, sources: [] }, {}), /边界/)
   await assert.rejects(buildDeck(store, divider(), bench, { R3: '1k' }), /位号/)
   const { netlist } = await buildDeck(store, divider(), bench, { R1: '1MΩ', R2: '1mΩ' })
@@ -60,6 +61,7 @@ test('search and bind subcircuit to real pin numbers; stale files and unsafe dir
   await assert.rejects(buildDeck(store, circuit, { ...setup, models: [{ ...model, pins: ['1', '3'] }] }, {}), /不存在引脚/)
   await assert.rejects(buildDeck(store, circuit, { ...setup, models: [{ ...model, part: 'unknown' }] }, {}), /型号不匹配/)
   await assert.rejects(buildDeck(store, circuit, { ...setup, models: [{ ...model, pins: ['2', '1'] }] }, {}), /冲突/)
+  await assert.rejects(buildDeck(store, circuit, { ...setup, models: [{ ...model, applicability: { kind: 'vendor', analyses: ['ac'] } }] }, {}), /未声明支持/)
   const deck = await buildDeck(store, circuit, { ...setup, models: [model] }, {})
   assert.match(deck.netlist, /X_U1 open_U1_1 OUT LOAD/)
   if (!engine.skip) assert.equal((await simulate(deck.netlist)).metrics['v(out)'], 2.5)
@@ -84,6 +86,40 @@ test('a replacement .model is used only with its checked file, terminal order an
     assert.equal(result.status, 'completed')
     assert.ok(result.metrics['v(out)'] > 4 && result.metrics['v(out)'] < 5)
   }
+})
+
+test('model registration freezes checked bytes across local edits and retains binding provenance', async t => {
+  const cwd = await workspace(t)
+  const modelPath = join(cwd, 'approximate.lib')
+  const original = '.subckt LOAD IN OUT\nRfixture IN OUT 10k\n.ends LOAD\n'
+  await writeFile(modelPath, original)
+  const tool = createNgspiceTool()
+  const added = await invoke(tool, cwd, { action: 'register_model', source: 'approximate.lib',
+    registration: { hash: digest(original), manufacturer: 'Fixture', part: 'LOAD', version: '2026.1', kind: 'approximate', limitations: 'lumped resistor only' } })
+  assert.equal(added.details.status, 'registered', JSON.stringify(added.details))
+  const binding = added.details.binding as { source: string; hash: string }
+  const circuits = divider('U1', 'LOAD')
+  const setup = { ...bench, sources: ['Vin open_U1_1 0 5'], models: [{ ...binding, ref: 'U1', name: 'LOAD', part: 'LOAD', pins: ['1', '2'], evidence: 'project fixture' }] }
+  await writeFile(modelPath, original.replace('10k', '20k'))
+  const store = new DesignStore(cwd, target.projectUuid)
+  const deck = await buildDeck(store, circuits, setup, {})
+  assert.match(deck.netlist, /Rfixture IN OUT 10k/)
+  const mapping = deck.mappings[0]
+  assert.ok('applicability' in mapping)
+  assert.equal(mapping.applicability?.kind, 'approximate')
+  await assert.rejects(buildDeck(store, circuits, { ...setup, models: [{ ...setup.models[0], applicability: { kind: 'vendor' } }] }, {}), /模型类别不一致/)
+  const other = await invoke(tool, cwd, { action: 'register_model', source: 'approximate.lib',
+    registration: { hash: digest(original.replace('10k', '20k')), manufacturer: 'Fixture', part: 'LOAD', version: '2026.2', kind: 'approximate' } })
+  assert.notEqual(other.details.id, added.details.id)
+  const listed = await invoke(tool, cwd, { action: 'find_models', query: 'LOAD' })
+  assert.deepEqual((listed.details.registered as { version: string }[]).map(model => model.version).sort(), ['2026.1', '2026.2'])
+
+  const cachedUrl = 'https://models.example.invalid/fixture.lib'
+  const cachedHash = await store.cache(Buffer.from(`${cachedUrl}\n${original}`))
+  const cached = await invoke(tool, cwd, { action: 'register_model', source: cachedUrl,
+    registration: { hash: cachedHash, manufacturer: 'Fixture', part: 'LOAD', version: 'cached', kind: 'approximate' } })
+  assert.equal(cached.details.contentHash, digest(original))
+  assert.equal(cached.details.status, 'registered')
 })
 
 test('real engine measures baseline and candidate, persists comparable results, and rejects missing metrics', engine, async t => {

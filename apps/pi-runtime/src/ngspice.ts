@@ -10,13 +10,20 @@ import { getSchematicSimulationNetlist, type createSchematicWriteTool } from './
 import { DesignStore, digest } from './design-store.js'
 import { simulate, MAX_NETLIST_LENGTH } from './ngspice-engine.js'
 import { benchSchema, hashSchema, buildDeck, readCircuit, type Target } from './spice-circuit.js'
-import { definitions, findModels } from './spice-models.js'
+import { definitions, findModels, listRegisteredSpiceModels, registerSpiceModel } from './spice-models.js'
 
 const short = Type.String({ minLength: 1, maxLength: 120 })
+const modelRegistration = Type.Object({
+  hash: hashSchema, manufacturer: short, part: short, version: short,
+  kind: Type.Union([Type.Literal('vendor'), Type.Literal('behavioral'), Type.Literal('approximate'), Type.Literal('ideal'), Type.Literal('unverified')]),
+  reference: Type.Optional(Type.String({ maxLength: 500 })), limitations: Type.Optional(Type.String({ maxLength: 500 })),
+  license: Type.Optional(Type.String({ maxLength: 240 })),
+}, { additionalProperties: false })
 const parameters = Type.Object({
   target: Type.Object({ projectUuid: short, sheetId: short }),
-  action: Type.Optional(Type.Union([Type.Literal('inspect'), Type.Literal('find_models'), Type.Literal('run'), Type.Literal('history'), Type.Literal('apply')])),
+  action: Type.Optional(Type.Union([Type.Literal('inspect'), Type.Literal('find_models'), Type.Literal('register_model'), Type.Literal('run'), Type.Literal('history'), Type.Literal('apply')])),
   query: Type.Optional(short), source: Type.Optional(Type.String({ maxLength: 2000 })),
+  registration: Type.Optional(modelRegistration),
   baseNetlistHash: Type.Optional(hashSchema),
   candidateNetlist: Type.Optional(Type.String({ maxLength: MAX_NETLIST_LENGTH })),
   bench: Type.Optional(benchSchema),
@@ -129,7 +136,7 @@ async function confirmCandidate(store: DesignStore, input: Input, options: Optio
 export function createNgspiceTool(options: Options = {}): ToolDefinition<typeof parameters> {
   return {
     name: 'ngspice_simulate', label: '原理图仿真', parameters, executionMode: 'sequential',
-    description: 'inspect reads page parts/pins/netlistHash from Protel2. find_models searches project SPICE by query or checks source (relative file or public direct URL). run with inspect baseNetlistHash, bench, goal, metric and optional changes. Repeat with the same bench to compare. Without bench, run uses EDA Ngspice export or candidateNetlist with export hash. history lists rounds or retrieves runId. apply with runId asks the user to select and confirm a successful bench value candidate before writing.',
+    description: 'inspect reads page parts/pins/netlistHash. find_models searches registered/project SPICE models or checks source. register_model snapshots a checked local or already cached SPICE file and records manufacturer/part/version. run uses inspect hash+bench or a checked EDA export. history retrieves runs. apply asks for user confirmation before writing an eligible candidate.',
     promptSnippet: 'Explicit simulation requests always take priority. Use ngspice_simulate inspect, find_models and run independently of design workflow. Iterate isolated changes against actual metrics. Never write simulation candidates via direct schematic_write. Only apply with runId when requested; cancellation ends writeback.',
     async execute(id, input, signal, update, context) {
       try {
@@ -142,7 +149,14 @@ export function createNgspiceTool(options: Options = {}): ToolDefinition<typeof 
           note: 'node 是仿真节点，net 是原图网络；无 net 表示未连接。明确选择 ground，并为未连接端提供测试边界。理想 R/C/L 默认按图面值，其他器件需核对模型。' })
         if (action === 'find_models') {
           const result = await findModels(store, input.query, input.source, signal)
-          return response(result, result.status === 'unavailable')
+          const registered = input.source ? [] : await listRegisteredSpiceModels(store, input.query, signal)
+          return response({ ...result, status: registered.length ? 'candidates' : result.status, registered }, !registered.length && result.status === 'unavailable')
+        }
+        if (action === 'register_model') {
+          if (!input.source || !input.registration) throw new Error('请提供已核对的相对文件路径或缓存直链与 registration。')
+          const { hash, ...metadata } = input.registration
+          const registration = await registerSpiceModel(store, input.source, hash, metadata)
+          return response({ status: 'registered', ...registration, models: registration.models.slice(0, 40) })
         }
         if (action === 'history') {
           if (!input.runId) return response(await history(store, target, input.offset))
@@ -180,10 +194,11 @@ function repeatsCandidate([, input, , , context]: Parameters<Write['execute']>) 
 export function simulationSession(writer: Write, ask?: Ask, project?: string) {
   const simulated = new Set<string>()
   const key = (target: Target) => JSON.stringify([target.projectUuid, target.sheetId])
-  const simulation = createNgspiceTool({ ask, project, write: writer, onSimulation: target => simulated.add(key(target)) })
+  const markCandidateTarget = (target: Target) => simulated.add(key(target))
+  const simulation = createNgspiceTool({ ask, project, write: writer, onSimulation: markCandidateTarget })
   const write: Write = { ...writer, executionMode: 'sequential', execute: async (...args) => {
     if (simulated.has(key(args[1].target)) || repeatsCandidate(args)) return response({ notWritten: true, error: '当前改动涉及仿真。请使用 ngspice_simulate apply 指定候选并等待用户选择和确认。' }, true)
     return writer.execute(...args)
   } }
-  return { simulation, write }
+  return { simulation, write, markCandidateTarget }
 }

@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "projectUuid": "offline-power-port-fixture",
+  "projectName": "Synthetic two-sheet power fixture",
+  "schematicUuid": "analog",
+  "rootSheetId": "root",
+  "sheets": [
+    {"id":"root", "name":"Source", "parts":[
+      {"id":"r-in", "ref":"R1", "value":"1k", "pins":[{"number":"1","name":"1"},{"number":"2","name":"2"}]},
+      {"id":"root-local", "ref":"R3", "value":"1k", "pins":[{"number":"1","name":"1"},{"number":"2","name":"2"}]},
+      {"id":"supply-load", "ref":"R5", "value":"4k", "pins":[{"number":"1","name":"1"},{"number":"2","name":"2"}]}
+    ]},
+    {"id":"child", "name":"Load", "parts":[
+      {"id":"r-low", "ref":"R2", "value":"1k", "pins":[{"number":"1","name":"1"},{"number":"2","name":"2"}]},
+      {"id":"child-local", "ref":"R4", "value":"1k", "pins":[{"number":"1","name":"1"},{"number":"2","name":"2"}]},
+      {"id":"amp", "ref":"U1", "manufacturerPart":"SYNTH-BUFFER", "value":"SYNTH-BUFFER", "pins":[{"number":"1","name":"IN"},{"number":"2","name":"OUT"},{"number":"4","name":"GND"}]},
+      {"id":"out-load", "ref":"R6", "value":"10k", "pins":[{"number":"1","name":"1"},{"number":"2","name":"2"}]}
+    ]}
+  ],
+  "ports": [
+    {"sheetId":"root","id":"root-out","label":"FB","ref":"R1","pin":"2"},
+    {"sheetId":"child","id":"child-in","label":"FB","ref":"R2","pin":"1"},
+    {"sheetId":"root","id":"local","label":"LOCAL","ref":"R3","pin":"1"},
+    {"sheetId":"child","id":"local","label":"LOCAL","ref":"R4","pin":"1"}
+  ],
+  "hiddenPower": [
+    {"sheetId":"child","instanceId":"amp","number":"8","name":"VCC","evidence":"Synthetic buffer symbol terminal table: hidden package pin 8 is VCC. Both flattened exports connect it to the supply."}
+  ],
+  "protel2": "PROTEL NETLIST 2.0\n(\nFEEDBACK\nR1-2 resistor\nR2-1 resistor\nU1-1 buffer\n)\n(\nREF0\nR2-2 resistor\nR3-2 resistor\nR4-2 resistor\nR5-2 resistor\nU1-4 buffer\nR6-2 resistor\n)\n(\nVCC4\nR5-1 resistor\nU1-8 buffer\n)\n(\nAMP_OUT\nU1-2 buffer\nR6-1 resistor\n)\n(\nLOCAL\nR3-1 resistor\n)\n(\nLOCAL\nR4-1 resistor\n)\n",
+  "jlceda": {"projectId":"offline-power-port-fixture", "components": {
+    "r-in":{"props":{"Designator":"R1"},"pinInfoMap":{"1":{"net":""},"2":{"net":"FB"}}},
+    "r-low":{"props":{"Designator":"R2"},"pinInfoMap":{"1":{"net":"FB"},"2":{"net":"GND"}}},
+    "root-local":{"props":{"Designator":"R3"},"pinInfoMap":{"1":{"net":"local_root"},"2":{"net":"GND"}}},
+    "child-local":{"props":{"Designator":"R4"},"pinInfoMap":{"1":{"net":"local_child"},"2":{"net":"GND"}}},
+    "supply-load":{"props":{"Designator":"R5"},"pinInfoMap":{"1":{"net":"SUPPLY"},"2":{"net":"GND"}}},
+    "amp":{"props":{"Designator":"U1"},"pinInfoMap":{"1":{"net":"FB"},"2":{"net":"OUT"},"4":{"net":"GND"},"8":{"net":"SUPPLY"}}},
+    "out-load":{"props":{"Designator":"R6"},"pinInfoMap":{"1":{"net":"OUT"},"2":{"net":"GND"}}}
+  }}
+}

@@ -20,7 +20,7 @@ export class DesignStore {
     if (!project?.trim()) throw new Error('缺少项目标识。')
   }
 
-  private async folder(area: 'history' | 'cache' | 'simulations', create = false) {
+  private async folder(area: 'history' | 'cache' | 'simulations' | 'experiments' | 'spice-models', create = false) {
     let path = this.workspace
     for (const segment of ['.boardx', digest(this.project), area]) {
       path = join(path, segment)
@@ -31,7 +31,7 @@ export class DesignStore {
     return path
   }
 
-  private async publish(area: 'history' | 'cache' | 'simulations', name: string, content: Buffer | string) {
+  private async publish(area: 'history' | 'cache' | 'simulations' | 'spice-models', name: string, content: Buffer | string) {
     const folder = await this.folder(area, true)
     const temp = join(folder, randomUUID() + '.tmp')
     const file = await open(temp, 'wx')
@@ -96,6 +96,70 @@ export class DesignStore {
     const data = await readFile(path, 'utf8')
     if (!id.endsWith(digest(data))) throw new Error('仿真记录校验失败，请重新仿真。')
     return data
+  }
+
+  async experimentDirectory(id: string, create = false) {
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new Error('无效的仿真实验 ID。')
+    const directory = join(await this.folder('experiments', create), id)
+    if (create) await mkdir(directory)
+    const info = await lstat(directory)
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('无效的仿真实验目录。')
+    return directory
+  }
+
+  async experimentIds() {
+    const directory = await this.folder('experiments').catch(error => {
+      if (error.code === 'ENOENT') return undefined
+      throw error
+    })
+    if (!directory) return []
+    const records = await readdir(directory, { withFileTypes: true })
+    return records.filter(record => record.isDirectory() && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(record.name)).map(record => record.name)
+  }
+
+  async experimentStorageBytes(limit: number, knownExperimentDirectory?: string) {
+    const root = knownExperimentDirectory ?? await this.folder('experiments').catch(error => {
+      if (error.code === 'ENOENT') return undefined
+      throw error
+    })
+    if (!root) return 0
+    const pending = [{ path: root, depth: 0 }]
+    let bytes = 0
+    let entries = 0
+    while (pending.length && bytes <= limit) {
+      const { path, depth } = pending.pop()!
+      if (!(await lstat(path)).isDirectory()) throw new Error('仿真产物目录不可用。')
+      for (const entry of await readdir(path, { withFileTypes: true })) {
+        if (++entries > 100_000) throw new Error('仿真产物目录过大，无法核对项目存储配额。')
+        const child = join(path, entry.name)
+        if (entry.isDirectory() && depth < 2) pending.push({ path: child, depth: depth + 1 })
+        if (entry.isFile()) bytes += (await lstat(child)).size
+        if (bytes > limit) break
+      }
+    }
+    return bytes
+  }
+
+  async saveSpiceModel(id: string, metadata: object) {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('无效的仿真模型 ID。')
+    await this.publish('spice-models', `${id}.json`, JSON.stringify(metadata))
+  }
+
+  async spiceModel(id: string): Promise<unknown> {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('无效的仿真模型 ID。')
+    const path = join(await this.folder('spice-models'), `${id}.json`)
+    const info = await lstat(path)
+    if (!info.isFile() || info.size > 2_000_000) throw new Error('仿真模型登记不可用。')
+    return JSON.parse(await readFile(path, 'utf8'))
+  }
+
+  async spiceModelIds() {
+    const directory = await this.folder('spice-models').catch(error => {
+      if (error.code === 'ENOENT') return undefined
+      throw error
+    })
+    if (!directory) return []
+    return (await readdir(directory)).filter(filename => /^[a-f0-9]{64}\.json$/.test(filename)).map(filename => filename.slice(0, -5))
   }
 
   async readPdfIndex(hash: string, format: number) {

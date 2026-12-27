@@ -22,8 +22,9 @@ export function checkCards(text: string, library = false) {
   let depth = 0
   for (const [i, line] of text.split(/\r?\n/).entries()) {
     const card = line.trim()
+    if (/[\x00\r]/.test(line)) throw new Error(`SPICE 第 ${i + 1} 行含不支持的字符。`)
     if (!card || card.startsWith('*') || (!library && i === 0 && !card.startsWith('.'))) continue
-    if (/[\x00\r`]/.test(card)) throw new Error(`SPICE 第 ${i + 1} 行含不支持的字符。`)
+    if (card.includes('`')) throw new Error(`SPICE 第 ${i + 1} 行含不支持的字符。`)
     const first = card.split(/\s+/, 1)[0]
     if (first.startsWith('.') ? !allowed.test(first.slice(1)) : !/^[a-z+]/i.test(first) || (library && !depth && (!i || !first.startsWith('+')))) {
       throw new Error(`SPICE 第 ${i + 1} 行不支持 ${first}，请使用独立模型和批处理分析指令。`)
@@ -47,6 +48,24 @@ export function definitions(text: string) {
   })
 }
 
+export type SpiceModelRecord = {
+  id: string; source: string; sourceHash: string; contentHash: string; models: ReturnType<typeof definitions>
+  importedAt: string; manufacturer: string; part: string; version: string; kind: 'vendor' | 'behavioral' | 'approximate' | 'ideal' | 'unverified'
+  reference?: string; limitations?: string; license?: string; simulator: 'ngspice'
+}
+
+type ModelMetadata = Pick<SpiceModelRecord, 'manufacturer' | 'part' | 'version' | 'kind' | 'reference' | 'limitations' | 'license'>
+
+export function isSpiceModelRecord(value: unknown): value is SpiceModelRecord {
+  if (!value || typeof value !== 'object') return false
+  const record = value as SpiceModelRecord
+  const { id, models, importedAt, ...identity } = record
+  return typeof id === 'string' && /^[a-f0-9]{64}$/.test(id) &&
+    typeof record.contentHash === 'string' && /^[a-f0-9]{64}$/.test(record.contentHash) &&
+    typeof record.source === 'string' && typeof record.part === 'string' && Array.isArray(models) &&
+    models.every(model => typeof model?.name === 'string') && typeof importedAt === 'string' && digest(JSON.stringify(identity)) === id
+}
+
 async function localModel(workspace: string, source: string) {
   if (isAbsolute(source)) throw new Error('请提供项目内的相对路径。')
   const path = resolve(workspace, source)
@@ -62,14 +81,65 @@ async function localModel(workspace: string, source: string) {
 }
 
 export async function readModel(store: DesignStore, source: string, hash: string) {
+  if (source.startsWith('boardx:model:')) {
+    const id = source.slice('boardx:model:'.length)
+    if (id !== hash) throw new Error('型号登记 ID 与绑定摘要不符。')
+    const record = await getRegisteredSpiceModel(store, id)
+    const text = (await store.resource(record.contentHash)).toString('utf8').trim()
+    checkCards(text, true)
+    return text
+  }
+  return (await checkedModelSource(store, source, hash)).text
+}
+
+async function checkedModelSource(store: DesignStore, source: string, hash: string) {
   const remote = /^https?:\/\//i.test(source)
   const data = remote ? await store.resource(hash) : await localModel(store.workspace, source)
   if (digest(data) !== hash) throw new Error(`${source} 已变化，请重新查找并核对模型。`)
-  const body = data.toString('utf8')
-  if (remote && !body.startsWith(`${source}\n`)) throw new Error('缓存模型与来源不符，请重新查找。')
-  const text = (remote ? body.slice(source.length + 1) : body).trim()
+  const prefix = Buffer.from(`${source}\n`, 'utf8')
+  if (remote && !data.subarray(0, prefix.length).equals(prefix)) throw new Error('缓存模型与来源不符，请重新查找。')
+  const original = remote ? data.subarray(prefix.length) : data
+  const text = original.toString('utf8').trim()
   checkCards(text, true)
-  return text
+  return { text, original }
+}
+
+export async function getRegisteredSpiceModel(store: DesignStore, id: string) {
+  const record = await store.spiceModel(id)
+  if (!isSpiceModelRecord(record) || record.id !== id) throw new Error('项目仿真模型登记无效。')
+  return record
+}
+
+export async function registerSpiceModel(store: DesignStore, source: string, expectedHash: string, metadata: ModelMetadata) {
+  if (source.startsWith('boardx:model:')) throw new Error('请选择项目原始模型文件或已核对的缓存直链。')
+  const { text, original } = await checkedModelSource(store, source, expectedHash)
+  const models = definitions(text)
+  if (!models.length || !models.some(model => model.pins.length)) throw new Error('模型文件没有可绑定的端口声明。')
+  if (![metadata.part, metadata.manufacturer, metadata.version].every(value => value.trim())) throw new Error('请填写厂商、料号和模型版本。')
+  if (metadata.kind === 'vendor' && !metadata.reference?.trim()) throw new Error('原厂类别需要可核对的厂商资料出处。')
+  const allowedKinds = ['vendor', 'behavioral', 'approximate', 'ideal', 'unverified']
+  if (!allowedKinds.includes(metadata.kind)) throw new Error('未知的仿真模型类别。')
+  const contentHash = await store.cache(original)
+  const { manufacturer, part, version, kind, reference, limitations, license } = metadata
+  const identity = { source, contentHash, sourceHash: expectedHash, manufacturer, part, version, kind, reference, limitations, license, simulator: 'ngspice' as const }
+  const id = digest(JSON.stringify(identity))
+  const record = { id, ...identity, models, importedAt: new Date().toISOString() } satisfies SpiceModelRecord
+  await store.saveSpiceModel(id, record)
+  return { ...await getRegisteredSpiceModel(store, id), binding: { source: `boardx:model:${id}`, hash: id } }
+}
+
+export async function listRegisteredSpiceModels(store: DesignStore, query = '', signal?: AbortSignal) {
+  const rows = []
+  const normalized = query.trim().toLowerCase()
+  for (const id of await store.spiceModelIds()) {
+    signal?.throwIfAborted()
+    const model = await store.spiceModel(id).catch(() => undefined)
+    if (!isSpiceModelRecord(model) || model.id !== id || !`${model.manufacturer} ${model.part} ${model.version} ${model.models.map(entry => entry.name).join(' ')}`.toLowerCase().includes(normalized)) continue
+    rows.push({ ...model, models: model.models.slice(0, 40), binding: { source: `boardx:model:${id}`, hash: id } })
+    rows.sort((a, b) => b.importedAt.localeCompare(a.importedAt) || a.id.localeCompare(b.id))
+    if (rows.length > 10) rows.pop()
+  }
+  return rows
 }
 
 export async function findModels(store: DesignStore, query = '', source?: string, signal?: AbortSignal) {

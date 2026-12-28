@@ -1,5 +1,6 @@
 {
   "method": "openems_through_via",
+  "timeoutSeconds": 850,
   "model": {
     "source": "Synthetic ten-copper-layer through-via with same-side bends; homogeneous lossless dielectric and PEC",
     "landDiameterM": 0.0008,

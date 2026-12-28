@@ -323,3 +323,7 @@ Astra 绘图轮次 **611.803 秒**，13 次 HTTP 200、391,012 Token，再次派
 **Astra 图片能力复核：** 用户指出 Astra 支持图片。Boardx 当时存储的 `gpt-6.2-astra.supportsImages=false` 是本地拦截原因，不是供应商能力结论。通过 Windows 系统代理向同一 OpenAI Responses 服务发送随机排序的六色 PNG；HTTP 200、响应模型 `gpt-6.2-astra`、状态 `completed`、140 Token。正确识别图片顺序 `GREEN,YELLOW,BLUE,ORANGE,RED,PURPLE`；颜色顺序没有写进提示。复跑可使用 `BOARDX_SCH_EXPERIMENT_MODEL_ID=gpt-6.2-astra` 与 `BOARDX_SCH_EXPERIMENT_ENABLE_IMAGES=1` 仅为该次隔离 Runtime 启用图片，仍需用实际请求的图像事件证明绘图模型收到了图。桌面模型设置未更改，旧 Astra 部分落盘档保留。
 
 首次启用图片的新 D 副本 `boardx-drawing-D-S3BzXN` 在 37.596 秒报 `BRIDGE_NOT_READY`，未到图页门禁或模型请求。4 个设计文件与空白模板一致。该失败不影响独立的图片识别证据；绘图复跑另用空白副本继续。
+
+启用图片的 Astra 在新副本 `boardx-drawing-D-2jYxTY` 通过空白门禁并完成 14 次 HTTP 200，共 **393,683 Token**，实际金额未知。绘图请求在 720 秒截止时取消（驱动记录 721.933 秒，诊断 run 墙钟 728.281 秒）；无预算派发拒绝事件、无图像进入模型请求。归一化题面、空白页、工具名称和原理图 schema 与 6.2 Sol 相同，非原理图的 `library_sdk` / `pcb_sipi` schema 仍不同。已经验证供应商的图片识别，但这轮 D 没有验证模型读图。
+
+初图仍未通过：一次 SDK 超时只得到 `written:partial, saved:false, verified:false`；之后另一次 SDK 调用仅有开始事件，原生轨迹显示回流线派发、无终点。首轮独立审核用的早期磁盘摘要 `b90a2e348441b5804babefe7e4ba155e7ac881bbda505cda2eb2fcd120ba40ff` 较画布缺回流导线及 8 条分段（9 条记录）。会话结束后只读复核，回流线已落盘；最终 P1 SHA-256 `658ee0498a9b80556e78cff348c969cc44c3054bc65c570ad42a0ca86feb9b94` 与**先前归档的原生画布**结构零差异，另 3 个设计文件不变。最终 5 件、4 组线共 16 段，双网表的四组成员正确但网名仍匿名，物理三支路通过，DRC 有 1 项 `ATTRMATCHCODE` 警告，原生图已取得。迟到落盘未补出保存回执，未重发该写入或派发 `TEST OUT`。证据为 `model-pair-report.json`、`timing-report.json`、`Schematic1-P1.json`、`closed-disk-audit.json` 及原生 PNG。

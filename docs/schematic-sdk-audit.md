@@ -348,3 +348,11 @@ Astra 绘图轮次 **611.803 秒**，13 次 HTTP 200、391,012 Token，再次派
 | 6.1 Sol 放置 | 138.465 s | 22.786 s | 50.142 s（6/6） | 32.830 s（5/5） |
 
 按 6 份归档复核，其中 1 份桥接失败、没有 SDK 调用。`boardx-drawing-D-2jYxTY/sdk-stage-timing.json` 保留较细分项。两次 Astra 初次写入都终止在 `project` 回读，已测工程/器件回读合计 42.584 s、49.101 s；之后没有网名写入。它们与首个原生步骤前的耗时是两个可独立优化的对象。结合已通过的官方 Source 两批对照，下一项产品试验优先验证**同一写入范围内，把持久化屏障与写后工程投影放入同一原生调用**，仍须保留活动页/草稿检查、显式路由、独立保存核验和取消后的未知写入判定。已测回读时间不是可直接扣除的收益，本轮没有改写逻辑或实测加速。
+
+#### 合并持久化与写后回读的离线夹具
+
+[`tests/schematic_sdk_persist_projection.test.mjs`](../tests/schematic_sdk_persist_projection.test.mjs) 对同一条预定显式导线比较拆分与合并命令。在模拟 Source API 中，拆分路径为 2 次派发、2 道持久化等待；候选为 **1 次派发、1 道持久化等待**，且返回同样的项目树、目标页、器件/引脚投影和保存页内容。注入不同的 `DOCHEAD.updateTime`，按现有内容比较规则处理；候选读前后重新核对活动页、草稿和落盘状态。调用真正的 `applySchematicSdkScript`，仅替换 EDA 子进程与 API：成功路径仍独立读取前后网表并执行原生保存，候选返回的投影本身不产生保存回执。
+
+五项夹具全部通过：① 合并投影与拆分等价，现有 Runtime 确认保存；② 写前草稿拦截，零原生写和持久化等待；③ 写后读取期间出现草稿，磁盘虽有线但保存未确认；④ 投影完成但独立网表不满足预期，仍拒绝确认；⑤ 派发后取消，先得到 `unknown / saved:false / verified:false`，晚到的有效投影和落盘与画布吻合，重新打开历史仍不升级，同一 Runtime 的立即重发被挡在派发前。候选仅存在于测试，未接入 SDK 或 EDA 产品路径；记录的是夹具中的派发次数，不是嘉立创速度收益。
+
+从 `apps/pi-runtime` 运行 `node --import tsx --test --test-timeout=30000 ../../tests/schematic_sdk_persist_projection.test.mjs src/schematic-sdk.test.ts src/schematic-query.test.ts`：64/64 通过（含新增 5 项），无宿主 CLI 或真实 EDA。

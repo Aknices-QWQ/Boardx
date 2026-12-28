@@ -24,7 +24,7 @@ build = run_path(str(EXAMPLE))["build"]
 
 
 class ManufacturingAuditTests(unittest.TestCase):
-    def test_npth_bottom_mask_flash_blocks_approval_even_when_no_copper_remains(self):
+    def test_npth_clean_and_each_single_copper_or_mask_flash(self):
         audit = run_path(str(Path(__file__).with_name("library_dbv_gerber.py")))
         header = "%FSLAX45Y45*%\n%MOMM*%\n"
         dbv_land_centres = [(-130000, 95000), (-130000, 0), (-130000, -95000), (130000, -95000), (130000, 95000)]
@@ -33,21 +33,22 @@ class ManufacturingAuditTests(unittest.TestCase):
             flashes = "".join(f"G01X{x}Y{y}D03*\n" for x, y in dbv_land_centres)
             return f"{header}{audit['ROUND_RECT']}\n%ADD10RoundRect,{aperture}*%\nG54D10*\n{flashes}M02*\n"
 
-        bottom = "Gerber_BottomSolderMaskLayer.GBS"
         layers = {
             "Gerber_TopLayer.GTL": top_layer("0.1X-0.5X0.25X0.5X0.25"),
             "Gerber_TopSolderMaskLayer.GTS": top_layer("0.2X-0.5X0.25X0.5X0.25"),
+            "Gerber_BottomLayer.GBL": header + "M02*\n",
+            "Gerber_BottomSolderMaskLayer.GBS": header + "M02*\n",
             "Gerber_TopPasteMaskLayer.GTP": top_layer("0.1X-0.5X0.25X0.5X0.25"),
             "Drill_NPTH_Through.DRL": ";TYPE=NON_PLATED\nM48\nMETRIC,LZ,0000.00000\nT01C0.50000\n%\nG05\nG90\nT01\nX0.0Y-6.5G85X0.0Y-5.5\nM30\n",
         }
         with TemporaryDirectory() as directory:
             root = Path(directory)
 
-            def verify(suffix, bottom_mask):
+            def verify(suffix, members):
                 archive = root / f"{suffix}.zip"
                 receipt = root / f"{suffix}.json"
                 with ZipFile(archive, "x") as output:
-                    for name, data in {**layers, bottom: bottom_mask}.items():
+                    for name, data in members.items():
                         output.writestr(name, data)
                 receipt.write_text(json.dumps({
                     "nativeGerber": {"sha256": sha256(archive.read_bytes()).hexdigest()},
@@ -55,11 +56,23 @@ class ManufacturingAuditTests(unittest.TestCase):
                 }), encoding="utf-8")
                 return audit["verify"](archive, receipt, npth_fixture=True)
 
-            self.assertTrue(verify("control", header + "M02*\n")["passed"])
-            blocked = verify("extra-mask", header + "%ADD10C,0.5016*%\nG54D10*\nG01X0Y-600000D03*\nM02*\n")
-            self.assertFalse(blocked["passed"])
-            self.assertEqual([m["layer"] for m in blocked["mismatches"]], [bottom])
-            self.assertFalse(blocked["nonZeroExtraCopperFlashesFullyInsideDrill"])
+            clean = verify("control", layers)
+            self.assertTrue(clean["passed"])
+            self.assertEqual(clean["npthSlot"]["lengthNm"], 1_500_000)
+            self.assertFalse(clean["nonZeroExtraCopperFlashesFullyInsideDrill"])
+            for layer in ("Gerber_TopLayer.GTL", "Gerber_BottomLayer.GBL", "Gerber_TopSolderMaskLayer.GTS", "Gerber_BottomSolderMaskLayer.GBS"):
+                with self.subTest(layer=layer):
+                    copper = layer.endswith((".GTL", ".GBL"))
+                    size = "0.4" if copper else "0.5016"
+                    artwork = f"%ADD12C,{size}*%\nG54D12*\nG01X0Y-600000D03*\n"
+                    source = layers[layer].replace("M02*\n", artwork + "M02*\n")
+                    blocked = verify(layer, {**layers, layer: source})
+                    self.assertFalse(blocked["passed"])
+                    self.assertEqual([m["layer"] for m in blocked["mismatches"]], [layer])
+                    self.assertEqual(blocked["nonZeroExtraCopperFlashesFullyInsideDrill"], copper)
+            for layer in ("Gerber_BottomLayer.GBL", "Gerber_BottomSolderMaskLayer.GBS"):
+                with self.subTest(missing=layer), self.assertRaisesRegex(ValueError, "missing, repeated or oversized layer"):
+                    verify(f"missing-{layer}", {name: data for name, data in layers.items() if name != layer})
 
 
 class LibraryDraftTests(unittest.TestCase):

@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Boardx contributors
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Measure the three top-side Gerber layers of the isolated DBV0005A fixture."""
+"""Measure Gerber and optional NPTH drill data for the isolated DBV0005A fixture."""
 
 import argparse
 from decimal import Decimal
@@ -20,7 +20,8 @@ LANDS = {"1": (-1300000, 950000), "2": (-1300000, 0), "3": (-1300000, -950000),
          "4": (1300000, -950000), "5": (1300000, 950000)}
 STENCIL_LAYER = "Gerber_TopPasteMaskLayer.GTP"
 BOTTOM_COPPER_LAYER = "Gerber_BottomLayer.GBL"
-NPTH_BOTTOM_LAYERS = (BOTTOM_COPPER_LAYER, "Gerber_BottomSolderMaskLayer.GBS", "Gerber_BottomPasteMaskLayer.GBP")
+BOTTOM_MASK_LAYER = "Gerber_BottomSolderMaskLayer.GBS"
+BOTTOM_PASTE_LAYER = "Gerber_BottomPasteMaskLayer.GBP"
 LAYERS = {"Gerber_TopLayer.GTL": (1100000, 600000, 50000),
           "Gerber_TopSolderMaskLayer.GTS": (1200000, 700000, 100000),
           STENCIL_LAYER: (1100000, 600000, 50000)}
@@ -149,20 +150,29 @@ def read_layer(archive, name, *, circular_flashes=False):
     return measure_layer(archive.read(name).decode("ascii"), circular_flashes=circular_flashes)
 
 
-def verify(archive_path, live_path, *, stencil_only=False, npth_fixture=False):
+def capture_evidence(live_path, *, stencil_only=False):
     live = json.loads(live_path.read_text(encoding="utf-8"))
+    receipt = "nativeStencil" if stencil_only else "nativeGerber"
+    copies = [step["value"] for step in live["steps"] if step["ok"] and step["name"].endswith((":footprint-instance", ":footprint-netlist"))]
+    if not copies or copies[-1]["rotation"] != 0:
+        raise ValueError("need an unrotated native readback")
+    anchor = tuple(round(value * 25400) for value in copies[-1]["anchor"])
+    return anchor, live.get(receipt, {}).get("sha256")
+
+
+def verify(archive_path, live_path, *, stencil_only=False, npth_fixture=False):
+    anchor, digest = capture_evidence(live_path, stencil_only=stencil_only)
+    return verify_archive(archive_path, anchor, digest, stencil_only=stencil_only, npth_fixture=npth_fixture)
+
+
+def verify_archive(archive_path, anchor, expected_digest, *, stencil_only=False, npth_fixture=False):
     with archive_path.open("rb") as source:
         raw = source.read(2_000_001)
     if len(raw) > 2_000_000:
         raise ValueError("fixture archive exceeds the native capture size limit")
     digest = sha256(raw).hexdigest()
-    receipt = "nativeStencil" if stencil_only else "nativeGerber"
-    if digest != live.get(receipt, {}).get("sha256"):
+    if digest != expected_digest:
         raise ValueError("archive does not match the export receipt")
-    copies = [step["value"] for step in live["steps"] if step["ok"] and step["name"].endswith((":footprint-instance", ":footprint-netlist"))]
-    if not copies or copies[-1]["rotation"] != 0:
-        raise ValueError("need an unrotated native readback")
-    anchor = tuple(round(value * 25400) for value in copies[-1]["anchor"])
     tolerance = 20  # The archive's position and aperture values are quantized to 10 nm.
     measured = {}
     mismatches = []
@@ -212,9 +222,10 @@ def verify(archive_path, live_path, *, stencil_only=False, npth_fixture=False):
                 mismatches.append({"layer": name, "unexpectedArtwork": len(flashes) + len(regions) - used,
                                    "unmatchedCenterAndDimensionsNm": unmatched})
         if npth_fixture:
-            for name in NPTH_BOTTOM_LAYERS:
-                if name not in names:
-                    continue  # The one-click exporter may omit unused layers.
+            bottom_layers = [BOTTOM_COPPER_LAYER, BOTTOM_MASK_LAYER]
+            if BOTTOM_PASTE_LAYER in names:
+                bottom_layers.append(BOTTOM_PASTE_LAYER)
+            for name in bottom_layers:
                 flashes, regions = read_layer(archive, name, circular_flashes=True)
                 if flashes or regions:
                     mismatches.append({"layer": name, "unexpectedArtwork": len(flashes) + len(regions),

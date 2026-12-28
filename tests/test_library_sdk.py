@@ -1,0 +1,306 @@
+# Copyright (C) 2026 Boardx contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+from dataclasses import replace
+from hashlib import sha256
+from itertools import combinations
+import json
+from pathlib import Path
+from random import Random
+from runpy import run_path
+from tempfile import TemporaryDirectory
+import unittest
+from xml.etree import ElementTree
+from zipfile import ZipFile
+
+from boardx.library import Bundle, Catalog, CatalogConflict, Hole, mil, mm, pcb_view, rotate, row, validate
+from boardx.library.easyeda import compile_bundle, documents, embed_on_sheet, inspect, patch_document
+from boardx.library.preview import footprint_svg, symbol_svg
+from boardx.library.validation import _gap, _near_pairs, _overlaps
+
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "docs/examples/library/sn74lvc1g04dbvr.py"
+build = run_path(str(EXAMPLE))["build"]
+
+
+class ManufacturingAuditTests(unittest.TestCase):
+    def test_npth_bottom_mask_flash_blocks_approval_even_when_no_copper_remains(self):
+        audit = run_path(str(Path(__file__).with_name("library_dbv_gerber.py")))
+        header = "%FSLAX45Y45*%\n%MOMM*%\n"
+        dbv_land_centres = [(-130000, 95000), (-130000, 0), (-130000, -95000), (130000, -95000), (130000, 95000)]
+
+        def top_layer(aperture):
+            flashes = "".join(f"G01X{x}Y{y}D03*\n" for x, y in dbv_land_centres)
+            return f"{header}{audit['ROUND_RECT']}\n%ADD10RoundRect,{aperture}*%\nG54D10*\n{flashes}M02*\n"
+
+        bottom = "Gerber_BottomSolderMaskLayer.GBS"
+        layers = {
+            "Gerber_TopLayer.GTL": top_layer("0.1X-0.5X0.25X0.5X0.25"),
+            "Gerber_TopSolderMaskLayer.GTS": top_layer("0.2X-0.5X0.25X0.5X0.25"),
+            "Gerber_TopPasteMaskLayer.GTP": top_layer("0.1X-0.5X0.25X0.5X0.25"),
+            "Drill_NPTH_Through.DRL": ";TYPE=NON_PLATED\nM48\nMETRIC,LZ,0000.00000\nT01C0.50000\n%\nG05\nG90\nT01\nX0.0Y-6.5G85X0.0Y-5.5\nM30\n",
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def verify(suffix, bottom_mask):
+                archive = root / f"{suffix}.zip"
+                receipt = root / f"{suffix}.json"
+                with ZipFile(archive, "x") as output:
+                    for name, data in {**layers, bottom: bottom_mask}.items():
+                        output.writestr(name, data)
+                receipt.write_text(json.dumps({
+                    "nativeGerber": {"sha256": sha256(archive.read_bytes()).hexdigest()},
+                    "steps": [{"name": "readback:footprint-netlist", "ok": True, "value": {"rotation": 0, "anchor": [0, 0]}}],
+                }), encoding="utf-8")
+                return audit["verify"](archive, receipt, npth_fixture=True)
+
+            self.assertTrue(verify("control", header + "M02*\n")["passed"])
+            blocked = verify("extra-mask", header + "%ADD10C,0.5016*%\nG54D10*\nG01X0Y-600000D03*\nM02*\n")
+            self.assertFalse(blocked["passed"])
+            self.assertEqual([m["layer"] for m in blocked["mismatches"]], [bottom])
+            self.assertFalse(blocked["nonZeroExtraCopperFlashesFullyInsideDrill"])
+
+
+class LibraryDraftTests(unittest.TestCase):
+    def setUp(self):
+        self.bundle = build()
+
+    def issues(self):
+        return {i.code: i.severity for i in validate(self.bundle).issues}
+
+    def test_bare_native_pcb_tombstones_remove_active_records(self):
+        source = (
+            '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"board"}|\n'
+            '{"type":"COMPONENT","id":"x","ticket":1}||{"x":10}|\n'
+            '{"type":"COMPONENT","id":"x","ticket":2}|||\n'
+            '{"type":"NET","id":"unused","ticket":3}||'
+        )
+        result = inspect(source, uuid="board")
+        self.assertEqual(result["documents"][0]["counts"], {})
+        self.assertEqual(result["records"], [])
+        self.assertEqual(documents(source)[0][-2].data, "")
+
+    def test_units_math_and_view(self):
+        self.assertEqual(mm("0.0254"), mil(1))
+        self.assertEqual(row(3, 3, center=(1, 4)), [(-2, 4), (1, 4), (4, 4)])
+        self.assertEqual(rotate((2, 1), 90, (1, 1)), (1, 2))
+        self.assertEqual(pcb_view(9, 7, from_view="bottom"), (-9, 7))
+        with self.assertRaises(ValueError):
+            pcb_view(9, 7, from_view="unknown")
+
+    def test_json_round_trip_keeps_native_identity_and_svg(self):
+        decoded = Bundle.from_dict(json.loads(json.dumps(self.bundle.to_dict())))
+        self.assertEqual(validate(decoded).to_dict(), {"passed": True, "issues": []})
+        self.assertEqual(compile_bundle(decoded), compile_bundle(self.bundle))
+        for svg in (symbol_svg(decoded.symbol), footprint_svg(decoded.footprint)):
+            parsed = ElementTree.fromstring(svg)
+            self.assertTrue(parsed.tag.endswith("svg"))
+            self.assertGreater(len(parsed), 8)
+
+    def test_land_and_pin_number_reference_reject_mirrors_and_swaps(self):
+        p1, p2, *_ = self.bundle.footprint.pads
+        self.bundle.footprint.edit_pad(p1.id, at=(-p1.at[0], p1.at[1]))
+        self.bundle.footprint.pin_one = p2.id
+        self.bundle.device.pin_map[self.bundle.symbol.pins[0].id] = (p2.id,)
+        for name in ("land_dimensions", "first_terminal_reference", "native_mapping", "map_pad"):
+            self.assertEqual(self.issues()[name], "error")
+        with self.assertRaisesRegex(ValueError, "hard gate"):
+            compile_bundle(self.bundle)
+
+    def test_mechanical_dimensions_are_not_a_land_pattern(self):
+        p = self.bundle.footprint.pads[0]
+        self.bundle.footprint.edit_pad(p.id, source="body")
+        self.assertEqual(self.issues()["wrong_source_kind"], "error")
+        self.bundle.footprint.edit_pad(p.id, source="does-not-exist")
+        self.assertEqual(self.issues()["missing_source"], "missing")
+
+    def test_cycle_and_unknown_manufacturing_inputs_block(self):
+        self.bundle.sources["center"] = replace(self.bundle.sources["center"], basis=("center",))
+        self.bundle.copper_gap_source = None
+        self.bundle.expected_lands = {}
+        self.assertEqual(self.issues()["source_cycle"], "error")
+        self.assertEqual(self.issues()["missing_source"], "missing")
+        self.assertEqual(self.issues()["land_reference_missing"], "review")
+
+    def test_multiple_and_repeated_pad_numbers_use_physical_ids(self):
+        p1, p2, *_ = self.bundle.footprint.pads
+        self.bundle.footprint.edit_pad(p2.id, number="1")
+        self.bundle.expected_lands[p1.id] = self.bundle.expected_lands.pop("1")
+        self.bundle.expected_lands[p2.id] = self.bundle.expected_lands.pop("2")
+        a, b, *_ = self.bundle.symbol.pins
+        self.bundle.device.pin_map[a.id] = (p1.id, p2.id)
+        self.bundle.device.pin_map[b.id] = ()
+        self.bundle.symbol.edit_pin(b.id, role="schematic_only")
+        self.assertTrue(validate(self.bundle).passed)
+        self.bundle.device.pin_map[a.id] = (p1.id,)
+        self.assertEqual(self.issues()["native_mapping"], "error")
+
+    def test_bad_hole_and_untraceable_expansion(self):
+        pad = self.bundle.footprint.pads[0]
+        self.bundle.footprint.edit_pad(pad.id, copper="multi", expansion_source=None,
+                                       hole=Hole("round", mm(0.8), mm(1.4), True, "land"))
+        self.assertEqual(self.issues()["hole"], "error")
+        self.assertEqual(self.issues()["missing_source"], "missing")
+
+    def test_npth_slot_keeps_long_short_axes_and_is_not_electrical(self):
+        hole = Hole("slot", mm(0.5), mm(1.5), False, "land", rotation=90)
+        pad = self.bundle.footprint.pad("", (0, mm(3)), (mm(0.4), mm(0.4)), shape="circle", source="land",
+                                         role="mechanical", copper="multi", hole=hole)
+        fp = documents(compile_bundle(self.bundle)["footprint"])[0]
+        native = next(a.data for a in fp if a.header.get("id") == pad.id)
+        self.assertEqual(native["hole"], {"holeType": "SLOT", "width": round(mm(1.5) / 25400, 4), "height": round(mm(0.5) / 25400, 4)})
+        self.assertFalse(native["plated"])
+        self.assertEqual(native["layerId"], 12)
+        self.assertEqual(native["relativeAngle"], 90)
+
+    def test_validation_detects_different_pin_types_and_grid(self):
+        pin = self.bundle.symbol.pins[1]
+        self.bundle.symbol.edit_pin(pin.id, electrical="output", at=(-10.4, 0))
+        self.assertEqual(self.issues()["pin_reference"], "error")
+        self.assertEqual(self.issues()["pin_grid"], "warning")
+
+    def test_source_siblings_preserved_and_stale_hash_rejected(self):
+        compiled = compile_bundle(self.bundle)
+        original = compiled["symbol"] + compiled["footprint"] + compiled["device"]
+        revision = inspect(original)["revision"]
+        key = self.bundle.footprint.pads[0].id
+        page = inspect(original, uuid=self.bundle.footprint.id, record_type="PAD", limit=1)
+        self.assertEqual(page["totalRecords"], 5)
+        self.assertEqual(page["records"][0]["id"], key)
+        edit = ("PAD", key, {"centerX": 10.75})
+        new = patch_document(original, revision, self.bundle.footprint.id, [edit])
+        self.assertTrue(new.startswith(compiled["symbol"] + compiled["footprint"]))
+        self.assertTrue(new.endswith(compiled["device"]))
+        self.assertEqual(inspect(new)["documents"][1]["counts"]["PAD"], 5)
+        self.assertIn('"centerX":10.75', new)
+        with self.assertRaisesRegex(ValueError, "source changed"):
+            patch_document(new, revision, self.bundle.footprint.id, [edit])
+
+    def test_embedding_preserves_original_revision_and_places_distinct_identity(self):
+        # A native stream can end in a bare JSON atom, without its final pipe or LF.
+        sheet = '{"type":"DOCHEAD","ticket":1}||{"docType":"SCH_PAGE","uuid":"0123456789abcdef"}|\n'
+        sheet += '{"type":"META","id":"META","ticket":2}||{"title":"P1"}'
+        result = embed_on_sheet(sheet, self.bundle, at=(300, -250), designator="U77")
+        docs = documents(result)
+        self.assertEqual([doc[0].data['docType'] for doc in docs], ["SYMBOL", "FOOTPRINT", "DEVICE", "SCH_PAGE"])
+        triangle = next(a.data for a in docs[0] if a.header["type"] == "POLY" and a.data["closed"])
+        self.assertEqual(len(triangle["points"]), 4)
+        self.assertEqual(triangle["points"][0], triangle["points"][-1])
+        page = docs[-1]
+        part = next(a for a in page if a.header["type"] == "COMPONENT")
+        self.assertEqual((part.data["x"], part.data["y"]), (300, -250))
+        attrs = {a.data["key"]: a.data for a in page if a.header["type"] == "ATTR"}
+        self.assertEqual(attrs["Device"]["value"], self.bundle.device.id)
+        self.assertEqual(attrs["Designator"]["value"], "U77")
+        self.assertEqual((attrs["Designator"]["x"], attrs["Designator"]["y"]), (316, -232))
+        self.assertTrue(attrs["Designator"]["valueVisible"])
+        self.assertFalse(attrs["Name"]["valueVisible"])
+        with self.assertRaises(ValueError):
+            embed_on_sheet(result, self.bundle, at=(300, -250), designator="U77")
+
+    def test_multi_unit_placement_uses_one_package_identity(self):
+        lm358 = run_path(str(EXAMPLE.with_name("lm358bdr.py")))["build"]()
+        sheet = '{"type":"DOCHEAD","ticket":1}||{"docType":"SCH_PAGE","uuid":"0123456789abcdef"}|\n'
+        placements = {"A": (100, 0), "B": (300, 0), "PWR": (200, 100)}
+        result = embed_on_sheet(sheet, lm358, units_at=placements, designator="U77")
+        sym, _, _, page = documents(result)
+        ids = {a.header["id"] for a in sym if a.header["type"] == "PART"}
+        parts = [a.data for a in page if a.header["type"] == "COMPONENT"]
+        self.assertEqual(len(parts), 3)
+        self.assertEqual({a["partId"] for a in parts}, ids)
+        unique = [a.data["value"] for a in page if a.data.get("key") == "Unique ID"]
+        self.assertEqual(len(unique), 3)
+        self.assertEqual(len(set(unique)), 1)
+
+    def test_native_radius_and_arc(self):
+        self.bundle.footprint.graphic("arc", [(0, 0), (mm(0.5), mm(0.5)), (mm(1), 0)],
+                                     layer="document", width=mm(0.15))
+        self.bundle.footprint.graphic("text", [(0, mm(3))], text="mark", size=mm(0.8), layer="top_silk", width=mm(0.1))
+        self.bundle.footprint.graphic("circle", [(0, mm(-3)), (mm(0.1), mm(-3))], solid=True, layer="top_silk", width=mm(0.1))
+        self.bundle.symbol.graphic("text", [(1, 1)], text="part", size=1.2)
+        fp = documents(compile_bundle(self.bundle)["footprint"])[0]
+        pad = next(a.data for a in fp if a.header["type"] == "PAD")
+        self.assertEqual(pad["defaultPad"]["radius"], 16.6667)
+        self.assertTrue(any("ARC" in a.data.get("path", ()) for a in fp))
+        self.assertTrue(any(a.header["type"] == "STRING" and a.data["text"] == "mark" for a in fp))
+        self.assertTrue(any(a.header["type"] == "FILL" and a.data["fillStyle"] == "SOLID" for a in fp))
+
+    def test_explicit_stencil_uses_closed_rounded_paste_regions(self):
+        stencil = run_path(str(EXAMPLE))["build"](explicit_stencil=True)
+        draft = type(stencil).from_dict(stencil.to_dict())
+        source = compile_bundle(draft)["footprint"]
+        regions = [a.data for a in documents(source)[0] if a.header["type"] == "FILL"]
+        self.assertEqual(len(regions), 5)
+        for region in regions:
+            self.assertEqual((region["layerId"], region["fillStyle"], region["width"]), (7, "SOLID", 0))
+            path, = region["path"]
+            self.assertEqual(path[:2], path[-2:])
+            self.assertEqual(path.count("ARC"), 4)
+            self.assertTrue(all(path[i + 1] == 90 for i, token in enumerate(path) if token == "ARC"))
+        self.assertIn('rx="50000"', footprint_svg(draft.footprint))
+
+    def test_local_catalog_has_cas_revisions_and_reopen(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "catalog.sqlite"
+            catalog = Catalog(path)
+            one = catalog.put(self.bundle)
+            self.assertEqual(one["revision"], 1)
+            self.assertTrue(catalog.put(self.bundle)["alreadyStored"])
+            self.bundle.device.description = "revision 2"
+            with self.assertRaises(CatalogConflict):
+                catalog.put(self.bundle)
+            two = catalog.put(self.bundle, expected_revision=1)
+            self.assertEqual(two["revision"], 2)
+            independent = Catalog(path)
+            self.assertEqual(independent.get(one["id"], 1)[0]["digest"], one["digest"])
+            self.assertEqual(independent.get(one["id"])[1].device.description, "revision 2")
+            self.assertEqual(len(independent.find("SN74LVC1G04dbvr")), 1)
+            self.assertEqual(independent.find("%"), [])
+            with self.assertRaises(CatalogConflict):
+                independent.archive(one["id"], 1)
+            independent.archive(one["id"], 2)
+            self.assertEqual(independent.find(), [])
+            self.assertEqual(len(independent.find(archived=True)), 1)
+            independent.archive(one["id"], 2, archived=False)
+            self.assertEqual(len(independent.find()), 1)
+
+    def test_catalog_clone_copies_graph_not_first_claim_of_new_mpn(self):
+        with TemporaryDirectory() as folder:
+            catalog = Catalog(Path(folder) / "catalog.sqlite")
+            info = catalog.put(self.bundle)
+            with self.assertRaises(CatalogConflict):
+                catalog.put(build())  # duplicate manufacturer/part/package, different object IDs
+            cloned = catalog.clone(info["id"], info["revision"], name="Prototype", part_number="Other")
+            self.assertEqual(cloned.device.symbol, cloned.symbol.id)
+            self.assertEqual(cloned.device.footprint, cloned.footprint.id)
+            self.assertNotEqual(cloned.device.id, self.bundle.device.id)
+            self.assertEqual(set(cloned.device.pin_map), {p.id for p in cloned.symbol.pins})
+            self.assertIn("new_part_identity", cloned.unresolved)
+            with self.assertRaisesRegex(ValueError, "unresolved_evidence"):
+                catalog.put(cloned)
+
+    def test_spacing_sweep_matches_exhaustive_pairs(self):
+        random = Random(27)
+        boxes = {}
+        for index in range(256):
+            x, y = random.randrange(-150, 150), random.randrange(-150, 150)
+            boxes[str(index)] = (x, y, x + random.randrange(1, 25), y + random.randrange(1, 25))
+        for gap in (0, 1, 10, 100):
+            exact = {frozenset((a, b)) for a, b in combinations(boxes, 2) if _overlaps(boxes[a], boxes[b]) or _gap(boxes[a], boxes[b]) < gap}
+            self.assertEqual({frozenset(pair) for pair in _near_pairs(boxes, gap)}, exact)
+
+    def test_diagonal_circle_clearance_can_pass_overlapping_boxes(self):
+        p1, p2 = self.bundle.footprint.pads[:2]
+        for p, where in ((p1, (-mm(3), -mm(3))), (p2, (-mm(2.2), -mm(2.2)))):
+            size = (mm(1), mm(1))
+            self.bundle.footprint.edit_pad(p.id, at=where, size=size, shape="circle", corner_radius=0)
+            self.bundle.expected_lands[p.number] = (*where, *size)
+        self.bundle.minimum_copper_gap_nm = mm(0.1)
+        self.assertNotIn("copper_clearance", self.issues())
+        self.bundle.minimum_copper_gap_nm = mm(0.2)
+        self.assertEqual(self.issues()["copper_clearance"], "error")
+
+
+if __name__ == "__main__":
+    unittest.main()

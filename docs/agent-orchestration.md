@@ -266,6 +266,8 @@ Astra（执行证据 `boardx-drawing-C-1dZA3c`、Trace `9c9d345e-e5b9-4792-8953-
 
 改用受管操作后，Boardx Runtime 从无监听恢复，已为本会话登记部分落盘工程并创建检查点 `4a8bb89e-b4a0-461a-a5aa-981b61d19a24`。受管副本的两页 SHA-256 与已审核的源副本一致。`boardx_eda directory` 报「独立嘉立创桥未就绪：未发现匹配的编辑器进程」，资源池隔离该租约；受管恢复拒绝，原因是「无法确认旧沙箱只剩已知辅助进程」。因此尚未取得本轮独立的新会话原生回读，未重发写入。
 
+后续只读核对旧沙箱只剩 Sandboxie 辅助进程及 `ImeWatchdog` 后，资源池的受管恢复一次成功，状态回到 `AVAILABLE`。再次执行 `boardx_eda directory`，受管沙箱已启动五个 `lceda-pro.exe` 进程（含主进程和渲染器），但未绑定工程实例。沙箱保留的 `doctor` 回执显示 `connected:true`、`versionMatch:true`、`resultChannel:null`（`4.1.140.8cc86230`）；另一次启动代理在时限内无有效回执，租约重新隔离。故障已定位到编辑器启动后的桥接结果通道就绪，未进入工程身份核验。源副本与受管副本两页哈希复核一致，检查点未改；详见 `managed-startup-diagnostic.json`。这一轮不产生电气、回执或新会话重开成绩。
+
 #### 桌面界面接管
 
 在新开的全离线桌面窗口中，通过「最近设计」双击确切路径对应的隔离副本 `boardx-multipage-readback-CbWftQ`，工程随即加载。官方 CLI 在同一窗口只读返回目标工程 `428c4c7da2f62d592a6f97c07e87dac176fcec96ea5bad4c3fd28b1499297729`，两页清单完整。随后逐页激活：P2 确认为空白；P1 的 J31、R31、两条原有导线和实际引脚坐标与旧工件一致，没有 `LINK_RET` 或普通文字。两页均无未完成持久化，原生画布与磁盘结构差异为 0。证据为 `gui-readback-before.json`。这条路径使用原生桌面打开工程，避开了 CLI 返回了窗口但工程并未加载的问题。

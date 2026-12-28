@@ -24,6 +24,24 @@ EXAMPLE = Path(__file__).resolve().parents[1] / "docs/examples/library/sn74lvc1g
 build = run_path(str(EXAMPLE))["build"]
 
 
+def npth_layers(round_rect):
+    header = "%FSLAX45Y45*%\n%MOMM*%\n"
+    centres = [(-130000, 95000), (-130000, 0), (-130000, -95000), (130000, -95000), (130000, 95000)]
+
+    def top_layer(aperture):
+        flashes = "".join(f"G01X{x}Y{y}D03*\n" for x, y in centres)
+        return f"{header}{round_rect}\n%ADD10RoundRect,{aperture}*%\nG54D10*\n{flashes}M02*\n"
+
+    return {
+        "Gerber_TopLayer.GTL": top_layer("0.1X-0.5X0.25X0.5X0.25"),
+        "Gerber_TopSolderMaskLayer.GTS": top_layer("0.2X-0.5X0.25X0.5X0.25"),
+        "Gerber_BottomLayer.GBL": header + "M02*\n",
+        "Gerber_BottomSolderMaskLayer.GBS": header + "M02*\n",
+        "Gerber_TopPasteMaskLayer.GTP": top_layer("0.1X-0.5X0.25X0.5X0.25"),
+        "Drill_NPTH_Through.DRL": ";TYPE=NON_PLATED\nM48\nMETRIC,LZ,0000.00000\nT01C0.50000\n%\nG05\nG90\nT01\nX0.0Y-6.5G85X0.0Y-5.5\nM30\n",
+    }
+
+
 class ManufacturingAuditTests(unittest.TestCase):
     def test_npth_drill_rejects_ambiguous_or_unaccounted_commands(self):
         audit = run_path(str(Path(__file__).with_name("library_dbv_gerber.py")))
@@ -55,21 +73,7 @@ class ManufacturingAuditTests(unittest.TestCase):
 
     def test_npth_clean_and_each_single_copper_or_mask_flash(self):
         audit = run_path(str(Path(__file__).with_name("library_dbv_gerber.py")))
-        header = "%FSLAX45Y45*%\n%MOMM*%\n"
-        dbv_land_centres = [(-130000, 95000), (-130000, 0), (-130000, -95000), (130000, -95000), (130000, 95000)]
-
-        def top_layer(aperture):
-            flashes = "".join(f"G01X{x}Y{y}D03*\n" for x, y in dbv_land_centres)
-            return f"{header}{audit['ROUND_RECT']}\n%ADD10RoundRect,{aperture}*%\nG54D10*\n{flashes}M02*\n"
-
-        layers = {
-            "Gerber_TopLayer.GTL": top_layer("0.1X-0.5X0.25X0.5X0.25"),
-            "Gerber_TopSolderMaskLayer.GTS": top_layer("0.2X-0.5X0.25X0.5X0.25"),
-            "Gerber_BottomLayer.GBL": header + "M02*\n",
-            "Gerber_BottomSolderMaskLayer.GBS": header + "M02*\n",
-            "Gerber_TopPasteMaskLayer.GTP": top_layer("0.1X-0.5X0.25X0.5X0.25"),
-            "Drill_NPTH_Through.DRL": ";TYPE=NON_PLATED\nM48\nMETRIC,LZ,0000.00000\nT01C0.50000\n%\nG05\nG90\nT01\nX0.0Y-6.5G85X0.0Y-5.5\nM30\n",
-        }
+        layers = npth_layers(audit["ROUND_RECT"])
         with TemporaryDirectory() as directory:
             root = Path(directory)
 
@@ -102,6 +106,92 @@ class ManufacturingAuditTests(unittest.TestCase):
             for layer in ("Gerber_BottomLayer.GBL", "Gerber_BottomSolderMaskLayer.GBS"):
                 with self.subTest(missing=layer), self.assertRaisesRegex(ValueError, "missing, repeated or oversized layer"):
                     verify(f"missing-{layer}", {name: data for name, data in layers.items() if name != layer})
+
+    def test_managed_export_binds_identity_and_bytes_before_manufacturing(self):
+        test_dir = Path(__file__).parent
+        audit = run_path(str(test_dir / "library_dbv_gerber.py"))
+        verify = run_path(str(test_dir / "library_managed_export.py"))["verify_managed_export"]
+        target = {"project_uuid": "1" * 64, "pcb_uuid": "2" * 16,
+                  "capture_id": "3" * 32, "session_id": "ses_fixture", "designator": "U77"}
+        pcb_uuid = target["pcb_uuid"]
+        manifest_bytes = json.dumps({"format": "folder", "profile": {"pcbs": {pcb_uuid: {"uuid": pcb_uuid, "title": "PCB1"}}}}).encode()
+        pcb_bytes = (f'{{"type":"DOCHEAD"}}||{{"docType":"PCB","uuid":"{pcb_uuid}"}}|\n'
+                     '{"type":"COMPONENT","id":"u77"}||{"x":0,"y":0,"angle":0}|\n'
+                     '{"type":"ATTR","id":"ref"}||{"parentId":"u77","key":"Designator","value":"U77"}|\n').encode()
+        snapshot = {"projectUuid": target["project_uuid"], "pcbUuid": pcb_uuid, "manifestSha256": sha256(manifest_bytes).hexdigest(),
+                    "pcbSha256": sha256(pcb_bytes).hexdigest()}
+        common = {"sessionId": target["session_id"], "captureId": target["capture_id"]}
+        saved = {**common, "kind": "boardx-managed-pcb-save-v1", "saved": True, "snapshot": snapshot}
+        exported = {**common, "kind": "boardx-managed-gerber-v1", "method": "pcb_ManufactureData.getGerberFile/default",
+                    "before": snapshot, "after": snapshot, "placement": {"instanceId": "u77", "designator": "U77", "rotation": 0}}
+        layers = npth_layers(audit["ROUND_RECT"])
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive, manifest, pcb = root / "gerber.zip", root / "Trial.eprj3", root / "pcb" / "PCB1.epcb2"
+            pcb.parent.mkdir()
+            manifest.write_bytes(manifest_bytes)
+            pcb.write_bytes(pcb_bytes)
+            save_path, export_path = root / "save.json", root / "export.json"
+
+            def write_capture(members, *, save=None, export=None):
+                with ZipFile(archive, "w") as zip_file:
+                    for name, data in members.items():
+                        zip_file.writestr(name, data)
+                save_path.write_bytes(json.dumps(saved if save is None else save).encode())
+                raw = archive.read_bytes()
+                receipt = {**exported, "saveReceiptSha256": sha256(save_path.read_bytes()).hexdigest(),
+                           "archive": {"sha256": sha256(raw).hexdigest(), "bytes": len(raw)}, **(export or {})}
+                export_path.write_bytes(json.dumps(receipt).encode())
+
+            def check(**override):
+                return verify(archive, manifest, save_path, export_path, **{**target, **override})
+
+            write_capture(layers)
+            matched = check()
+            self.assertTrue(matched["captureVerified"])
+            self.assertTrue(matched["passed"])
+            self.assertEqual(matched["manufacturing"]["npthSlot"]["lengthNm"], 1_500_000)
+
+            for change, error in [({"project_uuid": "4" * 64}, "project and persisted PCB"),
+                                  ({"pcb_uuid": "5" * 16}, "PCB identity"),
+                                  ({"session_id": "ses_other"}, "session identity"),
+                                  ({"capture_id": "6" * 32}, "capture or session identity")]:
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
+                    check(**change)
+
+            for file, data, error in [(manifest, manifest_bytes, "persisted PCB"), (pcb, pcb_bytes, "persisted PCB"),
+                                      (save_path, save_path.read_bytes(), "save receipt SHA-256"),
+                                      (archive, archive.read_bytes(), "manufacturing archive SHA-256")]:
+                with self.subTest(stale=file.name):
+                    file.write_bytes(data + b"\n")
+                    with self.assertRaisesRegex(ValueError, error):
+                        check()
+                    file.write_bytes(data)
+
+            raw = archive.read_bytes()
+            archive.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+            with self.assertRaisesRegex(ValueError, "manufacturing archive SHA-256"):
+                check()
+            write_capture(layers)
+            pcb.write_bytes(pcb_bytes.replace(pcb_uuid.encode(), b"7" * 16))
+            with self.assertRaisesRegex(ValueError, "saved PCB document identity"):
+                check()
+            pcb.write_bytes(pcb_bytes)
+
+            write_capture(layers, save={**saved, "saved": False})
+            with self.assertRaisesRegex(ValueError, "successful save"):
+                check()
+            write_capture(layers, export={"after": {**snapshot, "pcbUuid": "5" * 16}})
+            with self.assertRaisesRegex(ValueError, "export target"):
+                check()
+
+            bottom = "Gerber_BottomSolderMaskLayer.GBS"
+            extra = "%ADD12C,0.5016*%\nG54D12*\nG01X0Y-600000D03*\n"
+            write_capture({**layers, bottom: layers[bottom].replace("M02*", extra + "M02*")})
+            blocked = check()
+            self.assertTrue(blocked["captureVerified"])
+            self.assertFalse(blocked["passed"])
+            self.assertEqual([mismatch["layer"] for mismatch in blocked["manufacturing"]["mismatches"]], [bottom])
 
 
 class LibraryDraftTests(unittest.TestCase):

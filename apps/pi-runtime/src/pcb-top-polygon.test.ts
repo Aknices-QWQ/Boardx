@@ -141,6 +141,28 @@ test('return via contact respects a concave island, its notch, and the actual co
   assert.ok(audit(lShape, shifted).every(contact => contact.status === 'unverified'))
 })
 
+test('return via contact uses the actual diagonal copper edge rather than its bounding box', () => {
+  const wedge = [[-3, -3], [3, -3], [-3, 3]]
+  const window: [number, number, number, number] = [-4e6, -4e6, 4e6, 4e6]
+  const vias = [
+    { id: 'inside', centerNm: [-1.5e6, -.5e6] },
+    { id: 'outside', centerNm: [1.5e6, 1.5e6] },
+    { id: 'diagonal-edge', centerNm: [0, 0] },
+  ].map(via => ({ ...via, net: 'GND', unusedInnerLayerIds: [], holeNm: 300_001, landNm: 600_001 }))
+  const drillHits = 'X-1.5Y-0.5\nX1.5Y1.5\nX0.0Y0.0\n'
+  const audit = (ring: number[][]) => {
+    const island = { ...gnd, contourNm: ring.map(point => point.map(value => value * 1e6)), holesNm: [] }
+    const zip = multilayerArtwork(copperRegion(ring.slice().reverse()), '', drillHits)
+    return confirmViaReturnContacts(zip, window, innerMembers, vias, [island], [island]).layers[0]!.contacts
+  }
+  const contacts = audit(wedge)
+  assert.deepEqual(contacts.map(({ status }) => status), ['connected', 'cleared', 'unverified'])
+  assert.equal(contacts[2] && 'reason' in contacts[2] && contacts[2].reason, 'land_near_island_edge')
+
+  const crossing = [[-3, -3], [3, 3], [-3, 3], [3, -3]]
+  assert.ok(audit(crossing).every(contact => contact.status === 'unverified'))
+})
+
 test('multilayer via audit CLI binds the saved stack and native path to exact archive bytes and port positions', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'boardx-sipi-via-')))
   t.after(() => rm(root, { recursive: true, force: true }))

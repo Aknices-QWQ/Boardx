@@ -345,41 +345,68 @@ export function confirmViaReferenceArtwork(archive: Buffer, via: ViaArtworkTarge
       Math.min(landBounds[0] - opening[0], landBounds[1] - opening[1], opening[2] - landBounds[2], opening[3] - landBounds[3]) } }
 }
 
-function orthogonalIslandEdges(contour: Point[]) {
-  if (contour.length < 4) return
-  const edges = contour.map((point, i) => box([point, contour[(i + 1) % contour.length]!]))
-  const vertical = ([xMin, , xMax]: Box) => xMin === xMax
+type IslandEdge = { start: Point; end: Point; bounds: Box }
+
+function sideOfEdge({ start, end }: IslandEdge, point: Point) {
+  // Gerber coordinates are integer nanometres, but products of coordinate differences can exceed Number's exact range.
+  const [x, y] = start.map(BigInt) as [bigint, bigint]
+  const [u, v] = end.map(BigInt) as [bigint, bigint]
+  return (u - x) * (BigInt(point[1]!) - y) - (v - y) * (BigInt(point[0]!) - x)
+}
+
+function simpleIslandEdges(contour: Point[]) {
+  if (contour.length < 3 || contour.some(point => point.length !== 2 || !point.every(Number.isSafeInteger)) ||
+      new Set(contour.map(String)).size !== contour.length) return
+  const edges = contour.map((start, i): IslandEdge => {
+    const end = contour[(i + 1) % contour.length]!
+    return { start, end, bounds: box([start, end]) }
+  })
+  const straddles = (edge: IslandEdge, other: IslandEdge) => {
+    const a = sideOfEdge(edge, other.start), b = sideOfEdge(edge, other.end)
+    return a === 0n || b === 0n || (a < 0n) !== (b < 0n)
+  }
   for (const [i, edge] of edges.entries()) {
-    const [xMin, yMin, xMax, yMax] = edge
-    if ((xMin === xMax) === (yMin === yMax) || vertical(edge) === vertical(edges[(i + 1) % edges.length]!)) return
-    // Non-adjacent orthogonal segments cannot touch or intersect in a simple contour.
+    if (sideOfEdge(edge, contour[(i + 2) % contour.length]!) === 0n) return
     for (let j = i + 2; j < edges.length; j++) {
-      if (!(i === 0 && j === edges.length - 1) && touches(edge, edges[j]!)) return
+      const other = edges[j]!
+      if (!(i === 0 && j === edges.length - 1) && touches(edge.bounds, other.bounds) && straddles(edge, other) && straddles(other, edge)) return
     }
   }
   return edges
 }
 
-function landAgainstIsland(land: Box, edges: Box[]) {
-  const nearby: Box = [land[0] - exportToleranceNm, land[1] - exportToleranceNm,
-    land[2] + exportToleranceNm, land[3] + exportToleranceNm]
-  if (edges.some(edge => touches(edge, nearby))) return 'edge'
+function landAgainstIsland(land: Box, edges: IslandEdge[]) {
+  const left = Math.floor(land[0] - exportToleranceNm), low = Math.floor(land[1] - exportToleranceNm)
+  const right = Math.ceil(land[2] + exportToleranceNm), high = Math.ceil(land[3] + exportToleranceNm)
+  const nearby: Box = [left, low, right, high]
+  const corners = [[left, low], [left, high], [right, low], [right, high]]
+  const hitsBoundary = edges.some(edge => {
+    // The segment must reach the box on both axes, and its supporting line must cut or touch the box.
+    if (!touches(edge.bounds, nearby)) return false
+    const sides = corners.map(corner => sideOfEdge(edge, corner))
+    return sides.some(side => side <= 0n) && sides.some(side => side >= 0n)
+  })
+  if (hitsBoundary) return 'edge'
   // With the whole land clear of the boundary, one interior sample decides the whole box.
-  const x = (land[0] + land[2]) / 2, y = (land[1] + land[3]) / 2
-  const crossings = edges.filter(([xMin, yMin, xMax, yMax]) => xMin === xMax && xMin > x && yMin <= y && y < yMax)
+  const x = Math.floor((land[0] + land[2]) / 2), y = Math.floor((land[1] + land[3]) / 2)
+  const crossings = edges.filter(edge => {
+    if (y < edge.bounds[1] || y >= edge.bounds[3]) return false
+    const side = sideOfEdge(edge, [x, y])
+    return edge.start[1]! < edge.end[1]! ? side > 0n : side < 0n
+  })
   return crossings.length % 2 ? 'inside' : 'outside'
 }
 
 function returnContact(via: ReturnVia, plane: ReferencePour, operations: CopperOperation[], window: Box, land: Box, otherDrill: boolean) {
   const unverified = (reason: string) => ({ status: 'unverified' as const, reason })
-  const savedEdges = orthogonalIslandEdges(plane.contourNm)
+  const savedEdges = simpleIslandEdges(plane.contourNm)
   if (!savedEdges || !touches(window, box(plane.contourNm)) || plane.holesNm.some(hole => !rectangleBounds(hole))) {
-    return unverified('island_requires_simple_orthogonal_outline_and_rectangular_openings')
+    return unverified('island_requires_simple_straight_outline_and_rectangular_openings')
   }
   const dark = operations.filter(op => !op.clear && op.contourNm && sameContour(plane.contourNm, op.contourNm))
   const region = dark[0]
   if (dark.length !== 1 || !region?.contourNm) return unverified('missing_or_ambiguous_island_region')
-  const artworkEdges = orthogonalIslandEdges(region.contourNm)
+  const artworkEdges = simpleIslandEdges(region.contourNm)
   if (!artworkEdges) return unverified('unsupported_artwork_island_outline')
   const copper = box(region.contourNm)
   if (otherDrill) return unverified('other_drill_near_land')

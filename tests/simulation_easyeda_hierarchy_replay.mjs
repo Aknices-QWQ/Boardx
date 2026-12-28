@@ -8,9 +8,12 @@ import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { dirname, join, relative } from 'node:path'
 import { compareJlcSchematicMembership, parseProtel2, verifyExactSchematicNetworks } from '../apps/pi-runtime/src/schematic-netlist.ts'
 import { createSimulationExperimentTool } from '../apps/pi-runtime/src/simulation-experiment.ts'
+import { savedSchematicComponentSymbols } from '../apps/pi-runtime/src/schematic-source-diff.ts'
+import { mapArchivedSchematicInstances } from '../apps/pi-runtime/src/simulation-hierarchy-mapping.ts'
 
 // This replays one fixture with two instances of Divider, each containing R1 and R2.
 const directory = await realpath(process.argv[2] ?? '')
+const mappingOnly = process.argv.includes('--mapping-only')
 const read = name => readFile(join(directory, name), 'utf8')
 const json = async name => JSON.parse(await read(name))
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -93,50 +96,122 @@ assert.deepEqual([...index.components.keys()].sort(), ['R1$X1', 'R1$X2', 'R2$X1'
 assert.equal(Object.keys(jlc.components).length, 4)
 const membership = verifyExactSchematicNetworks(index, specs, true)
 assert.equal(membership.status, 'passed', JSON.stringify(membership))
+const exports = { protel2: hash(protel2), jlceda: hash(jlcText), templateProtel2: hash(templateProtel), templateJlceda: hash(templateJlcText) }
 
-// Map each verified native network to a distinct SPICE node. Only the four
-// independent testbench voltages and SPICE-safe aliases are added here.
-const node = new Map(index.nets.map((network, i) => [network.name, `n${i + 1}`]))
-assert.equal(node.size, 6)
-const signals = branches.map(branch => `v(${node.get(branch.networks.mid)})`)
-const pinNode = (part, pinNumber) => node.get(index.byPin.get(`${part.designator}\0${pinNumber}`)[0].name)
-const deck = ['Divider hierarchy from verified native output', ...branches.flatMap((branch, i) => [
-  ...branch.parts.map(part => `${part.designator.replace('$', '_')} ${pinNode(part, '1')} ${pinNode(part, '2')} ${part.ohms}`),
-  `VINPUT${i + 1} ${node.get(branch.networks.supply)} ${node.get(branch.networks.return)} {{VIN${i + 1}}}`,
-  `VREF${i + 1} ${node.get(branch.networks.return)} 0 0`,
-]), '.op', '.end'].join('\n')
-const runWorkspace = join(directory, 'hierarchy-results')
-await mkdir(runWorkspace, { recursive: true })
-const tool = createSimulationExperimentTool(runWorkspace)
-const call = async input => {
-  const reply = await tool.execute('verified-hierarchy', input)
-  assert.equal(reply.isError, false, JSON.stringify(reply.details))
-  return reply.details
-}
-const cases = [{ label: '5 V and 2 V', values: { VIN1: 5, VIN2: 2 } }, { label: '5 V and 8 V', values: { VIN1: 5, VIN2: 8 } }]
-const expected = cases.map(({ values }) => [values.VIN1 / 2, values.VIN2 / 2])
-const run = await call({ action: 'submit', waitMs: 8_000, source: { kind: 'spice', deck, cases } })
-let result = run
-for (let attempt = 0; attempt < 3 && ['submitted', 'queued', 'running'].includes(result.status); attempt++) {
-  result = await call({ action: 'status', runId: run.runId, waitMs: 8000 })
-}
-assert.equal(result.status, 'completed', JSON.stringify(result))
-assert.equal(result.engineInvocations, 2)
-assert.equal(result.simulations, 2)
-const measurements = []
-for (const [i, item] of result.cases.entries()) {
-  assert.equal(hash(await readFile(join(runWorkspace, item.artifacts.raw))), item.rawHash)
-  const values = []
-  for (const [j, signal] of signals.entries()) {
-    const waveform = await call({ action: 'waveform', runId: run.runId, caseIndex: i, signal })
-    const value = waveform.first[1]
-    assert.ok(Math.abs(value - expected[i][j]) < 1e-10)
-    values.push(value)
+if (mappingOnly) {
+  const archived = await json('hierarchy-solve-report.json')
+  assert.equal(archived.project, fixture.project)
+  assert.deepEqual(archived.exports, exports)
+  assert.deepEqual(archived.verifiedFiles, verifiedFiles)
+  const manifest = JSON.parse(await readFile(fixture.manifestPath, 'utf8'))
+  const profile = manifest.profile
+  assert.equal(profile.sheets[fixture.rootPage]?.schematic_uuid, fixture.rootSch)
+  assert.equal(profile.sheets[fixture.childPage]?.schematic_uuid, fixture.childSch)
+  const templateSymbol = profile.blockSymbols[fixture.block]
+  assert.equal(templateSymbol?.docType, 17)
+  assert.equal(templateSymbol.uuid, fixture.block)
+  assert.equal(templateSymbol.title, profile.schematics[fixture.childSch]?.name)
+  const source = await readFile(join(projectRoot, 'sch/Schematic1/Root.esch2'))
+  assert.equal(hash(source), verifiedFiles[join('sch/Schematic1/Root.esch2')])
+  const symbols = savedSchematicComponentSymbols(source, fixture.rootPage)
+  assert.equal(root.every(item => item.type === 'block_symbol'), true)
+  const evidence = {
+    projectUuid: fixture.project,
+    root: { schematicId: fixture.rootSch, sheetId: fixture.rootPage, protel2, jlceda: jlc,
+      blocks: root.map(item => ({ ...item, symbolId: symbols.get(item.id) })) },
+    template: { sheetId: fixture.childPage, symbolId: fixture.block, name: templateSymbol.title, protel2: templateProtel,
+      jlceda: templateJlc, parts: expectedTemplate, ports: template.filter(item => item.type === 'netport').map(item => item.net) },
   }
-  measurements.push(values)
+  const mapping = mapArchivedSchematicInstances(evidence)
+  assert.deepEqual(mapping.instances.map(instance => instance.expectedPath), fixture.blockIds.map(id => `${fixture.rootSch}_$${fixture.rootPage}~${id}_$${fixture.childPage}`))
+  for (const [i, instance] of mapping.instances.entries()) {
+    const branch = branches[i]
+    assert.equal(instance.blockId, branch.blockId)
+    assert.equal(instance.group, branch.group)
+    assert.deepEqual(instance.ports.map(({ name, nativeNet }) => [name, nativeNet]), [['IN', branch.networks.supply], ['RET', branch.networks.return]])
+    assert.deepEqual(instance.parts.map(part => [part.templatePartId, part.nativeRef, part.nativeUniqueId]),
+      branch.parts.map(part => [part.templatePartId, part.designator, part.uniqueId]))
+    assert.deepEqual(instance.parts.map(part => part.pins.map(pin => pin.nativeNet).sort()),
+      [[branch.networks.supply, branch.networks.mid].sort(), [branch.networks.mid, branch.networks.return].sort()])
+  }
+  const reordered = { ...evidence.root.jlceda, components: Object.fromEntries(Object.entries(jlc.components).reverse()) }
+  assert.deepEqual(mapArchivedSchematicInstances({ ...evidence, root: { ...evidence.root, jlceda: reordered } }), mapping)
+
+  const negatives = [
+    ['wrongTemplateSymbol', /模板或父块身份不符/, input => { input.root.blocks[1].symbolId = '0000000000000000' }],
+    ['duplicateBlockId', /父块 ID/, input => { input.root.blocks[1].id = input.root.blocks[0].id }],
+    ['missingCanvasPin', /脚号不符/, input => { input.template.parts[0].pins.pop() }],
+    ['duplicateGroup', /实例分组不唯一/, input => {
+      for (const { props } of Object.values(input.root.jlceda.components)) props['Group ID'] = branches[0].group
+    }],
+    ['mergedByBothExporters', /局部网络成员不符/, input => {
+      const first = branches[0].networks.mid, second = branches[1].networks.mid
+      for (const { pinInfoMap } of Object.values(input.root.jlceda.components)) {
+        for (const pin of Object.values(pinInfoMap)) if (pin.net === second) pin.net = first
+      }
+      const groups = input.root.protel2.split(/(?=^\($)/m)
+      const a = groups.findIndex(text => text.split(/\r?\n/)[1]?.trim() === first)
+      const b = groups.findIndex(text => text.split(/\r?\n/)[1]?.trim() === second)
+      assert.ok(a > 0 && b > 0)
+      const members = groups[b].split(/\r?\n/).slice(2, -2)
+      groups[a] = groups[a].replace(/^\)/m, `${members.join('\n')}\n)`)
+      groups.splice(b, 1)
+      input.root.protel2 = groups.join('')
+      assert.equal(compareJlcSchematicMembership(parseProtel2(input.root.protel2), input.root.jlceda, input.projectUuid).matched, true)
+    }],
+  ]
+  for (const [, error, tamper] of negatives) {
+    const changed = structuredClone(evidence)
+    tamper(changed)
+    assert.throws(() => mapArchivedSchematicInstances(changed), error)
+  }
+  console.log(JSON.stringify({ ...mapping, checks: { exportOrderIndependent: true, rejected: negatives.map(([label]) => label) },
+    verifiedFiles, exports, archivedRunId: archived.result.runId, engineStarts: 0, solves: 0 }, null, 2))
+} else await replayOperatingPoints()
+
+async function replayOperatingPoints() {
+  // Assign one SPICE node per verified native network; add the testbench.
+  const node = new Map(index.nets.map((network, i) => [network.name, `n${i + 1}`]))
+  assert.equal(node.size, 6)
+  const signals = branches.map(branch => `v(${node.get(branch.networks.mid)})`)
+  const pinNode = (part, pinNumber) => node.get(index.byPin.get(`${part.designator}\0${pinNumber}`)[0].name)
+  const deck = ['Divider hierarchy from verified native output', ...branches.flatMap((branch, i) => [
+    ...branch.parts.map(part => `${part.designator.replace('$', '_')} ${pinNode(part, '1')} ${pinNode(part, '2')} ${part.ohms}`),
+    `VINPUT${i + 1} ${node.get(branch.networks.supply)} ${node.get(branch.networks.return)} {{VIN${i + 1}}}`,
+    `VREF${i + 1} ${node.get(branch.networks.return)} 0 0`,
+  ]), '.op', '.end'].join('\n')
+  const runWorkspace = join(directory, 'hierarchy-results')
+  await mkdir(runWorkspace, { recursive: true })
+  const tool = createSimulationExperimentTool(runWorkspace)
+  const call = async input => {
+    const reply = await tool.execute('verified-hierarchy', input)
+    assert.equal(reply.isError, false, JSON.stringify(reply.details))
+    return reply.details
+  }
+  const cases = [{ label: '5 V and 2 V', values: { VIN1: 5, VIN2: 2 } }, { label: '5 V and 8 V', values: { VIN1: 5, VIN2: 8 } }]
+  const expected = cases.map(({ values }) => [values.VIN1 / 2, values.VIN2 / 2])
+  const run = await call({ action: 'submit', waitMs: 8_000, source: { kind: 'spice', deck, cases } })
+  let result = run
+  for (let attempt = 0; attempt < 3 && ['submitted', 'queued', 'running'].includes(result.status); attempt++) {
+    result = await call({ action: 'status', runId: run.runId, waitMs: 8000 })
+  }
+  assert.equal(result.status, 'completed', JSON.stringify(result))
+  assert.equal(result.engineInvocations, 2)
+  assert.equal(result.simulations, 2)
+  const measurements = []
+  for (const [i, item] of result.cases.entries()) {
+    assert.equal(hash(await readFile(join(runWorkspace, item.artifacts.raw))), item.rawHash)
+    const values = []
+    for (const [j, signal] of signals.entries()) {
+      const waveform = await call({ action: 'waveform', runId: run.runId, caseIndex: i, signal })
+      const value = waveform.first[1]
+      assert.ok(Math.abs(value - expected[i][j]) < 1e-10)
+      values.push(value)
+    }
+    measurements.push(values)
+  }
+  const report = { mode: 'verified_native_hierarchy_to_standalone_spice', project: fixture.project, branches, parity, templateParity, membership, verifiedFiles,
+    exports, runWorkspace, signals, expected, measurements, result }
+  await writeFile(join(directory, 'hierarchy-solve-report.json'), JSON.stringify(report, null, 2) + '\n')
+  console.log(JSON.stringify({ directory, runId: result.runId, parity, engineStarts: result.engineInvocations, solves: result.simulations, measurements }, null, 2))
 }
-const report = { mode: 'verified_native_hierarchy_to_standalone_spice', project: fixture.project, branches, parity, templateParity, membership, verifiedFiles,
-  exports: { protel2: hash(protel2), jlceda: hash(jlcText), templateProtel2: hash(templateProtel), templateJlceda: hash(templateJlcText) },
-  runWorkspace, signals, expected, measurements, result }
-await writeFile(join(directory, 'hierarchy-solve-report.json'), JSON.stringify(report, null, 2) + '\n')
-console.log(JSON.stringify({ directory, runId: result.runId, parity, engineStarts: result.engineInvocations, solves: result.simulations, measurements }, null, 2))

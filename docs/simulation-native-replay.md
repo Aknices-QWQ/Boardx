@@ -106,3 +106,16 @@ Push-Location apps/pi-runtime
 node --import tsx ../../tests/simulation_easyeda_hierarchy_replay.mjs "$env:LOCALAPPDATA/Temp/opencode/boardx-native-hierarchy-uGznMb"
 Pop-Location
 ```
+
+### 只核验实例映射（不求解）
+
+在上面的命令末尾加 `--mapping-only`。它把当前的五份设计文件和四份原生网表摘要与已验收的 `hierarchy-solve-report.json` 核对，再按保存版 `Symbol` 属性将根页画布的 `X1`、`X2` 图元关联到同一个 `Divider` 模板。输出包括父块的 `IN` / `RET` 端口映射，以及每个实例的模板器件 ID、展平位号、双网表 Unique ID、Group ID 和逐脚网组。
+
+| 实例 | `expectedPath` | 导出 Group ID | 已映射电阻引脚 |
+| --- | --- | --- | ---: |
+| `X1` | `b5e764e3b0ea205a_$176c9313e6d81e21~d1850b48a9ce665c_$30c127992477bfda` | `$1I1` | 4 |
+| `X2` | `b5e764e3b0ea205a_$176c9313e6d81e21~cace42c593347873_$30c127992477bfda` | `$1I2` | 4 |
+
+调换 JLCEDA 器件顺序不影响结果。错误的模板符号、重复父块 ID、缺失画布脚号、重复实例分组均被拒绝；即使同时篡改两种网表使其仍逐脚一致，把两条局部网络短接也会因与模板成员关系不符而被拒绝。
+
+输出标记 `pathEvidence: derived_from_saved_ids` 和 `pinEvidence: template_canvas_and_native_netlists`，明确路径为保存版推导、脚号来自模板画布并与根页双网表对应。`--mapping-only` 不启动 EDA 或 ngspice、不写采集目录。产品接入前仍需在已登记沙箱中读取原生**活动实例页**的完整路径与引脚，并逐实例比对；归档映射不能代替这个回执。

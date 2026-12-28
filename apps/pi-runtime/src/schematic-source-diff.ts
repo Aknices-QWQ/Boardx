@@ -42,6 +42,18 @@ function stableData(record: SourcePrimitive) {
   return JSON.stringify(Object.entries(data).sort(([a], [b]) => a.localeCompare(b)))
 }
 
+export function savedSchematicComponentSymbols(bytes: Buffer, sheetId: string) {
+  const rows = [...readPage(bytes, sheetId).values()]
+  const components = new Set(rows.filter(row => row.type === 'COMPONENT').map(row => row.id))
+  const symbols = new Map<string, string>()
+  for (const { type, data } of rows) {
+    if (type !== 'ATTR' || data.key !== 'Symbol' || typeof data.parentId !== 'string' || !components.has(data.parentId)) continue
+    if (typeof data.value !== 'string' || !data.value || symbols.has(data.parentId)) throw new Error('保存版器件的符号关联不唯一或为空。')
+    symbols.set(data.parentId, data.value)
+  }
+  return symbols
+}
+
 export function savedPageBodyRevision(bytes: Buffer, sheetId: string) {
   const hash = createHash('sha256')
   for (const [key, record] of [...readPage(bytes, sheetId)].sort(([a], [b]) => a.localeCompare(b))) {

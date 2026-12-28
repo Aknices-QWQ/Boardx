@@ -301,3 +301,17 @@ Python SDK 已派发一次 `add`，原生返回约耗时 36.83 秒；写后 `get
 盲评选文档级 `getExportDocumentFile('drawing', 'PNG', {theme:'Black on White', lineWidth:'Always 1px'}, 'Current Schematic Page')`。白底 PNG 原生尺寸 2362×1672；用同一像素视窗 `(780,540,1650,910)` 裁成 870×370，去掉图框和标题栏且不重采样。两份初图和 SDK 初图另一次独立重开 `boardx-render-D-gk3TrK` 的裁图逐像素相同；反馈图 `boardx-render-D-BrIWZh` 与初图的差异只在裁图内 `(727,110,796,120)` 的 `TEST OUT`。四份均显示 `INPUT`、`OUTPUT` 和连接器脚号，渲染前后设计摘要一致。在 `apps/pi-runtime` 运行 `node --import tsx ../../tests/schematic_d_render_live.mjs '<已保存的隔离 .eprj3>' '<P1 SHA-256>' white-png` 可重复验证；缺省也取区域 PNG/SVG、白底 SVG 和兼容原生 PNG 作对照。
 
 盲评图包位于 `%LOCALAPPDATA%/Temp/opencode/boardx-blind-D-3fdce4d3/schematic-blind-review.zip`，SHA-256 `922c5c11990760f3e29bfec174f3a738eebabc40c99c9695c0d6ecfb7259a548`。图包仅含两张随机编号的不同图、五维 `REVIEW.md` 和空白 `scores.csv`；相同像素的两种初图只选一张，不重复计样本。PNG 无来源元数据，来源映射在 ZIP 外单独保存。以随附 Python 运行 `tests/schematic_d_blind_pack.py --method white-png --crop 780 540 1650 910 <新目录> <初图渲染证据目录> <反馈渲染证据目录>` 可复建。包内图像已验收可读性和像素保真；尚无独立评审者填写的盲评评分。
+
+### 跨模型：固定 D 题面的真实复跑
+
+使用已配置的同一个 OpenAI Responses 供应商与应用存储的同一凭据；只在隔离实验子进程使用 `BOARDX_SCH_EXPERIMENT_MODEL_ID=gpt-6.2-astra`，不改桌面模型设置。通过系统代理并阻断隔离 Runtime 外网直连。复用 Sol 的空白模板、题面、无头离线门禁、工具入口及试验预算（轮次 720 秒、18 次请求、390,000 已报告 Token 的派发前阈值；试验总时限 18 分钟）。继续由模型决定器件和显式走线；不要求复制 Sol 的 15 段固定设计。
+
+`node tests/schematic_d_model_pair_report.mjs '<Sol 证据目录>' '<另一模型证据目录>'` 复核首个实际供应商请求中的工具 schema/名称、归一化题面、空白摘要，并分别读取绘图轮次用量、回执、四网/分支/走线、DRC、原生 PNG 和保存证据。当前首个 Astra 档 `boardx-drawing-D-2WuZmt` 在 36.334 秒报 `BRIDGE_NOT_READY`，未通过空白门禁、未发模型请求；4 个设计文件保持空白模板摘要。此档仅计基础设施故障，不计模型质量或模型开销。
+
+新的 `boardx-drawing-D-yPePNq` 通过空白门禁，供应商真实响应标识 `gpt-6.2-astra`。首请求归一化后的题面与空白 SHA-256 均与 Sol 相同，22 个工具名称、排列顺序和全部原理图工具 schema 相同。完整工具 schema 仍有两处差异：`library_sdk` 和 `pcb_sipi`。这组证据按原理图工具与预算配对，不视为完整工具契约完全相同的模型比较。
+
+Astra 绘图轮次 **611.803 秒**，13 次 HTTP 200、391,012 Token，再次派发被预算拒绝，实际金额未知。Sol 初图轮次为 285.773 秒、13 次 HTTP 200、413,425 Token，均使用同一派发前预算。Astra 的模型响应耗时合计 98.888 秒；Runtime 的 26 次原生 `invoke` 主进程耗时合计 276.507 秒（CLI 自报合计 63.140 秒），不把两轮墙钟差归因于模型本身。`read_image` 因模型配置为仅文本被拒绝，模型没有图像输入证据；这是端到端工具能力差异。
+
+**Astra 的 D 结果为部分落盘，未通过任务验收。** 120 秒内执行完 5 次器件放置、4 次连线；最后一次连线已返回，随后 `project` 回读只记录开始，未派发网名与普通文字。写入回执 `1798423819880-d25668d1-e72a-4b7e-ba69-bbec776c46ef` 为 `written:partial, saved:false, verified:false`。会话关闭后，磁盘 SHA-256 `87d151e41ec81a1606adb66ca1177c0eac19d015d9ba8c2d9cb7aa9cc019b873` 与独立审查相同，其余 3 个设计文件与模板一致。Protel2/JLCEDA 的四组引脚成员均正确，但为 `$1N1`—`$1N4`；四组共 16 段正交线，`(580,460)` 的物理三支路单独验证通过，按 `TAP` 名称筛选的硬门未通过。DRC 零项、画布与保存零差异、原生 PNG 已归档；白底复核能读到连接器引脚号，接口用途和网名确未落盘。未提交或重发未知写入，也未发送反馈。证据见 `model-pair-report.json`、`timing-report.json`、`Schematic1-P1.json`、`Schematic1-P1-crop-on-white.png`。
+
+为复验同等图片工具能力，另在全新空白副本启动同供应商、配置支持图片输入的 `gpt-6.1-sol`，仍使用原 D 题面与相同预算；与 Astra 部分落盘的证据分开。匿名图包尚无指定独立评审者或收件地址，未发送，无评分回传。

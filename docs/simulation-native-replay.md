@@ -1,4 +1,6 @@
-# 嘉立创原生双网表离线回放
+# 嘉立创原生双网表采集与离线仿真
+
+## 历史单页网表回放
 
 `REQ-081` · 在 `SDK-LIVE-07` 的隔离工程 `BoardxSDKCases-ed9fd0af / Schematic1 / P1` 上，既有采集通过官方 `SCH_ManufactureData.getNetlistFile(..., 'Protel2')` 和 `SCH_Netlist.getNetlist('JLCEDA')` 获得两份原始网表。采集回执同时保存了工程/页 UUID、画布实例和引脚、保存页 SHA-256，及画布与保存版差异为零的结果。
 
@@ -18,7 +20,7 @@
 
 引擎启动 2 次，实际求解 2 次。另用捆绑 Python 从两份 raw 回读并复算电流，核对 SHA-256。回放前后，历史采集和复制工程的八个设计文件逐字节一致。
 
-## 复跑
+### 复跑历史回放
 
 输入目录需要自己的已完成原生 `SDK-LIVE-07` 产物：`reconnect-after.json`、`reconnect-receipt.json` 及其对应的 `BoardxSDKCases-…` 子目录。若证据与保存页不再匹配，脚本会停止。
 
@@ -30,6 +32,29 @@ Pop-Location
 
 输出含 `native-snapshot.json`、`report.json` 与 ngspice 网表、日志和波形。报告把来源标记为 `archived_native_capture`。
 
-## 新采集的状态
+此前用同一 SDK 模板做的多次新采集在渲染器启动或工程上下文阶段失败。`doctor` 报本地桥接 `connected=true`、`versionMatch=true`、`resultChannel=true`（`4.1.140.8cc86230`），但已知合格夹具及不传工程路径的可见、离屏空会话曾返回 `BRIDGE_NOT_READY`（`command-space-missing`）。失败的 SDK 副本未导出网表，源工程和原理图文件摘要保持不变。
 
-本轮用同一 SDK 模板另复制了三个离线工程。可见和离屏各一轮在 `open` 返回 `BRIDGE_NOT_READY`（`command-space-missing`），八个源与副本设计文件摘要均一致。另一次只在副本预设默认页，可见会话打开后两次读取工程上下文超时，随后四次返回空；关闭后默认页字段回到源工程的值，源文件以及副本原理图文件摘要保持不变。这三轮均未取得新的双网表。以上通过项是同一历史原生工程的离线回放，实时双网表采集稳定性及多页提取仍需验收。
+## 实测：原生双页实时采集 → 仿真
+
+证据目录：`%LOCALAPPDATA%\Temp\opencode\boardx-simulation-easyeda-PBYgHF`。嘉立创 `4.1.140.8cc86230` 的独立离屏会话中，P1 (`b04e28e9304e045e`) 和 P2 (`b34c74329116ea70`) 分别确认画布就绪，各自导出的 Protel2 与 JLCEDA 均含 **4 组相同的逐脚成员**：
+
+| 网络 | 两页两种导出的成员 |
+| --- | --- |
+| `LINK_IN` | `J31.1`、`R31.1` |
+| `LINK_SIG` | `R31.2`、`R32.1`（跨页） |
+| `LINK_OUT` | `R32.2`、`J32.1` |
+| `LINK_RET` | `J31.2`、`J32.2`（跨页） |
+
+实时画布清单为 P1 上的 J31/R31 与 P2 上的 J32/R32，共四件、八脚。源与隔离副本各六个设计文件的 SHA-256 逐项不变，实验会话已关闭。驱动只使用本轮的新数据生成 `results/native-snapshot.json`。`LINK_IN` 注入 5 V、`LINK_OUT` 作参考地；两个电阻继续保持原生跨页连接，测试台在候选中显式指定阻值。两次独立 ngspice OP 得到 `LINK_SIG` **2.500000 V（1 kΩ / 1 kΩ，达标）**、**1.250000 V（3 kΩ / 1 kΩ，未达标）**。Python 独立核对四份导出、快照及两份波形 SHA-256，复算分压，并从输入工件检查两个电阻来自不同原生页、共用交接节点。
+
+另两个独立尝试分别在 `open` 时报 `BRIDGE_NOT_READY`，以及 P1 画布就绪后因应用日志占用报 `FS_ERROR / EBUSY`；这两次均无网表或求解成绩。通过项覆盖这一份原生平面双页设计的实时导出和快照复算，适用范围不包括任意层级自动展开。
+
+### 复跑实时采集
+
+以 [两页信号交接的原生保存基线](agent-orchestration.md#桌面界面接管) 中的 `DrawingLab-C-reconcile-…` 清单为输入。驱动先复制源工程，再用官方 `doctor` 和最小脚本验证桥接与渲染器。每页按保存 UUID 激活并核对活动工程、图页、就绪状态。不执行保存。分别从 P1 和 P2 取得 Protel2、JLCEDA 与本页实际引脚；要求双格式和四组预期网络逐脚一致，然后检查源/副本 SHA-256，关闭渲染器并用刚采集的快照启动独立 OP。输出目录保留每页原始文件、引脚清单、逐阶段 CLI 回执和离线运行报告。
+
+```powershell
+Push-Location apps/pi-runtime
+node --import tsx ../../tests/simulation_easyeda_live.mjs 'C:\path\to\DrawingLab-C-reconcile-id\DrawingLab-C-reconcile-id.eprj3'
+Pop-Location
+```

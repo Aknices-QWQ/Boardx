@@ -39,7 +39,7 @@ function sdkCalls(events, runStartedAt) {
   for (const { kind, at, invocation, meta } of events) {
     if (!invocation) continue
     if (kind === 'tool.started' && meta.tool === 'schematic_sdk_run') {
-      calls.set(invocation, { invocation, offsetMs: at - runStartedAt, native: new Map(), terminal: null,
+      calls.set(invocation, { invocation, offsetMs: at - runStartedAt, native: new Map(), cli: [], terminal: null,
         stream: streamedTools.get(meta.providerToolCallId) ?? null })
       continue
     }
@@ -49,8 +49,11 @@ function sdkCalls(events, runStartedAt) {
       const key = `${meta.step}:${meta.operation}`
       const step = call.native.get(key) ?? { step: meta.step, operation: meta.operation, phases: [] }
       step.phases.push(meta.phase)
+      if (meta.phase === 'started') step.offsetMs = at - runStartedAt
       if (Number.isFinite(meta.durationMs)) step.durationMs = meta.durationMs
       call.native.set(key, step)
+    } else if (kind === 'eda.cli') {
+      call.cli.push({ meta })
     } else if (kind === 'tool.finished') {
       const { receipt } = meta
       call.terminal = { offsetMs: at - runStartedAt, durationMs: meta.durationMs, failed: meta.failed,
@@ -58,7 +61,48 @@ function sdkCalls(events, runStartedAt) {
           pendingVerification: receipt.pendingVerification, warning: receipt.warning } : null }
     }
   }
-  return [...calls.values()].map(({ native, ...call }) => ({ ...call, native: [...native.values()] }))
+  return [...calls.values()].map(({ native, cli, ...call }) => {
+    const steps = [...native.values()]
+    const byOperation = {}
+    for (const step of steps) {
+      const group = byOperation[step.operation] ??= { started: 0, dispatched: 0, returned: 0, failed: 0,
+        missingTerminal: 0, timed: 0, durationSumMs: 0 }
+      if (step.phases.includes('started')) group.started++
+      if (step.phases.includes('dispatching')) group.dispatched++
+      const returned = step.phases.includes('returned')
+      const failed = step.phases.includes('failed')
+      if (returned) group.returned++
+      if (failed) group.failed++
+      if (!returned && !failed) group.missingTerminal++
+      if (Number.isFinite(step.durationMs)) {
+        group.timed++
+        group.durationSumMs += step.durationMs
+      }
+    }
+    const starts = steps.map(step => step.offsetMs).filter(Number.isFinite)
+    return { ...call, firstNativeDelayMs: starts.length ? Math.min(...starts) - call.offsetMs : null,
+      nativeSummary: byOperation, runtimeCli: summarizeCli(cli), native: steps }
+  })
+}
+
+function summarizeCli(events) {
+  const cli = {}
+  for (const { meta } of events) {
+    const group = cli[meta.phase] ??= { started: 0, finished: 0, timeouts: 0, errors: 0, durationSumMs: 0, maxMs: null,
+      cliReportedSamples: 0, cliReportedSumMs: 0 }
+    if (meta.state === 'started') group.started++
+    if (meta.state !== 'finished') continue
+    group.finished++
+    if (meta.outcome === 'timeout') group.timeouts++
+    if (meta.outcome === 'error') group.errors++
+    group.durationSumMs += meta.durationMs
+    group.maxMs = Math.max(group.maxMs ?? 0, meta.durationMs)
+    if (Number.isFinite(meta.cliDurationMs)) {
+      group.cliReportedSamples++
+      group.cliReportedSumMs += meta.cliDurationMs
+    }
+  }
+  return cli
 }
 
 if (indexedRuns) {
@@ -76,22 +120,7 @@ if (indexedRuns) {
       const model = select('model.result').filter(event => requestIds.has(event.request)).map(({ meta }) => ({
         durationMs: meta.durationMs, tokens: meta.usage?.totalTokens ?? null, usageSource: meta.usageSource, stopReason: meta.stopReason,
       }))
-      const cli = {}
-      for (const { meta } of select('eda.cli')) {
-        const group = cli[meta.phase] ??= { started: 0, finished: 0, timeouts: 0, errors: 0, durationSumMs: 0, maxMs: null,
-          cliReportedSamples: 0, cliReportedSumMs: 0 }
-        if (meta.state === 'started') group.started++
-        if (meta.state !== 'finished') continue
-        group.finished++
-        if (meta.outcome === 'timeout') group.timeouts++
-        if (meta.outcome === 'error') group.errors++
-        group.durationSumMs += meta.durationMs
-        group.maxMs = Math.max(group.maxMs ?? 0, meta.durationMs)
-        if (Number.isFinite(meta.cliDurationMs)) {
-          group.cliReportedSamples++
-          group.cliReportedSumMs += meta.cliDurationMs
-        }
-      }
+      const cli = summarizeCli(select('eda.cli'))
       const sdkNative = select('sdk.native').map(({ at, meta }) => ({ offsetMs: at - run.created,
         operation: meta.operation, phase: meta.phase, step: meta.step, durationMs: meta.durationMs ?? null }))
       report.turns.push({ id, wallMs: run.ended == null ? null : run.ended - run.created, outcome: run.outcome,
@@ -105,5 +134,6 @@ if (indexedRuns) {
 report.notes = ['Runtime session_list is scoped fixture inventory when fixtureCli.ownedSession is true; the separate fixture CLI list is native.',
   'SDK native events are from the Python runner; they can be absent if the runner was never dispatched or tracing was disabled.',
   'SDK terminal receipts come from persisted tool events; a missing stream completion or native step terminal does not invalidate or upgrade them.',
+  'Per SDK call, runtimeCli describes outer Runtime commands and nativeSummary describes timed Python adapter steps; firstNativeDelayMs is the elapsed time to the first observed native start, not Python startup alone.',
   'Durations for concurrent or nested phases are not additive wall time. Missing terminal events remain unmeasured.']
 console.log(JSON.stringify(report, null, 2))

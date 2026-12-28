@@ -290,4 +290,14 @@ Python SDK 已派发一次 `add`，原生返回约耗时 36.83 秒；写后 `get
 | SDK 2 `boardx-sdk-D-7Pm7Gc` | 39.461（4.147） | 77.008 | 61.339 | 12.005 | 6.768 |
 | Source 2 `boardx-source-D-2XB8jV` | 35.837（21.166） | 6.091 | 5.377 | 11.201 | 6.629 |
 
-单位均为秒。写入阶段（放置＋连线及标注）配对为 **121.490 → 13.828 秒**、**138.347 → 11.468 秒**。变化与固定设计的批次执行有关；两个样本不代表产品端到端性能。每对内两种方式的原生全图和裁图各自逐字节相同。跨对则不同：第二对改用另一套颜色，图面未显示 `INPUT`/`OUTPUT`，引脚号也未显示。四轮的 `INPUT`/`OUTPUT` 在画布源码和保存文件均存在，坐标分别为 `(405,535)`、`(695,535)`（保存坐标），文字样式字段相同。因两种方法在同一对中产生相同结果，证据未显示 SDK 与 Source 有方法级图面差异；原生渲染变化的原因未确认，第二对不可作带完整标注的正式盲评样本。原生 PNG 和源码均保留；汇总为 `boardx-sdk-D-AoD6pi/paired-report.json`。
+单位均为秒。写入阶段（放置＋连线及标注）配对为 **121.490 → 13.828 秒**、**138.347 → 11.468 秒**。变化与固定设计的批次执行有关；两个样本不代表产品端到端性能。每对内两种方式的原生全图和裁图各自逐字节相同。跨对配色不同；第二对的透明 PNG 在深色查看器下看不到 `INPUT`/`OUTPUT` 和脚号。四轮的 `INPUT`/`OUTPUT` 在画布源码和保存文件均存在，坐标分别为 `(405,535)`、`(695,535)`（保存坐标），文字样式字段相同。后续只读重渲染和像素复核见下节。原生 PNG 和源码均保留；汇总为 `boardx-sdk-D-AoD6pi/paired-report.json`。
+
+### 只读重渲染与同尺度盲评准备
+
+第二对两个已保存的 P1 分别复制到 `boardx-render-D-X0Gv5A`、`boardx-render-D-QvgxLY`，在嘉立创 4.1.140 的独立无头离线窗口重开。五种原生导出均返回有效文件；只设置副本的工程名和默认页，未执行设计写入或保存。两个原工程与两份重开副本各 5 个设计文件在渲染前后哈希相同，P1 在读前和读后分别与画布结构一致。早期 `boardx-render-D-cwC8Dq` 在工程就绪前报原生网络错误，无导出、无设计文件变更。
+
+`renderRegion` 的两份 1700×740 PNG 逐字节相同（SHA-256 `712518305b0a32bcefdd804f3c2a2d8a19b334c4100627c5020e6546d892f7e8`）。像素核对显示黑色文字有非零 alpha（区域背景透明）；原始第二对裁图和重新渲染的 PNG 铺不透明白底后均看得到 `INPUT`、`OUTPUT` 和 J41/J42 的 `1`、`2`。区域 SVG 中也确实存在这些文本节点。差异是透明图在深色背景下的对比度，图元和渲染文件里都有这些文字；不同会话为何使用不同颜色仍未确认。
+
+盲评选文档级 `getExportDocumentFile('drawing', 'PNG', {theme:'Black on White', lineWidth:'Always 1px'}, 'Current Schematic Page')`。白底 PNG 原生尺寸 2362×1672；用同一像素视窗 `(780,540,1650,910)` 裁成 870×370，去掉图框和标题栏且不重采样。两份初图和 SDK 初图另一次独立重开 `boardx-render-D-gk3TrK` 的裁图逐像素相同；反馈图 `boardx-render-D-BrIWZh` 与初图的差异只在裁图内 `(727,110,796,120)` 的 `TEST OUT`。四份均显示 `INPUT`、`OUTPUT` 和连接器脚号，渲染前后设计摘要一致。在 `apps/pi-runtime` 运行 `node --import tsx ../../tests/schematic_d_render_live.mjs '<已保存的隔离 .eprj3>' '<P1 SHA-256>' white-png` 可重复验证；缺省也取区域 PNG/SVG、白底 SVG 和兼容原生 PNG 作对照。
+
+盲评图包位于 `%LOCALAPPDATA%/Temp/opencode/boardx-blind-D-3fdce4d3/schematic-blind-review.zip`，SHA-256 `922c5c11990760f3e29bfec174f3a738eebabc40c99c9695c0d6ecfb7259a548`。图包仅含两张随机编号的不同图、五维 `REVIEW.md` 和空白 `scores.csv`；相同像素的两种初图只选一张，不重复计样本。PNG 无来源元数据，来源映射在 ZIP 外单独保存。以随附 Python 运行 `tests/schematic_d_blind_pack.py --method white-png --crop 780 540 1650 910 <新目录> <初图渲染证据目录> <反馈渲染证据目录>` 可复建。包内图像已验收可读性和像素保真；尚无独立评审者填写的盲评评分。

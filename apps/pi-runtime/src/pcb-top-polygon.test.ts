@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -181,6 +181,81 @@ test('multilayer via audit CLI binds the saved stack and native path to exact ar
   assert.match(audit().stderr, /complete inner layer\/member mapping/)
   await writeFile(capture, JSON.stringify({ ...record, multilayer: { ...record.multilayer, portOffsetNm: 500_000 } }))
   assert.match(audit().stderr, /measurement planes.*outside the antipad/)
+
+  await t.test('local return contact mode binds the revision and distinguishes connection from an isolated flash', async () => {
+    const clearance = (x: number) => planeOpening.map(([u, v]) => [x + u!, v!])
+    const pourIds = ['return-top', 'return-bottom']
+    const targets = [{ id: 'R1', x: -1.5 }, { id: 'R2', x: 1.5 }]
+    const additionalRecords = [
+      ...targets.map(({ id, x }) => rec('VIA', { viaType: 'NORMAL', ruleName: '', unusedInnerLayers: [], centerX: mil(x), centerY: 0,
+        holeDiameter: mil(.3), viaDiameter: mil(.6), netName: 'GND', locked: false }, id)),
+      ...innerMembers.flatMap(({ layer: layerId }, index) => {
+        const owner = `return-owner-${index}`
+        return [rec('POUR', { layerId, netName: 'GND', pourType: { pourType: 'SOLID' } }, owner),
+          rec('POURED', { pourFill: [{ id: pourIds[index], fill: true, strokeWidth: 0,
+            path: [planeOutline, planeOpening, clearance(targets[1 - index]!.x)].map(nativeRing) }] }, JSON.stringify(['POURED', owner]))]
+      }),
+    ]
+    await appendFile(board, '\n' + additionalRecords.join('\n'))
+    const revision = (await readSavedPcbAnalysis(manifest, 'board')).sourceRevision
+    const positiveLayer = (x: number) => copperRegion(planeOutline) + '%LPC*%\n' + copperRegion(planeOpening) +
+      copperRegion(clearance(x)) + '%LPD*%\n' + viaLand.replace('X0Y0D03', `X${x * 100_000}Y0D03`)
+    const top = positiveLayer(1.5), bottom = positiveLayer(-1.5)
+    const holes = 'X0.0Y0.0\nX-1.5Y0.0\nX1.5Y0.0\n'
+    const contactRecord = { ...record, revision, path: [{ kind: 'throughVia', id: 'via' }], multilayer: {
+      innerCopperMembers: innerMembers, windowNm: localWindow, returnContacts: {
+        viaIds: targets.map(({ id }) => id), islands: innerMembers.map(({ layer }, i) => ({ layer, id: pourIds[i], net: 'GND' })),
+      },
+    } }
+    async function runContact(topCopper: string, captureRevision = revision, drillHits = holes, digest?: string) {
+      const bytes = multilayerArtwork(topCopper, bottom, drillHits)
+      await writeFile(zip, bytes)
+      await writeFile(capture, JSON.stringify({ ...contactRecord, revision: captureRevision,
+        exportDigest: digest ?? createHash('sha256').update(bytes).digest('hex') }))
+      return audit()
+    }
+    const result = await runContact(top)
+    assert.equal(result.status, 0, result.stderr)
+    const report = JSON.parse(result.stdout)
+    assert.equal(report.status, 'local_return_contacts_audited')
+    assert.equal(report.solverRuns, 0)
+    assert.equal(report.solverRequest, undefined)
+    assert.equal(report.source.sourceRevision, revision)
+    assert.equal(report.source.archiveDigest, createHash('sha256').update(await readFile(zip)).digest('hex'))
+    assert.deepEqual(report.returnGeometry.layers.map(({ contacts }: { contacts: { viaId: string; status: string }[] }) =>
+      contacts.map(({ viaId, status }) => [viaId, status])), [[['R1', 'connected'], ['R2', 'cleared']], [['R1', 'cleared'], ['R2', 'connected']]])
+    assert.deepEqual(report.returnGeometry.layers[0].contacts[1].innerLand, { centerNm: [1.5e6, 0], diameterNm: 600_000 })
+    assert.deepEqual(report.returnGeometry.layers[0].contacts[1].openingNm, [800_000, -700_000, 2_200_000, 700_000])
+    assert.deepEqual(report.returnGeometry.vias.map(({ platedHit }: { platedHit: unknown }) => platedHit), [
+      { centerNm: [-1.5e6, 0], diameterNm: 300_000 }, { centerNm: [1.5e6, 0], diameterNm: 300_000 },
+    ])
+
+    const isolated = await runContact(viaLand.replace('X0Y0D03', 'X150000Y0D03'))
+    assert.equal(isolated.status, 0, isolated.stderr)
+    const incomplete = JSON.parse(isolated.stdout)
+    assert.equal(incomplete.status, 'local_return_contacts_incomplete')
+    assert.equal(incomplete.returnGeometry.layers[0].contacts[1].reason, 'missing_or_ambiguous_island_region')
+    const reversed = await runContact(top.replace(copperRegion(planeOutline), '').replace('%LPD*%\n', '%LPD*%\n' + copperRegion(planeOutline)))
+    assert.equal(reversed.status, 0, reversed.stderr)
+    assert.equal(JSON.parse(reversed.stdout).returnGeometry.layers[0].contacts[1].reason, 'missing_changed_or_out_of_order_clearance')
+    const unsupported = await runContact(top.replace('G01X1300000Y-600000D01*', 'G02X1300000Y-600000I1300000J0D01*'))
+    assert.equal(unsupported.status, 0, unsupported.stderr)
+    const unsupportedReport = JSON.parse(unsupported.stdout)
+    assert.equal(unsupportedReport.status, 'local_return_contacts_incomplete')
+    assert.ok(unsupportedReport.returnGeometry.layers[0].contacts.every(({ reason }: { reason: string }) => reason === 'unsupported_layer_artwork'))
+    assert.equal(unsupportedReport.returnGeometry.layers[1].contacts[1].status, 'connected')
+    const wrongRevision = await runContact(top, source.sourceRevision)
+    assert.notEqual(wrongRevision.status, 0)
+    assert.match(wrongRevision.stderr, /saved revision.*must match/)
+    assert.equal(wrongRevision.stdout, '')
+    const wrongDigest = await runContact(top, revision, holes, record.exportDigest)
+    assert.notEqual(wrongDigest.status, 0)
+    assert.match(wrongDigest.stderr, /Evidence digest mismatch/)
+    assert.equal(wrongDigest.stdout, '')
+    const missingDrill = await runContact(top, revision, 'X0.0Y0.0\nX-1.5Y0.0\n')
+    assert.notEqual(missingDrill.status, 0)
+    assert.match(missingDrill.stderr, /R2.*镀通圆孔/)
+  })
 })
 
 test('independent Gerber pour proof requires both a dark region and the matching round stroke', () => {

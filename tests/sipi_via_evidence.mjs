@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { open, realpath } from 'node:fs/promises'
 import { relative } from 'node:path'
 import { readSavedPcbAnalysis } from '../apps/pi-runtime/src/pcb-saved-source.ts'
-import { confirmThroughViaArtwork, confirmViaOuterWindow, confirmViaReferenceArtwork } from '../apps/pi-runtime/src/pcb-top-polygon.ts'
+import { confirmThroughViaArtwork, confirmViaOuterWindow, confirmViaReferenceArtwork, confirmViaReturnContacts } from '../apps/pi-runtime/src/pcb-top-polygon.ts'
 
 const [, , manifest, pcbUuid, viaId, archivePath, capturePath, settingsPath, ...extra] = process.argv
 if (!capturePath || extra.length) {
@@ -62,24 +62,26 @@ if (copper[0] !== 1 || copper.at(-1) !== 2 || enabled.length !== copper.length |
 }
 
 const { centerNm } = via
-const launches = objects.lines.value.filter(line => [1, 2].includes(line.Layer) && line.Net === via.net)
+const setup = capture.multilayer
+// Contact-only capture: { windowNm, innerCopperMembers, returnContacts: { viaIds, islands: [{ layer, id, net }] } }.
+const contactSetup = setup?.returnContacts
+const contactAudit = contactSetup !== undefined
+const launches = contactAudit ? [] : objects.lines.value.filter(line => [1, 2].includes(line.Layer) && line.Net === via.net)
   .map(line => ({ id: line.PrimitiveId, layer: line.Layer, pointsNm: [[nm(line.StartX), nm(line.StartY)], [nm(line.EndX), nm(line.EndY)]],
     widthNm: nm(line.LineWidth) }))
   .filter(line => line.pointsNm.some(point => String(point) === String(centerNm)))
-if ([1, 2].some(layer => launches.filter(line => line.layer === layer).length !== 1) ||
-    launches.some(line => !capture.path.some(entry => entry?.kind === 'line' && entry.layer === line.layer && entry.id === line.id))) {
+if (!contactAudit && ([1, 2].some(layer => launches.filter(line => line.layer === layer).length !== 1) ||
+    launches.some(line => !capture.path.some(entry => entry?.kind === 'line' && entry.layer === line.layer && entry.id === line.id)))) {
   throw new Error('The independent reopen path must identify exactly one saved straight via launch on each outer layer.')
 }
 
 const archiveLimit = 8 * 1024 ** 2
 const archive = await boundedRead(archivePath, archiveLimit)
-const artwork = confirmThroughViaArtwork(archive, via, launches)
-if ((capture.exportDigest && capture.exportDigest !== artwork.exportDigest) ||
-    !(await boundedRead(archivePath, archiveLimit)).equals(archive) ||
-    !(await boundedRead(capturePath, 4 * 1024 ** 2)).equals(captureBytes) ||
-    (await readSavedPcbAnalysis(manifest, pcbUuid)).sourceRevision !== saved.sourceRevision) {
+const archiveDigest = sha256(archive)
+if ((contactAudit || capture.exportDigest) && capture.exportDigest !== archiveDigest) {
   throw new Error('Evidence digest mismatch or input change during audit.')
 }
+const artwork = contactAudit ? undefined : confirmThroughViaArtwork(archive, via, launches)
 
 let status = 'blocked_missing_reference_plane'
 let antipad = { status: 'not_applicable_no_inner_copper_layer' }
@@ -89,11 +91,34 @@ let requestedPorts = { model: 'openems_through_via', status: 'inapplicable',
 let solverRequest
 const inner = copper.slice(1, -1)
 if (settingsPath && !inner.length) throw new Error('Cannot prepare a solver request without an audited shared inner reference.')
-if (inner.length) {
-  const setup = capture.multilayer
-  if (capture.exportDigest !== artwork.exportDigest || !setup || !Array.isArray(setup.innerCopperMembers) ||
-      !setup.innerCopperMembers.every(row => row && Number.isSafeInteger(row.layer) && typeof row.name === 'string') ||
-      setup.innerCopperMembers.length !== inner.length || inner.some(layer => !setup.innerCopperMembers.some(row => row.layer === layer)) ||
+const completeLayerMapping = Array.isArray(setup?.innerCopperMembers) && setup.innerCopperMembers.length === inner.length &&
+  setup.innerCopperMembers.every(row => row && Number.isSafeInteger(row.layer) && typeof row.name === 'string') &&
+  inner.every(layer => setup.innerCopperMembers.some(row => row.layer === layer))
+if (contactAudit) {
+  const window = setup.windowNm
+  if (settingsPath || !inner.length || !completeLayerMapping || !Array.isArray(window) || window.length !== 4 ||
+      !window.every(Number.isSafeInteger) || window[0] >= window[2] || window[1] >= window[3]) {
+    throw new Error('Local return contact audit requires a complete inner layer/member mapping and local window, without solver settings.')
+  }
+  const { viaIds, islands } = contactSetup ?? {}
+  if (!Array.isArray(viaIds) || !viaIds.length || viaIds.length > 16 || !viaIds.every(id => typeof id === 'string' && id && id !== viaId) ||
+      new Set(viaIds).size !== viaIds.length || !Array.isArray(islands) || !islands.length || islands.length > 24 ||
+      !islands.every(row => row && inner.includes(row.layer) && typeof row.id === 'string' && row.id && typeof row.net === 'string' && row.net) ||
+      new Set(islands.map(({ layer, id }) => JSON.stringify([layer, id]))).size !== islands.length) {
+    throw new Error('Local return contact audit requires unique return via IDs and saved island selections.')
+  }
+  const candidates = viaIds.map(id => viaPadstacks.find(row => row.id === id))
+  if (candidates.some(row => !row?.net || row.net === via.net)) {
+    throw new Error('Each return via must identify a saved ordinary through-via on a net distinct from the signal.')
+  }
+  const evidence = confirmViaReturnContacts(archive, window, setup.innerCopperMembers, candidates, islands, referencePours)
+  status = evidence.layers.some(layer => layer.contacts.some(contact => contact.status === 'unverified'))
+    ? 'local_return_contacts_incomplete' : 'local_return_contacts_audited'
+  returnGeometry = { status, ...evidence }
+  antipad = { status: 'signal_antipad_not_audited_in_contact_mode' }
+  requestedPorts = { model: 'openems_through_via', status: 'not_audited', reason: 'Local return contact evidence alone does not establish a solver model.' }
+} else if (inner.length) {
+  if (capture.exportDigest !== archiveDigest || !completeLayerMapping ||
       !Array.isArray(setup.windowNm) || !Number.isSafeInteger(setup.portOffsetNm) || setup.portOffsetNm <= 0 || !setup.reference) {
     throw new Error('Multilayer audit requires an exact archive digest, complete inner layer/member mapping, a saved reference pour, window and explicit port offset.')
   }
@@ -183,16 +208,22 @@ if (inner.length) {
   }
 }
 
+if (!(await boundedRead(archivePath, archiveLimit)).equals(archive) ||
+    !(await boundedRead(capturePath, 4 * 1024 ** 2)).equals(captureBytes) ||
+    (await readSavedPcbAnalysis(manifest, pcbUuid)).sourceRevision !== saved.sourceRevision) {
+  throw new Error('Evidence digest mismatch or input change during audit.')
+}
 console.log(JSON.stringify({
   method: 'saved_through_via_evidence', status, solverRuns: 0,
   source: { target, pcbName, manifestRevision: saved.manifestRevision, boardRevision: saved.boardRevision,
     sourceRevision: saved.sourceRevision, captureDigest: sha256(captureBytes),
-    archivePath: relative(process.cwd(), archivePath), archiveLink: capture.exportDigest ? 'historical_digest_and_path' : 'historical_path_current_digest' },
+    archivePath: relative(process.cwd(), archivePath), archiveDigest,
+    archiveLink: capture.exportDigest ? 'historical_digest_and_path' : 'historical_path_current_digest' },
   via: { id: viaId, net: via.net, centerNm, unusedInnerLayerIds: via.unusedInnerLayerIds }, artwork,
   physicalStack: layers.map(row => ({ layerId: row.layerId, type: row.layerType, zIndex: row.zIndex,
     thicknessNm: nm(row.thickness), material: row.material, nominalEr: row.permittivity })),
   antipad, returnGeometry, requestedPorts, solverRequest,
   limits: ['Drawings and drill programming, not a measured finished hole or plating thickness.',
-    'Gerber has no electrical net identity. Launch nets are taken from the saved model after geometric cross-check.',
+    'Gerber has no electrical net identity. Net attribution comes from saved geometry after cross-check.',
     'This audit does not claim that every outer-layer conductor is part of an RF return path.'],
 }, null, 2))

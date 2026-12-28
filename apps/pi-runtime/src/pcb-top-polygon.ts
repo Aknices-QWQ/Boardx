@@ -224,17 +224,22 @@ function matchesStroke(a: { pointsNm: Point[]; widthNm: number }, b: { pointsNm:
   return Math.abs(a.widthNm - b.widthNm) <= exportToleranceNm && (close(p, u) && close(q, v) || close(p, v) && close(q, u))
 }
 
+function matchingPlatedVia(via: ViaArtworkTarget, plated: ReturnType<typeof drillCuts>, nonPlated: Box[]) {
+  const viaBounds = box([via.centerNm], via.holeNm / 2 + exportToleranceNm)
+  const hits = plated.filter(cut => touches(drillBox(cut), viaBounds))
+  const hit = hits[0]
+  if (hits.length !== 1 || !hit || hit.points.length !== 1 || !close(hit.points[0]!, via.centerNm) ||
+      Math.abs(hit.widthNm - via.holeNm) > exportToleranceNm || nonPlated.some(bounds => touches(bounds, viaBounds))) {
+    throw new Error(`制造包无法核验通孔 ${via.id}：没有唯一且尺寸一致的镀通圆孔。`)
+  }
+  return hit
+}
+
 /** Local proof of an ordinary via's outer lands, plated hit and directly attached round strokes. */
 export function confirmThroughViaArtwork(archive: Buffer, via: ViaArtworkTarget, traces: LaunchArtworkTarget[]) {
   const [top, bottom, pth, npth] = unzipEvidence(archive)
   const fault = (message: string) => new Error(`制造包无法核验通孔 ${via.id}：${message}。`)
-  const viaBounds = box([via.centerNm], via.holeNm / 2 + exportToleranceNm)
-  const plated = drillCuts(pth!, 'PLATED').filter(cut => touches(drillBox(cut), viaBounds))
-  const selected = plated[0]
-  if (plated.length !== 1 || !selected || selected.points.length !== 1 || !close(selected.points[0]!, via.centerNm) ||
-      Math.abs(selected.widthNm - via.holeNm) > exportToleranceNm || drillBounds(npth!, 'NON_PLATED').some(bounds => touches(bounds, viaBounds))) {
-    throw fault('没有唯一且尺寸一致的镀通圆孔')
-  }
+  const selected = matchingPlatedVia(via, drillCuts(pth!, 'PLATED'), drillBounds(npth!, 'NON_PLATED'))
   const layers = [top!, bottom!].map((text, index) => {
     const layer = index + 1
     const { roundFlashes, tracks, regions } = copperEvidence(text)
@@ -254,6 +259,9 @@ export function confirmThroughViaArtwork(archive: Buffer, via: ViaArtworkTarget,
 }
 
 type ReferencePour = { id: string; ownerId: string; layer: number; net: string; contourNm: Point[]; holesNm: Point[][] }
+type InnerCopperMember = { layer: number; name: string }
+type ReturnVia = ViaArtworkTarget & { net: string; unusedInnerLayerIds: number[] }
+type ReturnIsland = Pick<ReferencePour, 'layer' | 'id' | 'net'>
 
 // A strict containment margin keeps equality/quantization from turning a copper edge into covered area.
 const contains = (outer: Box, inner: Box) => inner[0] > outer[0] + exportToleranceNm && inner[1] > outer[1] + exportToleranceNm &&
@@ -284,17 +292,22 @@ export function confirmViaOuterWindow(archive: Buffer, via: ViaArtworkTarget, tr
   return { outlineId: outline.id, outlineBoundsNm, artworkDigest: digest(Buffer.from(edge!)) }
 }
 
-/** Verify a rectangular plane with one clear rectangular opening and an optional concentric land.
- * The selected window must be free of all other inner artwork and other drilled objects. */
-export function confirmViaReferenceArtwork(archive: Buffer, via: ViaArtworkTarget, plane: ReferencePour, windowNm: Box,
-  innerMembers: { layer: number; name: string }[]) {
-  const error = (reason: string) => new Error(`通孔 ${via.id} 内层制造回流几何无法核验：${reason}。`)
+function innerMemberNames(innerMembers: InnerCopperMember[]) {
   const names = innerMembers.map(member => member.name)
   if (!names.length || names.some(name => typeof name !== 'string' || !/^[A-Za-z0-9_. -]+\.(?:gbr|g\d+|g\dl)$/i.test(name) ||
         members.some(member => member.toLowerCase() === name.toLowerCase())) ||
       new Set(names.map(name => name.toLowerCase())).size !== names.length || new Set(innerMembers.map(row => row.layer)).size !== names.length) {
-    throw error('制造包内层成员映射不唯一或无效')
+    throw new Error('制造包内层成员映射不唯一或无效。')
   }
+  return names
+}
+
+/** Verify a rectangular plane with one clear rectangular opening and an optional concentric land.
+ * The selected window must be free of all other inner artwork and other drilled objects. */
+export function confirmViaReferenceArtwork(archive: Buffer, via: ViaArtworkTarget, plane: ReferencePour, windowNm: Box,
+  innerMembers: InnerCopperMember[]) {
+  const error = (reason: string) => new Error(`通孔 ${via.id} 内层制造回流几何无法核验：${reason}。`)
+  const names = innerMemberNames(innerMembers)
   const copperBox = rectangleBounds(plane.contourNm) as Box | undefined
   const opening = plane.holesNm.length === 1 ? rectangleBounds(plane.holesNm[0]!) as Box | undefined : undefined
   const landBounds = box([via.centerNm], via.landNm / 2)
@@ -330,6 +343,85 @@ export function confirmViaReferenceArtwork(archive: Buffer, via: ViaArtworkTarge
   return { windowNm, artworkToleranceNm: exportToleranceNm, layers, reference: { layer: plane.layer, id: plane.id, ownerId: plane.ownerId, net: plane.net,
     copperBoundsNm: copperBox, antipadBoundsNm: opening, minimumClearanceToLandNm:
       Math.min(landBounds[0] - opening[0], landBounds[1] - opening[1], opening[2] - landBounds[2], opening[3] - landBounds[3]) } }
+}
+
+function returnContact(via: ReturnVia, plane: ReferencePour, operations: CopperOperation[], window: Box, land: Box, otherDrill: boolean) {
+  const unverified = (reason: string) => ({ status: 'unverified' as const, reason })
+  const outer = rectangleBounds(plane.contourNm) as Box | undefined
+  if (!outer || !touches(window, outer) || plane.holesNm.some(hole => !rectangleBounds(hole))) {
+    return unverified('island_requires_rectangular_local_contours')
+  }
+  const dark = operations.filter(op => !op.clear && op.contourNm && sameContour(plane.contourNm, op.contourNm))
+  const region = dark[0]
+  const copper = region?.contourNm ? rectangleBounds(region.contourNm) as Box | undefined : undefined
+  if (dark.length !== 1 || !region || !copper) return unverified('missing_or_ambiguous_island_region')
+  if (otherDrill) return unverified('other_drill_near_land')
+
+  const holes = plane.holesNm.filter(hole => touches(box(hole, 2 * exportToleranceNm), land))
+  const local = operations.filter(op => op !== region && touches(op.bounds, land))
+  const clear = local.filter(op => op.clear)
+  const additions = local.filter(op => !op.clear)
+  const clearContours = clear.flatMap(op => op.contourNm && rectangleBounds(op.contourNm) && operations.indexOf(op) > operations.indexOf(region)
+    ? [op.contourNm] : [])
+  if (holes.length !== clear.length || clear.length !== clearContours.length ||
+      holes.some(hole => clearContours.filter(contour => sameContour(hole, contour)).length !== 1) ||
+      clearContours.some(contour => !holes.some(hole => sameContour(hole, contour)))) {
+    return unverified('missing_changed_or_out_of_order_clearance')
+  }
+  const flash = additions[0]?.roundFlash
+  const unused = via.unusedInnerLayerIds.includes(plane.layer)
+  if (additions.length && (additions.length !== 1 || !flash || unused || !close(flash.centerNm, via.centerNm) ||
+      Math.abs(flash.diameterNm - via.landNm) > exportToleranceNm || clear.some(op => local.indexOf(op) > local.indexOf(additions[0]!)))) {
+    return unverified('unexpected_copper_near_land')
+  }
+  // The expanded land bounds include drill and registration margins. A clear region must strictly separate
+  // even a matching land flash from the island; a flash alone never establishes contact.
+  const opening = clearContours.map(contour => rectangleBounds(contour) as Box).find(bounds => contains(bounds, land))
+  if (opening || !touches(region.bounds, land)) {
+    return { status: 'cleared' as const, innerLand: flash ?? null, copperBoundsNm: copper, openingNm: opening ?? null }
+  }
+  if (clear.length || !contains(copper, land) || unused || via.net !== plane.net) {
+    return unverified('no_proven_same_net_annular_contact')
+  }
+  return { status: 'connected' as const, innerLand: flash ?? null, copperBoundsNm: copper }
+}
+
+/** Audit local contact only, independently of signal launches and full-wave model assumptions. */
+export function confirmViaReturnContacts(archive: Buffer, windowNm: Box, innerMembers: InnerCopperMember[], vias: ReturnVia[],
+  islands: ReturnIsland[], savedPours: ReferencePour[] | null) {
+  const names = innerMemberNames(innerMembers)
+  const [pth, npth, ...copper] = unzipEvidence(archive, [...members.slice(2), ...names])
+  const plated = drillCuts(pth!, 'PLATED'), nonPlated = drillBounds(npth!, 'NON_PLATED')
+  const targets = vias.map(via => {
+    const hit = matchingPlatedVia(via, plated, nonPlated)
+    const land = box([via.centerNm], via.landNm / 2 + 2 * exportToleranceNm)
+    if (via.landNm - hit.widthNm <= 4 * exportToleranceNm || !contains(windowNm, land)) {
+      throw new Error(`回流孔 ${via.id} 缺少可核验的环宽或超出局部窗口。`)
+    }
+    return { via, land, platedHit: { centerNm: hit.points[0]!, diameterNm: hit.widthNm },
+      otherDrill: plated.some(cut => cut !== hit && touches(land, drillBox(cut))) || nonPlated.some(bounds => touches(land, bounds)) }
+  })
+  const layers = innerMembers.map(({ layer, name }, index) => {
+    const text = copper[index]!
+    const selected = islands.filter(island => island.layer === layer)
+    let operations: CopperOperation[] | undefined
+    let artworkError: string | undefined
+    if (selected.length) {
+      try { operations = copperEvidence(text, true).operations }
+      catch (error) { artworkError = error instanceof Error ? error.message : String(error) }
+    }
+    const contacts = selected.flatMap(island => {
+      const plane = savedPours?.find(row => row.id === island.id && row.layer === layer && row.net === island.net)
+      return targets.map(({ via, land, otherDrill }) => ({ viaId: via.id, viaNet: via.net, islandId: island.id,
+        ownerId: plane?.ownerId ?? null, islandNet: island.net, landBoundsNm: land,
+        ...(plane && operations ? returnContact(via, plane, operations, windowNm, land, otherDrill)
+          : { status: 'unverified' as const, reason: !plane ? 'saved_island_missing_or_unsupported' : 'unsupported_layer_artwork' }) }))
+    })
+    return { layer, name, artworkDigest: digest(Buffer.from(text)), ...(artworkError && { artworkError }), contacts }
+  })
+  return { windowNm, artworkToleranceNm: exportToleranceNm, platedDrillDigest: digest(Buffer.from(pth!)),
+    nonPlatedDrillDigest: digest(Buffer.from(npth!)), layers,
+    vias: targets.map(({ via, platedHit }) => ({ ...via, platedHit })) }
 }
 
 export function confirmFootprintFills(archive: Buffer, fills: FootprintFill[]) {

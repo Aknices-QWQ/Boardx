@@ -13,6 +13,7 @@ import { edaDocumentTabStateScript } from '../apps/pi-runtime/src/easyeda-docume
 import { wirePaths } from '../apps/pi-runtime/src/easyeda-schematic.ts'
 import { createSchematicImageResult, schematicImageScript } from '../apps/pi-runtime/src/easyeda-schematic-image.ts'
 import { compareJlcSchematicMembership, parseProtel2, verifyExactSchematicNetworks } from '../apps/pi-runtime/src/schematic-netlist.ts'
+import { runSchematicSdkPython } from '../apps/pi-runtime/src/schematic-sdk.ts'
 import { compareSavedSheetToCanvas } from '../apps/pi-runtime/src/schematic-source-diff.ts'
 import { hasThreeWayJunction } from '../apps/pi-runtime/src/sch-dev/experiment.mjs'
 
@@ -46,6 +47,8 @@ function segments(paths) {
 }
 
 const pagePath = join('sch', 'Schematic1', 'P1.esch2')
+const method = process.argv[3] ?? 'source'
+assert.ok(['source', 'sdk'].includes(method), 'Choose the source or sdk fixed-design replay')
 const temp = await realpath(join(process.env.LOCALAPPDATA, 'Temp', 'opencode'))
 const template = await realpath(process.argv[2])
 assert.match(relative(temp, template), /^boardx-drawing-[ABCD]-[^\\/]+[\\/]DrawingLab-[ABCD]-[a-f0-9]+$/)
@@ -73,8 +76,9 @@ async function designHashes(root, name) {
 const templateHashes = await designHashes(template, manifestName)
 const original = await readFile(join(template, pagePath))
 assert.equal(sha(original), '529dfa4ded48c0986a41ee633f9ccac6020c3e9844ebf619e96a7891d93af0c0', 'Use the known blank D template')
-const work = await mkdtemp(join(temp, 'boardx-source-D-'))
-const name = `DrawingSource-D-${randomUUID().slice(0, 7)}`
+const work = await mkdtemp(join(temp, `boardx-${method}-D-`))
+const name = `DrawingReplay-D-${randomUUID().slice(0, 7)}`
+console.log('Evidence directory:', work)
 const copy = join(work, name)
 await cp(template, copy, { recursive: true, force: false, errorOnExist: true })
 await rename(join(copy, manifestName), join(copy, `${name}.eprj3`))
@@ -84,8 +88,9 @@ await writeFile(file, JSON.stringify({ ...manifest, name, default_sheet: profile
 const projectUuid = sha(await realpath(copy))
 const pageFile = join(copy, pagePath)
 const cli = process.env.BOARDX_JLCEDA_CLI || join(process.env.ProgramFiles, 'lceda-pro', 'lceda-pro.exe')
+const executableSha256 = sha(await readFile(cli))
 const timings = []
-let session, writePending = false
+let session, rendererVersion, writePending = false
 
 function command(phase, args, source, timeout = 40_000) {
   const started = performance.now()
@@ -110,6 +115,38 @@ function command(phase, args, source, timeout = 40_000) {
 
 const invoke = (phase, code, ms = 25_000) => command(phase, ['invoke', '--session', session, '--code-file', '-', '--timeout', String(ms)], code, ms + 8000)
 const check = `const check = result => { if (result?.ok !== true) throw Error(JSON.stringify(result)); return result.value; };`
+
+async function writePhase(phase, filename, source, sdk, inputs, target) {
+  let script
+  if (method === 'sdk') {
+    script = join(work, `${filename}.py`)
+    // Using JSON for the fixture data preserves the same booleans and paths in either method.
+    await writeFile(script, `import json\nfixture = json.loads(${JSON.stringify(JSON.stringify(inputs))})\n\n${sdk}`)
+  }
+  writePending = true
+  let result
+  if (method === 'source') result = invoke(phase, source, 60_000)
+  else {
+    const started = performance.now()
+    const timing = { phase, status: 'error', nativeMs: null }
+    timings.push(timing)
+    try {
+      const execution = await runSchematicSdkPython(script, work, { ...target, executable: cli, sessionId: session, projectPath: copy })
+      if (!execution.ok) throw Error(execution.error)
+      assert.ok(execution.sourceWriteDispatched, 'SDK script did not dispatch any native writes')
+      timing.status = 'ok'
+      result = execution.value
+    } catch (error) {
+      timing.error = error.message
+      throw error
+    } finally {
+      timing.wallMs = Math.round(performance.now() - started)
+    }
+  }
+  writePending = false
+  await writeFile(join(work, `${filename}.json`), JSON.stringify(result, null, 2))
+}
+
 try {
   session = command('open', ['open', '--path', file, '--headless', '--mode', 'offline']).sessionId
   assert.ok(session)
@@ -168,13 +205,15 @@ const clean=async()=>{
 await clean();
 const parts=(await eda.sch_PrimitiveComponent.getAll()).filter(part=>part.getState_ComponentType()==='part').length;
 const wires=(await eda.sch_PrimitiveWire.getAll()).length;
-return {parts,wires,source:await eda.sys_FileManager.getDocumentSource()};`)
+  return {parts,wires,source:await eda.sys_FileManager.getDocumentSource(),version:eda.sys_Environment.getEditorCurrentVersion(true)};`)
+  rendererVersion = gate.version
+  assert.ok(rendererVersion, 'Missing renderer version')
   assert.deepEqual([gate.parts, gate.wires, compareSavedSheetToCanvas(original, gate.source, sheetId).length], [0, 0, 0])
   assert.deepEqual(await readFile(pageFile), original)
-  await writeFile(join(work, 'read-only-gate.json'), JSON.stringify({ target, parts: gate.parts, wires: gate.wires, savedSha256: sha(original) }, null, 2))
+  await writeFile(join(work, 'read-only-gate.json'), JSON.stringify({ target, parts: gate.parts, wires: gate.wires,
+    savedSha256: sha(original), rendererVersion, executableSha256 }, null, 2))
 
-  writePending = true
-  const placed = invoke('Source placement', `${guard}
+  await writePhase('placement', 'placement', `${guard}
 await clean();
 const parts=${JSON.stringify(parts)};
 const devices={};
@@ -198,12 +237,24 @@ for (const {ref,lcsc,x,y,rotation,mirror,pins} of parts) {
   results.push({ref,primitiveId,pins:actual});
 }
 check(await eda.sch_SourceDocument.waitForPersistReady({projectId:target.projectUuid}));
-return results;`, 60_000)
-  writePending = false
-  await writeFile(join(work, 'placement.json'), JSON.stringify(placed, null, 2))
+return results;`, `def run(project, sch):
+    resolved = set()
+    results = []
+    for item in fixture:
+        code = item['lcsc']
+        if code not in resolved:
+            project.resolve_device(code)
+            resolved.add(code)
+        part = sch.add(code, ref=item['ref'], at=(item['x'], item['y']), rotation=item['rotation'],
+                       mirror=item['mirror'], key='replay-' + item['ref'])
+        pins = {number: list(part.pin(number, by='number').position) for number in item['pins']}
+        if pins != item['pins'] or len(part.pins) != len(pins):
+            raise ValueError('Pin geometry differs for ' + item['ref'])
+        results.append(dict(ref=item['ref'], primitiveId=part.native_uuid, pins=pins))
+    return results
+`, parts, target)
 
-  writePending = true
-  const routed = invoke('Source wiring and annotations', `${guard}
+  await writePhase('wiring and annotations', 'drawing', `${guard}
 await clean();
 const nets=${JSON.stringify(nets)}, texts=${JSON.stringify(texts)};
 const wires=[], labels=[], notes=[];
@@ -220,9 +271,18 @@ for (const {text,x,y} of texts) {
   notes.push(check(await eda.sch_SourcePrimitiveText.add({...identity,text,x,y,rotation:0})));
 }
 check(await eda.sch_SourceDocument.waitForPersistReady({projectId:target.projectUuid}));
-return {wires,labels,notes};`, 60_000)
-  writePending = false
-  await writeFile(join(work, 'drawing.json'), JSON.stringify(routed, null, 2))
+return {wires,labels,notes};`, `def run(project, sch):
+    wires = []
+    for net in fixture['nets']:
+        paths = [list(zip(path[::2], path[1::2])) for path in net['paths']]
+        wire = sch.trace(*paths[0]) if len(paths) == 1 else sch.trace_connected(*paths)
+        wires.append(wire.id)
+    for net in fixture['nets']:
+        sch.add_net_label(net['name'], at=net['label'])
+    for item in fixture['texts']:
+        sch.add_text(item['text'], at=(item['x'], item['y']))
+    return dict(wires=wires, labels=len(fixture['nets']), notes=len(fixture['texts']))
+`, { nets, texts }, target)
 
   const saved = await readFile(pageFile)
   const data = invoke('independent Canvas audit', `${guard}
@@ -274,15 +334,17 @@ return {parts,wires,texts,drc,protel:await protel.text(),jlc,source};`, 45_000)
   for (const [path, digest] of Object.entries(templateHashes)) {
     if (path !== pagePath && path !== 'manifest') assert.equal(finalHashes[path], digest, path)
   }
-  console.log(JSON.stringify({ passed: true, parts: data.parts.length, wires: data.wires.length, nets: expected.length,
+  console.log(JSON.stringify({ passed: true, method, rendererVersion, parts: data.parts.length, wires: data.wires.length,
+    segments: data.wires.reduce((count, wire) => count + segments(wirePaths(wire.line)).length, 0), nets: expected.length,
     drc: data.drc.length, diskCanvasDifferences: savedDifferences.length, savedSha256: sha(saved), work }))
 } finally {
   try {
     if (session && !writePending) command('close', ['session', 'close', '--session', session, '--destroy', 'true'])
     if (writePending) console.error('Write outcome unconfirmed; kept the single owned session for read-only inspection:', session)
   } finally {
-    await writeFile(join(work, 'timing.json'), JSON.stringify({ timings, writePending, onDiskSha256: sha(await readFile(pageFile)) }, null, 2))
+    await writeFile(join(work, 'timing.json'), JSON.stringify({ method, rendererVersion, executableSha256, templateHashes,
+      timings, writePending, session, onDiskSha256: sha(await readFile(pageFile)) }, null, 2))
     assert.deepEqual(await designHashes(template, manifestName), templateHashes)
-    console.log('Evidence directory:', work)
+    console.log('Timing recorded:', join(work, 'timing.json'))
   }
 }

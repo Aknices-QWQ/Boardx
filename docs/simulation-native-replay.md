@@ -72,3 +72,37 @@ Pop-Location
 上面的实机复验脚本可加 `--product` 直接运行新增入口；默认模式继续保留每页原始导出，便于独立核对。
 
 **产品入口实测：** `boardx-simulation-easyeda-IhMeVa` 的新离屏副本返回 `captured`，包含两页与四组一致的网络。关闭嘉立创会话后直接用返回路径提交实验，`runId=4328c5a5-0feb-4f7d-839d-f87b368a9d29`，两次求解仍为 2.50/1.25 V。`independent-audit.json` 独立核对六个设计文件、每页已保存的源文件、缓存/归档快照及波形摘要，并验证运行工件保留了原生来源。两次更早的新副本因 `BRIDGE_NOT_READY` 未进入采集。另用归档的双页原生数据复验新增组装路径，改变第二页一个 JLCEDA 引脚分组时拒绝生成快照；该负例未调用原生 EDA。
+
+## 实测：同一子图的两个原生实例
+
+证据目录：`%LOCALAPPDATA%\Temp\opencode\boardx-native-hierarchy-uGznMb`。在嘉立创 `4.1.140.8cc86230` 的独立离屏工程中，`Root` 放了两个指向同一 `Divider / Cell` 模板的块符号 `X1` 和 `X2`。模板上只有两只 10 kΩ 电阻、`IN` / `RET` 端口和内部 `LOCAL_MID`；父页给两个实例分别连 `SUPPLY_1 / RETURN_1`、`SUPPLY_2 / RETURN_2`。官方 CLI 核对活动工程和图页，分别从根页和模板页读取画布引脚，并保存两页各自的 Protel2 和 JLCEDA。采集会话已关闭，清单和四个设计源文件的 SHA-256 均未变化。
+
+| 实例 | 两种原生格式的位号 | 两种原生格式中局部网 | 局部网成员 |
+| --- | --- | --- | --- |
+| `X1` | `R1$X1`、`R2$X1` | `$1I1\LOCAL_MID` | `R1$X1.2`、`R2$X1.1` |
+| `X2` | `R1$X2`、`R2$X2` | `$1I2\LOCAL_MID` | `R1$X2.2`、`R2$X2.1` |
+
+根页双格式共有 **6 组网络，8 个已连接电阻引脚**。同时核对了两个 `SUPPLY` 网和两个 `RETURN` 网分别接在正确的实例及引脚上；模板双格式自身有 3 组网络。JLCEDA 为两个实例提供了不同的 `Group ID`；Protel2 用展平位号及网络名区分，`Group ID` 字段为空。这些导出值不是完整的编辑器实例页 UUID。将 JLCEDA 的两个 `LOCAL_MID` 合成一组时，双格式校验变为 6 对 5，拒绝通过。
+
+在另一个新副本 `boardx-native-instance-reopen-xnPbsB` 中，根页对照就绪并回读到 `X1`、`X2`。对按官方格式构造的两个完整实例路径，`dmt_EditorControl.openDocument` 均未返回标签页。该接口未取得实例画布回执；这一结果与根页双网表能够区分两个实例是两个独立结论。副本会话已关闭，源与副本的五个文件摘要均不变。
+
+回放脚本只在核验逐脚关系后，将六个原生网络映射成六个 SPICE 节点，从原生证据生成四只电阻的网表，再给测试台注入两组直流电压。独立解析参考为 `Vmid = Vin × 10 kΩ / (10 kΩ + 10 kΩ)`。
+
+| `X1` / `X2` 输入 | 解析中点 | ngspice OP 中点 |
+| --- | --- | --- |
+| 5 V / 2 V | 2.50 V / 1.00 V | 2.50 V / 1.00 V |
+| 5 V / 8 V | 2.50 V / 4.00 V | 2.50 V / 4.00 V |
+
+`runId=e97ef767-a41e-4bc1-a828-748c94d8ec3d`：2 次引擎启动、2 次实际求解；改变 X2 的输入没有影响 X1。`independent-hierarchy-audit.json` 用捆绑 Python 从两份 raw 独立复算，核对四份原生导出和五个设计源文件的摘要，并查验两份生成网表。
+
+此验收使用 `simulation_experiment` 的独立网表输入。产品 `capture_snapshot` 仍未接入层级实例画布与 SPICE 安全位号的对应关系；结果没有覆盖多级嵌套或批量复用。
+
+### 复跑双实例证据
+
+以保留了 `fixture.json`、`saved-hashes.json`、根页/模板页的原始双网表与画布清单、以及 `HierarchyFixture` 源文件的采集目录为输入。脚本核对源摘要、重新校验分组并运行两组 OP，写出 `hierarchy-solve-report.json` 和独立运行工件。需在采集记录原位置回放，因为工程 UUID 取自目录路径。
+
+```powershell
+Push-Location apps/pi-runtime
+node --import tsx ../../tests/simulation_easyeda_hierarchy_replay.mjs "$env:LOCALAPPDATA/Temp/opencode/boardx-native-hierarchy-uGznMb"
+Pop-Location
+```

@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { compareJlcSchematicMembership, parseProtel2, verifyExactSchematicNetworks } from '../apps/pi-runtime/src/schematic-netlist.ts'
 import { createSimulationExperimentTool } from '../apps/pi-runtime/src/simulation-experiment.ts'
 import { savedSchematicComponentSymbols } from '../apps/pi-runtime/src/schematic-source-diff.ts'
@@ -15,12 +16,14 @@ import { buildDeck } from '../apps/pi-runtime/src/spice-circuit.ts'
 import { DesignStore } from '../apps/pi-runtime/src/design-store.ts'
 import { validateWaveformDeck } from '../apps/pi-runtime/src/ngspice-engine.ts'
 import { readSimulationSnapshot } from '../apps/pi-runtime/src/simulation-schematic-snapshot.ts'
+import { instanceCanvasReadScript, verifyInstanceCanvasReceipts } from '../apps/pi-runtime/src/simulation-instance-receipt.ts'
 
 // This replays one fixture with two instances of Divider, each containing R1 and R2.
 const directory = await realpath(process.argv[2] ?? '')
 const mappingOnly = process.argv.includes('--mapping-only')
 const snapshotOnly = process.argv.includes('--snapshot-only')
-assert.ok(!(mappingOnly && snapshotOnly), 'Choose a single offline check')
+const receiptOnly = process.argv.includes('--receipt-only')
+assert.ok([mappingOnly, snapshotOnly, receiptOnly].filter(Boolean).length <= 1, 'Choose a single offline check')
 const read = name => readFile(join(directory, name), 'utf8')
 const json = async name => JSON.parse(await read(name))
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -105,7 +108,7 @@ const membership = verifyExactSchematicNetworks(index, specs, true)
 assert.equal(membership.status, 'passed', JSON.stringify(membership))
 const exports = { protel2: hash(protel2), jlceda: hash(jlcText), templateProtel2: hash(templateProtel), templateJlceda: hash(templateJlcText) }
 
-if (mappingOnly || snapshotOnly) {
+if (mappingOnly || snapshotOnly || receiptOnly) {
   const archiveBytes = await read('hierarchy-solve-report.json')
   const archived = JSON.parse(archiveBytes)
   assert.equal(archived.project, fixture.project)
@@ -131,8 +134,55 @@ if (mappingOnly || snapshotOnly) {
       jlceda: templateJlc, parts: expectedTemplate, ports: template.filter(item => item.type === 'netport').map(item => item.net) },
   }
   if (snapshotOnly) await checkSnapshot(evidence, manifest.name, hash(archiveBytes))
+  else if (receiptOnly) await checkCanvasReceipts(evidence)
   else checkMapping(evidence, archived.result.runId)
 } else await replayOperatingPoints()
+
+async function checkCanvasReceipts(evidence) {
+  const mapping = mapArchivedSchematicInstances(evidence)
+  const project = mapping.projectUuid
+  const [x1, x2] = mapping.instances
+  function probe(instance, options = {}) {
+    let active = options.active ?? instance.expectedPath
+    const doc = () => ({ uuid: active, tabId: `${active}@${project}`, parentProjectUuid: project })
+    const eda = {
+      dmt_Project: { getCurrentProjectInfo: () => ({ uuid: options.project ?? project }) },
+      dmt_SelectControl: { getCurrentDocumentInfo: doc },
+      dmt_EditorControl: { getSplitScreenTree: () => ({ tabs: [{ tabId: doc().tabId, isUnSaved: options.dirty ?? false }] }) },
+      sch_Document: { waitForAllDocsConsistent: () => ({ ok: !options.unsynced }) },
+      sch_SourceDocument: { getPersistState: () => ({ ok: true, value: { isFolder: true, pendingManifest: false, pendingDocs: options.pending ? ['pending'] : [] } }) },
+      sch_PrimitiveComponent: {
+        getAll: () => instance.parts.map(part => ({ getState_ComponentType: () => 'part', getState_PrimitiveId: () => part.templatePartId,
+          getState_Designator: () => part.nativeRef, getState_UniqueId: () => part.nativeUniqueId })),
+        getAllPinsByPrimitiveId: id => {
+          if (options.switchPage) active = x2.expectedPath
+          return instance.parts.find(part => part.templatePartId === id).pins.map(pin => ({ getState_PinNumber: () => pin.number, getState_PinName: () => pin.name }))
+        },
+      },
+    }
+    return runInNewContext(`(async () => { ${instanceCanvasReadScript(project, instance.expectedPath)} })()`, { eda })
+  }
+  const receipts = structuredClone(await Promise.all([probe(x1), probe(x2)]))
+  const verified = verifyInstanceCanvasReceipts(mapping, receipts.toReversed())
+  assert.deepEqual(verified.map(({ path }) => path), mapping.instances.map(instance => instance.expectedPath))
+  assert.deepEqual(verified.map(({ parts }) => parts.map(part => part.pins.length)), [[2, 2], [2, 2]])
+  for (const [options, error] of [
+    [{ active: fixture.childPage }, /活动实例路径/], [{ project: 'foreign' }, /路径或工程/], [{ switchPage: true }, /活动实例路径/],
+    [{ dirty: true }, /草稿/], [{ pending: true }, /持久化/], [{ unsynced: true }, /未同步/],
+  ]) await assert.rejects(probe(x1, options), error)
+  assert.throws(() => verifyInstanceCanvasReceipts(mapping, [receipts[0], receipts[0]]), /缺失或重复/)
+  const crossed = structuredClone(receipts)
+  crossed[0].parts = crossed[1].parts
+  assert.throws(() => verifyInstanceCanvasReceipts(mapping, crossed), /器件身份/)
+  const wrongPin = structuredClone(receipts)
+  wrongPin[0].parts[0].pins[0].name = 'other'
+  assert.throws(() => verifyInstanceCanvasReceipts(mapping, wrongPin), /引脚/)
+  const unobserved = structuredClone(receipts)
+  unobserved[0].after.tabId = `${fixture.childPage}@${project}`
+  assert.throws(() => verifyInstanceCanvasReceipts(mapping, unobserved), /活动实例路径/)
+  console.log(JSON.stringify({ mode: 'synthetic_instance_canvas_against_archived_exports', engineStarts: 0, solves: 0, liveReceipts: 0,
+    negativeCases: 10, instances: verified.map(({ blockRef, path, parts }) => ({ blockRef, path, refs: parts.map(part => part.ref), pins: parts.flatMap(part => part.pins).length })) }, null, 2))
+}
 
 function checkMapping(evidence, archivedRunId) {
   const mapping = mapArchivedSchematicInstances(evidence)

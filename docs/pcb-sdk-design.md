@@ -341,6 +341,10 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 **完整路径正例补验：**在全新离线源副本只读确认目标已激活、原生命令空间可用并读回 **0.3999992 mm**；第一次产品副本在写前因 `command-space-missing` 中止，5 个文件哈希不变。同一计划随后在另一新副本 `boardx-pcb-trial-uU3Is9` 返回 `verified_on_copy`，选中 **400000 nm** 的精确网络对规则。保存重开版匹配，C2.2 → C1.2 的 GND 路径经过新增的 15/30 mil 普通通孔，5 段线和通孔逐项匹配候选，原生 DRC **44→43、零新增**；5 个文件的 SHA-256 与可发布凭证一致，源工程未变化。证据见同目录 `sdk-track-via-pair-product-lowFullRoute-independent-proof.json`。
 
+**普通通孔与底层异网贴片焊盘的安全间距：**两个独立离线夹具只改变原生下三角矩阵的 `Via / SMD Pad` 单元格。`(805, -167.6) mil` 的 GND 普通通孔与 C2.1 长圆焊盘（`+3V3`）的外铜间距约 **660400 nm**；`BX_Via_Pad_Spacing` 在 **400000 nm** 时无该铜对违规，在 **1000001 nm** 时命中。提交前对候选普通通孔用外铜圆与已核验的底层矩形／长圆贴片焊盘测距，核对底层默认及适用绑定；未定标的竞争规则保守取较严值。证据见同目录 `sdk-via-pad-pair-native.json`。
+
+**通孔与贴片焊盘的产品试验：**`pcb_sdk_run` 按 **1000001 nm** 的精确网络对规则拒绝铜距 **660400 nm** 的候选，回执 `spacingViolation` 指向 `draft-via-1` 及 C2.1，`trialWriteAttempted: false`，副本 5 个文件 SHA-256 与源一致。相同候选在 **400000 nm** 下返回 `verified_on_copy`：保存重开版本匹配，C2.2 → C1.2 的 GND 路径经过新增 15/30 mil 通孔，5 段线和通孔逐项符合计划，原生 DRC **43→42、零新增**；源文件不变，副本 5 个文件摘要与发布凭证匹配。产品回执与副本内的 `trial-receipt.json` 一致，后台驱动取消后用现有文件离线复核。证据见同目录 `sdk-via-pad-pair-product-evidence.json`。
+
 **矩形线宽区域：**嘉立创原生回读 `BX_Track_Region` 绑定 `BX_Regional_Track`，最小线宽为 8 mil。原生 `Track Error` 命中完全在区域内的 5 mil 探针；区域内 10 mil、区域外 5 mil 及本次跨边界 5 mil 探针均未报告线宽违规。产品核对原生区域 ID、名称、底层、正交轮廓和规则字段，仅接入只绑定 `Track` 的约束区域；对走线实铜包围盒相交的线段同时检查网络和区域宽度范围，边界相交保守检查。5 mil 产品负例返回 `widthViolation`（127000 nm < 203200 nm、区域 ID 和可能相交的线段），`trialWriteAttempted: false`，拒绝副本 5 个文件的 SHA-256 与试验源一致。10 mil 候选通过写前检查；产品调用超时并保留 `trial_incomplete`，关闭后从副本板文件读出全部五个线段和一枚通孔。该区域没有间距、通孔尺寸或孔距绑定，继续使用相应已核验的默认或网络规则。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-track-region-native.json` 及 `sdk-track-region-product-evidence.json`。
 
 **矩形线宽正例超时后的只读复验：**在不重发原写入的情况下重开同一 10 mil 试验副本，保存版与画布匹配，C2.2 至 C1.2 的 GND 铜路径连通，原生 DRC **43→42，新增 0**。源和副本的板及清单 SHA-256 在只读复验前后不变。补充证据见 `sdk-track-region-product-inside10-reconciled.json`；原 `trial_incomplete` 回执保留，未取得 `verified_on_copy` 产品回执。

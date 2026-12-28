@@ -16,7 +16,7 @@ import { compareSavedPcb, matchRepouredContours, rectangleBounds, type BottomSmd
 import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, exportPcbManufacturingArchive } from './pcb-top-polygon.js'
 import { verifyRecordedPlan } from './pcb-sdk.js'
 import { registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
-import { bottomTrackSpacingRules, bottomTrackWidthRegions, bottomViaRegions } from './pcb-spacing.js'
+import { bottomCopperCells, bottomCopperSpacingRules, bottomTrackWidthRegions, bottomViaRegions, type BottomCopperPair } from './pcb-spacing.js'
 
 const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
 const id = Type.String({ pattern: '\\S', maxLength: 256 })
@@ -332,9 +332,13 @@ function segmentRectDistance(a: number[], b: number[], center: number[], size: n
   return Math.min(endDistance(a), endDistance(b), ...[low[0]!, high[0]!].flatMap(x => [low[1]!, high[1]!].map(y => cornerDistance(x, y))))
 }
 
-async function readDefaultCopperClearance(target: PcbInspectTarget, nets: string[], layer: 1 | 2, copper: 'SMD Pad' | 'Track' | 'Fill Region/Teardrop' | 'Via') {
+async function readDefaultCopperClearance(target: PcbInspectTarget, nets: string[], layer: 1 | 2,
+  pair: BottomCopperPair | 'Track / Track' | 'Track / Fill Region/Teardrop') {
+  const cell = pair === 'Track / Track' ? ['Track', 'Track'] : pair === 'Track / Fill Region/Teardrop'
+    ? ['Fill Region/Teardrop', 'Track'] : bottomCopperCells[pair]
+  const mirror = pair === 'Track / Via' || pair === 'Via / SMD Pad'
   return invokeEasyedaCli<{ rule: string; clearanceNm: number }>(`
-const {target,nets,layer,copper}=${JSON.stringify({ target, nets: [...new Set(nets.filter(Boolean))], layer, copper })};
+const {target,nets,layer,pair,cell,mirror}=${JSON.stringify({ target, nets: [...new Set(nets.filter(Boolean))], layer, pair, cell, mirror })};
 async function guard(){const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();if(d?.uuid!==target.pcbUuid||d.parentProjectUuid!==target.projectUuid)throw Error('试验 PCB 已失去活动目标。');}
 await guard();
 const api=eda.pcb_Drc;
@@ -344,32 +348,39 @@ await guard();
 if (!rules || !Array.isArray(bindings) || !Array.isArray(regions) || regions.length || !Array.isArray(pairs) || pairs.length || nets.some(net=>{
   const rows=bindings.filter(item=>item.name===net || item.sub?.some?.(sub=>sub.name===net));
   return rows.length!==1 || rows[0].type!=='net' || rows[0]['Safe Spacing']!=='default';
-})) throw Error('无法确认走线与 '+copper+' 使用默认安全间距且无区域覆盖。');
+})) throw Error('无法确认 '+pair+' 使用默认安全间距且无区域覆盖。');
 const defaults=Object.entries(rules).filter(([,r])=>r?.isSetDefault===true);
 if(defaults.length!==1)throw Error('默认安全间距规则不唯一。');
 const [rule,r]=defaults[0];
 const table=r.tables?.[String(layer)]??r.tables?.['1'];
-const orientations=copper==='Via'?[[copper,'Track'],['Track',copper]]:[[copper,'Track']];
-const [nativeGap,mirroredGap]=orientations.map(([a,b])=>table?.content?.[r.row?.indexOf(a)]?.[r.column?.indexOf(b)]);
+const [a,b]=cell;
+const nativeGap=table?.content?.[r.row?.indexOf(a)]?.[r.column?.indexOf(b)];
+const mirroredGap=mirror?table?.content?.[r.row?.indexOf(b)]?.[r.column?.indexOf(a)]:undefined;
 const gaps=mirroredGap===undefined?[nativeGap]:[nativeGap,mirroredGap];
 const scale=r.unit==='mm'?1000000:r.unit==='mil'?25400:0;
-if(!scale || table?.status!==1 || gaps.some(gap=>!Number.isFinite(gap)||gap<0||gap*scale>1e9))throw Error('无法确认层 '+layer+' Track / '+copper+' 安全间距。');
+if(!scale || table?.status!==1 || gaps.some(gap=>!Number.isFinite(gap)||gap<0||gap*scale>1e9))throw Error('无法确认层 '+layer+' '+pair+' 安全间距。');
 return {rule,clearanceNm:Math.ceil(Math.max(...gaps)*scale)};`, { projectUuid: target.projectUuid, documentId: target.pcbUuid },
   { verifiesProject: true, timeoutMs: 25_000 })
 }
 
 type BottomTrack = Extract<Operations[number], { type: 'drawTrace' }>
 
+async function readBottomCopperClearance(target: PcbInspectTarget, before: Observation, nets: string[],
+  pair: BottomCopperPair, holeSpacingVerified: boolean) {
+  const rules = before.rules.status === 'observed' ? before.rules.value as { config?: unknown; spacingAssignments?: unknown } : undefined
+  if (rules?.spacingAssignments !== undefined) return { select: bottomCopperSpacingRules(rules.config, rules.spacingAssignments,
+    before.objects.regions.status === 'observed' ? before.objects.regions.value : undefined, pair, holeSpacingVerified) }
+  const fallback = await readDefaultCopperClearance(target, nets, 2, pair)
+  return { fallback, select: () => ({ ...fallback, source: 'default' as const }) }
+}
+
 async function checkBottomClearance(target: PcbInspectTarget, tracks: BottomTrack[], obstacles: (BottomSmdPad | BottomVia)[],
   before: Observation, copper: 'SMD Pad' | 'Via', holeSpacingVerified: boolean) {
   const foreign = obstacles.filter(obstacle => tracks.some(track => track.net !== obstacle.net))
   if (!foreign.length) return
-  const rules = before.rules.status === 'observed' ? before.rules.value as { config?: unknown; spacingAssignments?: unknown } : undefined
-  const select = rules?.spacingAssignments === undefined ? undefined : bottomTrackSpacingRules(rules.config, rules.spacingAssignments,
-    before.objects.regions.status === 'observed' ? before.objects.regions.value : undefined, copper, holeSpacingVerified)
-  const fallback = select ? undefined : await readDefaultCopperClearance(target,
-    [...tracks.map(track => track.net), ...foreign.map(obstacle => obstacle.net)], 2, copper)
-  const selected = new Map<string, ReturnType<ReturnType<typeof bottomTrackSpacingRules>>>()
+  const { select, fallback } = await readBottomCopperClearance(target, before, [...tracks.map(track => track.net), ...foreign.map(obstacle => obstacle.net)],
+    `Track / ${copper}`, holeSpacingVerified)
+  const selected = new Map<string, ReturnType<typeof select>>()
   for (const track of tracks) for (const obstacle of foreign) {
     if (obstacle.net === track.net) continue
     // Obrounds and circular vias are a segment or point swept by a circle.
@@ -378,19 +389,41 @@ async function checkBottomClearance(target: PcbInspectTarget, tracks: BottomTrac
     for (const [i, end] of track.pointsNm.slice(1).entries()) {
       const start = track.pointsNm[i]!
       const gap = segmentRectDistance(start, end, obstacle.centerNm, core) - (track.widthNm + diameter) / 2
-      const resolved = select?.(track, start, end, obstacle)
-      if (resolved) selected.set(JSON.stringify(resolved), resolved)
-      const rule = resolved ?? { ...fallback!, source: 'default' as const }
+      const rule = select(track, start, end, obstacle)
+      selected.set(JSON.stringify(rule), rule)
       if (gap > rule.clearanceNm + 1) continue
       const via = copper === 'Via'
       const spacingViolation = { ...rule, trackId: track.id, segmentIndex: i, ...(via ? { viaId: obstacle.id } : { padId: obstacle.id }),
         nets: [track.net, obstacle.net], gapNm: Math.floor(gap) }
       const label = { net: '网络', netClass: '网络类', netPair: '网络对', region: '区域', default: '' }[rule.source]
-      const name = 'selectors' in rule ? rule.selectors?.map(selector => selector.name).join(' / ') : rule.name
+      const name = 'selectors' in rule && rule.selectors ? rule.selectors.map(selector => selector.name).join(' / ') : 'name' in rule ? rule.name : undefined
       const binding = name ? `，${label} ${name}` : ''
       throw Object.assign(new Error(`底层走线与跨网${via ? '通孔' : '焊盘'}间距不足：${track.net} / ${obstacle.net || '无网络'}，${obstacle.id}，${spacingViolation.gapNm} nm < ${rule.clearanceNm} nm（${rule.rule}${binding}）。`),
         { spacingViolation })
     }
+  }
+  return fallback ?? [...selected.values()]
+}
+
+async function checkBottomViaPadClearance(target: PcbInspectTarget, vias: ThroughVia[], pads: BottomSmdPad[],
+  before: Observation, holeSpacingVerified: boolean) {
+  const foreign = pads.filter(pad => vias.some(via => via.net !== pad.net))
+  if (!foreign.length) return undefined
+  const { select, fallback } = await readBottomCopperClearance(target, before, [...vias.map(via => via.net), ...foreign.map(pad => pad.net)],
+    'Via / SMD Pad', holeSpacingVerified)
+  const selected = new Map<string, ReturnType<typeof select>>()
+  for (const via of vias) for (const pad of foreign) {
+    if (via.net === pad.net) continue
+    const diameter = 'kind' in pad ? Math.min(...pad.sizeNm) : 0
+    const delta = via.atNm.map((coordinate, axis) =>
+      Math.max(Math.abs(coordinate - pad.centerNm[axis]!) - (pad.sizeNm[axis]! - diameter) / 2, 0))
+    const gap = Math.hypot(...delta) - (via.diameterNm + diameter) / 2
+    const rule = select({ net: via.net, widthNm: via.diameterNm }, via.atNm, via.atNm, pad)
+    selected.set(JSON.stringify(rule), rule)
+    if (gap > rule.clearanceNm + 1) continue
+    const spacingViolation = { ...rule, viaId: via.id, padId: pad.id, nets: [via.net, pad.net], gapNm: Math.floor(gap) }
+    const message = `通孔与底层跨网焊盘间距不足：${via.id} / ${pad.id}，${spacingViolation.gapNm} nm < ${rule.clearanceNm} nm（${rule.rule}）。`
+    throw Object.assign(new Error(message), { spacingViolation })
   }
   return fallback ?? [...selected.values()]
 }
@@ -425,7 +458,7 @@ async function checkFootprintTrackClearance(target: PcbInspectTarget, operations
     const added = additions.filter(op => op.layer === (layer === 1 ? 'Top' : 'Bottom'))
     const foreign = tracks.filter(track => track.layer === layer && added.some(op => op.net !== track.net))
     if (!foreign.length) continue
-    const constraint = await readDefaultCopperClearance(target, [...added.map(op => op.net), ...foreign.map(track => track.net)], layer, 'Track')
+    const constraint = await readDefaultCopperClearance(target, [...added.map(op => op.net), ...foreign.map(track => track.net)], layer, 'Track / Track')
     for (const op of added) for (const track of foreign) {
       if (op.net === track.net) continue
       const [a, b] = track.pointsNm
@@ -450,7 +483,7 @@ async function checkFootprintFillClearance(target: PcbInspectTarget, operations:
     const added = additions.filter(op => op.layer === (layer === 1 ? 'Top' : 'Bottom'))
     const foreign = fills.filter(fill => fill.layer === layer && added.some(op => op.net !== fill.net))
     if (!foreign.length) continue
-    const constraint = await readDefaultCopperClearance(target, [...added.map(op => op.net), ...foreign.map(fill => fill.net)], layer, 'Fill Region/Teardrop')
+    const constraint = await readDefaultCopperClearance(target, [...added.map(op => op.net), ...foreign.map(fill => fill.net)], layer, 'Track / Fill Region/Teardrop')
     for (const op of added) for (const fill of foreign) {
       if (op.net === fill.net) continue
       const bounds = rectangleBounds(fill.contourNm)
@@ -748,6 +781,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     const holeSpacingVerified = !!viaConstraints?.holeSpacingRegions?.length
     const bottomTracks = patch.operations.filter(op => op.type === 'drawTrace').filter(op => op.layer === 'Bottom')
     const bottomPadClearance = await checkBottomClearance(trialTarget, bottomTracks, bottomPads, before, 'SMD Pad', holeSpacingVerified)
+    const bottomViaPadClearance = await checkBottomViaPadClearance(trialTarget, vias, bottomPads, before, holeSpacingVerified)
     const bottomViaClearance = bottomTracks.length ? await checkBottomClearance(trialTarget, bottomTracks,
       bottomVias(before, vias), before, 'Via', holeSpacingVerified) : undefined
     const trackConstraints = await readTrackConstraints(trialTarget, patch.operations, invokeEasyedaCli, holeSpacingVerified)
@@ -807,7 +841,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     }
     if (JSON.stringify(saved.footprintFills ?? []) !== JSON.stringify(footprintFills)) throw new Error('保存后的封装填充或归属与基线不同。')
     return { applied, saved, groupId, ...staged, committedCanvas, drc: committedDrc, trackConstraints, viaConstraints,
-      ...fixedArtwork, bottomPadClearance, bottomViaClearance, footprintTrackClearance, footprintFillClearance }
+      ...fixedArtwork, bottomPadClearance, bottomViaClearance, bottomViaPadClearance, footprintTrackClearance, footprintFillClearance }
   })
   signal?.throwIfAborted()
   const reopened = await withOfflinePcbTrial(dest, trialTarget, async () => {
@@ -846,6 +880,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     ...(bottomPadArtwork && bottomPads.some(pad => 'kind' in pad) ? { bottomSmdPadArtwork: bottomPadArtwork } : {}),
     ...(bottomPadArtwork ? { bottomPadClearance: checked.bottomPadClearance } : {}),
     ...(checked.bottomViaClearance ? { bottomViaClearance: checked.bottomViaClearance } : {}),
+    ...(checked.bottomViaPadClearance ? { bottomViaPadClearance: checked.bottomViaPadClearance } : {}),
     ...(checked.footprintArtwork ? { footprintTrackArtwork: { before: checked.footprintArtwork, reopened: reopened.footprintArtwork },
       footprintTrackClearance: checked.footprintTrackClearance } : {}),
     ...(checked.footprintFillArtwork ? { footprintFillArtwork: { before: checked.footprintFillArtwork, reopened: reopened.footprintFillArtwork },

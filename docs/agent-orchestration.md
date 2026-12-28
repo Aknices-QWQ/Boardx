@@ -117,6 +117,7 @@ flowchart LR
 
 - `node --test tests/agent-orchestration-runtime.test.mjs` 实际启动产品 Runtime 和 Pi，模型为本地脚本化 SSE。25 次模型请求覆盖短任务、技能延迟声明、未复核收尾及原 `runId` 续接、独立复核后结案、实时插入拦截旧批次、输出截断、三次重复失败上限、子任务权限、工件证据及父回复取消。额外实测主动断开聊天 HTTP 流会取消进行中的模型请求；同一 Runtime 中由客户端发新回复后，续接原 `runId` 并保持 `review_required`。它不评估模型智能或 EDA 绘制质量，也不代表服务端支持流事件游标重放。
 - 用 `git show cce530d:apps/pi-runtime/src/foreground-design.ts` 载入原类，与候选共用相同的直接结案夹具。没有最终复核时，原类记录 `finished`；候选返回 `review_required`，不写结束事件。前台 SQLite 单测覆盖待回读不结案、后台页回执跨回复、写后最终复核失效、用户修正期间零派发、续接时目标次序、未知写入回读后仍拒绝原样重放。Runtime `src/*.test.ts` 全量串行重跑 237/237，聊天时间线 8/8 及编译通过。实际 Pi 联动 ngspice、HTTP 波形和 Runtime 重启的回读测试通过。
+- 交付时对当前共享工作区重跑 Runtime `src/*.test.ts`：246 项，245 通过、0 失败、1 跳过（需显式启用的 openEMS 超时/取消实机用例），用时 511.183 秒。Runtime `tsc --noEmit` 通过。完整输出位于交付证据目录的 `runtime-regression.spec.txt`。
 - 嘉立创双通道 RC 样本用可见模式打开新离线副本；隔离 Runtime 已启动，但 CLI 在模型绘图前报 `BRIDGE_NOT_READY`（`command-space-missing`），没有模型绘图请求。源与副本的 `.esch2` SHA-256 均为 `529dfa4ded48c0986a41ee633f9ccac6020c3e9844ebf619e96a7891d93af0c0`。`doctor` 报 4.1.140 桥接已连接且版本匹配，但独立无头只读夹具仍在打开后命令空间未就绪，取得 0 对测量，工程文件哈希不变。此为渲染器启动故障，不能计为候选架构的设计结果。
 
 ### 实验：通过同一次技能加载声明领域工具
@@ -243,7 +244,7 @@ flowchart LR
 
 Sol（`boardx-drawing-C-6U7LFV`）在 540.248 秒中断：18 次模型请求中 17 次有供应商用量，共 596,077 已报告 Token（其中缓存读 378,710），另一请求用量未知，未遇预算拒绝。首个 SDK 批次超时；未决写入门拦截了一个后续尝试。独立验收只在 P1 找到 J31/R31 和一条 `LINK_IN={J31.1,R31.1}`，两种导出一致，画布与保存零差异，DRC 一项警告。P2 仍为空白，哈希与模板相同；两页均没有模型确认的保存回执。原生多页自主成绩 0/1。证据为 `fixture-project-open.json`、`draw.ndjson`、`draw-turn-timing.json`、`Schematic1-P1.json` 及 Trace `e1a3d05d-5e85-49fa-ab29-ad61a8c2ee2e`。
 
-Astra 的两次无头启动（`boardx-drawing-C-3dwEIj`、`boardx-drawing-C-jJZQuV`）分别在 25.226 秒和 29.090 秒返回 `BRIDGE_NOT_READY / command-space-missing`。均未发出模型请求，只记为环境门失败，不计入模型任务成绩。
+Astra 的两次无头启动（`boardx-drawing-C-3dwEIj`、`boardx-drawing-C-jJZQuV`）分别在 25.226 秒和 29.090 秒返回 `BRIDGE_NOT_READY / command-space-missing`。随后可见离线试验（`boardx-drawing-C-zj2Hc5`，`BOARDX_SCH_BENCH_VISIBLE=1`）成功打开并绑定目标副本，但读取/等待预期工程就绪的调用超时（官方 25 秒预算，外部实测 32.626 秒）。三份副本的两页哈希均仍与空白模板相同，无存活的对应隔离会话，均未发出模型请求。Astra 在 C 中没有可计分的模型运行；此处无两模型匹配得分或耗时可比结论。
 
 #### 桌面界面接管
 

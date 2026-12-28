@@ -3,7 +3,8 @@
 // Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
 
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { appendFile, mkdtemp, rm } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -11,6 +12,8 @@ import { createAgentSession, ModelRuntime, SessionManager, SettingsManager, type
 import { Type } from '@sinclair/typebox'
 import { createBoardxResourceLoader } from './agent-policy.js'
 import { observeChatImages } from './chat-images.js'
+import { observeModelRuntime, TraceRun, type TraceEvent } from './sch-dev/capture.js'
+import { streamSdkObservations } from './sch-dev/sdk-stream.js'
 
 type Api = 'openai-completions' | 'openai-responses'
 type Payload = Record<string, unknown>
@@ -20,6 +23,45 @@ const toolName = 'schematic_operations'
 const args = '{"pin":"01"}'
 const rawToolText = '{"pin":"01","connected":true}'
 const internalDetails = 'fixture-internal-receipt'
+
+test('an SDK dispatch is observable during execution and an incomplete final record never becomes a receipt', { timeout: 5000 }, async () => {
+  const cwd = await mkdtemp(join(process.env.OPENCODE_TEST_TMP ?? tmpdir(), 'boardx-sdk-capture-'))
+  const path = join(cwd, 'sdk-observations.jsonl')
+  const events: TraceEvent[] = []
+  let observed: () => void = () => undefined
+  const dispatched = new Promise<void>(resolve => { observed = resolve })
+  const trace = new TraceRun(randomUUID(), true, event => {
+    events.push(event)
+    if (event.kind === 'sdk.native') observed()
+    return true
+  })
+  const finish = trace.within(() => streamSdkObservations(path, { projectUuid: 'fixture-project', sheetId: 'fixture-sheet' }))
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let finished = false
+  try {
+    const returning = Buffer.from('{"kind":"native","phase":"returned","step":2,"data":"已返回"}\n')
+    const split = returning.indexOf('已') + 1
+    await appendFile(path, Buffer.concat([
+      Buffer.from('{"kind":"native","phase":"dispatching","operation":"wire","step":2,"at":1000}\n'), returning.subarray(0, split),
+    ]))
+    await Promise.race([dispatched, new Promise<void>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('SDK event was not forwarded while the subprocess was still active')), 3000)
+    })])
+    assert.equal(events[0].meta.phase, 'dispatching')
+    assert.equal(events[0].at, 1000)
+    await appendFile(path, Buffer.concat([returning.subarray(split), Buffer.from('{"kind":"native","phase":"returned"')]))
+    await trace.within(finish)
+    finished = true
+    assert.deepEqual(events.map(event => [event.kind, event.meta.phase, event.meta.reason]), [
+      ['sdk.native', 'dispatching', undefined], ['sdk.native', 'returned', undefined], ['sdk.gap', undefined, 'partial_python_record'],
+    ])
+    assert.equal(events[1].body, '已返回')
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (!finished) await trace.within(finish)
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
 
 function sse(...events: object[]) {
   return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n', {
@@ -128,10 +170,37 @@ async function fixture(t: TestContext, api: Api, options: {
     return transformed
   }
   session.subscribe(event => { events.push(event); images.onAgentEvent(event) })
-  return { session, model, runtime, httpBodies, runtimeCalls, sessionPayloads, events, modelImages }
+  return { cwd, session, model, runtime, httpBodies, runtimeCalls, sessionPayloads, events, modelImages }
 }
 
 for (const api of ['openai-completions', 'openai-responses'] as const) {
+  test(`${api}: diagnostic capture leaves the actual model requests unchanged`, async t => {
+    const requests: Payload[][] = []
+    for (const enabled of [false, true]) {
+      await t.test(enabled ? 'recording enabled' : 'recording disabled', async sub => {
+        const probe = await fixture(sub, api, { reply: attempt => attempt === 1 ? toolReply(api) : publicReply(api, 'done') })
+        observeModelRuntime(probe.runtime)
+        const saved: TraceEvent[] = []
+        const run = new TraceRun(randomUUID(), true, event => { saved.push(event); return true })
+        if (enabled) await run.within(() => probe.session.prompt('读取引脚，然后报告。'))
+        else await probe.session.prompt('读取引脚，然后报告。')
+        assert.equal(probe.session.getLastAssistantText(), 'done')
+        assert.equal(saved.filter(event => event.kind === 'model.request').length, enabled ? 2 : 0)
+        const cacheKeys = new Set(probe.httpBodies.map(payload => payload.prompt_cache_key))
+        assert.equal(cacheKeys.size, 1)
+        const paths = [probe.cwd, probe.cwd.replaceAll('\\', '/')]
+        requests.push(probe.httpBodies.map(payload => JSON.parse(JSON.stringify(payload, (key, value: unknown) => {
+          if (key === 'prompt_cache_key') {
+            assert.equal(typeof value, 'string')
+            return '<session-key>'
+          }
+          return typeof value === 'string' ? paths.reduce((text, path) => text.replaceAll(path, '<workspace>'), value) : value
+        }))))
+      })
+    }
+    assert.deepEqual(requests[0], requests[1])
+  })
+
   test(`${api}: session payload equals the wire body after tool schema, TOON and image projection`, async t => {
     const probe = await fixture(t, api, { reply: attempt => attempt === 1 ? toolReply(api) : publicReply(api, 'done') })
     await probe.session.prompt('读取引脚，然后报告。')

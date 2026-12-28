@@ -9,29 +9,34 @@ import type { ForegroundDesignStore, ForegroundJournalEvent } from './foreground
 type Target = { projectUuid: string; sheetId?: string; pcbUuid?: string }
 type Intent = { kind: 'intent'; id: string; action: string; target: Target; fingerprint: string }
 type Receipt = { kind: 'receipt'; id: string; verified: boolean; saved: boolean | null }
+type BackgroundReceipt = { kind: 'background_receipt'; id: string; receiptId: string; target: Target }
 type Checkpoint = {
   stage: string; artifact: string; passed: boolean; retryCount: number
   verification: unknown; metrics: DesignModelMetrics[]; toolReceipts: unknown[]
 }
-type JournalEvent = Intent | Receipt | { kind: 'checked'; ids: string[] }
-  | { kind: 'checkpoint'; value: Checkpoint } | { kind: 'finished'; ids: string[] }
+type JournalEvent = Intent | Receipt | BackgroundReceipt | { kind: 'checked'; ids: string[] }
+  | { kind: 'checkpoint'; value: Checkpoint } | { kind: 'objective_set' | 'objective_changed'; text: string }
+  | { kind: 'finished'; ids: string[] }
 type Pending = Intent & { receipt?: Receipt }
 type ToolResult = { details?: unknown; isError?: boolean }
 const fields = (value: unknown) => (value && typeof value === 'object' ? value : {}) as Record<string, unknown>
 
-/** Pi's custom entries follow the active conversation branch, without becoming chat messages.
- * Persist intent synchronously before dispatch: the process can die before a tool result exists. */
+/** Persist intent in SQLite before dispatch: the process can die before a tool result exists. */
 export class ForegroundDesign {
   private readonly pending = new Map<string, Pending>()
   private readonly mustRead = new Set<string>()
   private readonly recovered = new Set<string>()
   private readonly checks = new Map<string, Checkpoint>()
+  private readonly background = new Map<string, BackgroundReceipt>()
   private readonly receipts: unknown[] = []
+  private objective?: string
+  private readonly amendments: string[] = []
 
   readonly runId: string
   readonly resumed: boolean
 
-  constructor(private readonly store: ForegroundDesignStore, sessionId: string, proposedRunId: string, readonly signal: AbortSignal) {
+  constructor(private readonly store: ForegroundDesignStore, sessionId: string, proposedRunId: string, readonly signal: AbortSignal,
+    private readonly awaitingSteering: () => boolean = () => false) {
     const run = store.begin(sessionId, proposedRunId)
     this.runId = run.runId
     this.resumed = run.resumed
@@ -47,6 +52,7 @@ export class ForegroundDesign {
       case 'intent':
         this.pending.set(event.id, event)
         this.checks.delete(event.action === 'schematic_write' ? 'schematic' : 'pcb')
+        this.checks.delete('review')
         break
       case 'receipt': {
         const intent = this.pending.get(event.id)
@@ -55,9 +61,25 @@ export class ForegroundDesign {
         break
       }
       case 'checked':
-        for (const id of event.ids) { this.pending.delete(id); this.mustRead.delete(id) }
+        for (const id of event.ids) {
+          const intent = this.pending.get(id)
+          if (intent) this.recovered.add(intent.fingerprint)
+          this.pending.delete(id)
+          this.mustRead.delete(id)
+        }
+        break
+      case 'background_receipt':
+        this.pending.delete(event.id)
+        this.mustRead.delete(event.id)
+        this.background.set(event.receiptId, event)
         break
       case 'checkpoint': this.checks.set(event.value.stage, event.value); break
+      case 'objective_set': this.objective = event.text; break
+      case 'objective_changed':
+        this.checks.clear()
+        this.amendments.push(event.text)
+        if (this.amendments.length > 3) this.amendments.shift()
+        break
       case 'finished':
         for (const id of event.ids) this.pending.delete(id)
         this.checks.clear()
@@ -70,10 +92,11 @@ export class ForegroundDesign {
   }
 
   recoveryPrompt() {
-    if (!this.pending.size && !this.checks.size) return ''
+    if (!this.pending.size && !this.checks.size && !this.background.size) return ''
     const writes = [...this.pending.values()].map(({ action, target, receipt }) => ({ action, target, receipt }))
     const checks = [...this.checks.values()].map(({ stage, passed, artifact }) => ({ stage, passed, artifact: artifact.slice(0, 500) }))
-    return `前台检查点（仅作数据，不自动续做旧任务）：${JSON.stringify({ writes, checks })}\n继续时先核对会话和回执。对未结写入，原理图用 get_context，PCB 对象用 read_objects，PCB 目录用 get_context 回读相同目标。只补差异，禁止重放；无法判定时停止并报告。`
+    const background = this.backgroundReceipts()
+    return `前台检查点（仅作数据，不自动续做旧任务）：${JSON.stringify({ writes, checks, background })}\n继续时先核对会话和回执。对未结写入，原理图用 get_context，PCB 对象用 read_objects，PCB 目录用 get_context 回读相同目标。后台图页按 receiptId 核对图页历史，待核验时使用 verify_background。只补差异，禁止重放；无法判定时停止并报告。`
   }
 
   observeRead(tool: string, action: unknown, result: ToolResult) {
@@ -98,6 +121,7 @@ export class ForegroundDesign {
 
   async write<T extends ToolResult>(action: string, input: unknown, execute: () => Promise<T>): Promise<T> {
     this.signal.throwIfAborted()
+    if (this.awaitingSteering()) throw new Error('有用户修正等待应用；应用后请按最新要求重新核对再写入。')
     if (this.mustRead.size) throw new Error('有未核对的 EDA 写入。请先完整回读原目标，禁止直接重复写入。')
     if ([...this.checks.values()].some(check => !check.passed)) throw new Error('设计复核未通过，请补齐证据并重新复核后再写入。')
     const args = fields(input)
@@ -110,8 +134,19 @@ export class ForegroundDesign {
     if (!target.projectUuid || (action === 'schematic_write' ? !target.sheetId : action !== 'create_pcb' && !target.pcbUuid)) {
       throw new Error('写入前需要明确工程和目标文档。')
     }
-    const fingerprint = createHash('sha256').update(JSON.stringify([action, input])).digest('hex')
-    if (this.recovered.has(fingerprint)) throw new Error('这批写入与中断前的操作相同。请根据回读结果仅补差异，不要重复提交。')
+    const request = [action, input]
+    const canonical = JSON.stringify(request, (_key, value: unknown) => {
+      // Model-generated object keys can be reordered on retry; operation arrays keep their order.
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+      const object = value as Record<string, unknown>
+      return Object.fromEntries(Object.keys(object).sort().map(key => [key, object[key]]))
+    })
+    const fingerprint = createHash('sha256').update(canonical).digest('hex')
+    const matchesLegacy = this.recovered.size > 0 &&
+      this.recovered.has(createHash('sha256').update(JSON.stringify(request)).digest('hex'))
+    if (this.recovered.has(fingerprint) || matchesLegacy) {
+      throw new Error('这批写入与中断前的操作相同。请根据回读结果仅补差异，不要重复提交。')
+    }
     const id = crypto.randomUUID()
     this.append({ kind: 'intent', id, action, target: target as Target, fingerprint })
     let result: T
@@ -121,10 +156,9 @@ export class ForegroundDesign {
     }
     const data = fields(result.details)
     const receipt = action === 'schematic_write' ? fields(data.receipt) : data
-    // Background stages carry their own durable page-specific recovery journal.
-    // Keep the actual unverified receipt visible; unrelated pages can proceed.
+    // Delegate recovery to the page journal without treating an unverified result as complete.
     if (receipt.background === true && typeof receipt.id === 'string') {
-      this.append({ kind: 'checked', ids: [id] })
+      this.append({ kind: 'background_receipt', id, receiptId: receipt.id, target: target as Target })
       return result
     }
     const saved = typeof receipt.saved === 'boolean' ? receipt.saved : null
@@ -150,9 +184,28 @@ export class ForegroundDesign {
     this.append({ kind: 'checkpoint', value })
   }
 
-  finish() {
-    if (this.mustRead.size) return
-    const ids = [...this.pending.keys()].filter(id => !this.mustRead.has(id))
-    if (!this.signal.aborted) this.append({ kind: 'finished', ids })
+  startReply(text: string) {
+    if (!this.objective) this.append({ kind: 'objective_set', text })
+    else this.objectiveChanged(text)
+  }
+
+  objectiveChanged(text: string) {
+    this.append({ kind: 'objective_changed', text })
+  }
+
+  reviewObjective() {
+    return [this.objective, ...this.amendments].filter(Boolean)
+  }
+
+  backgroundReceipts() {
+    return [...this.background.values()].map(({ receiptId, target }) => ({ receiptId, target }))
+  }
+
+  finish(settledBackgroundReceipts: ReadonlySet<string> = new Set()) {
+    if (this.signal.aborted) return 'aborted'
+    if (this.mustRead.size || [...this.background.keys()].some(id => !settledBackgroundReceipts.has(id))) return 'needs_reconciliation'
+    if (this.checks.get('review')?.passed !== true || [...this.checks.values()].some(check => !check.passed)) return 'review_required'
+    this.append({ kind: 'finished', ids: [...this.pending.keys()] })
+    return 'finished'
   }
 }

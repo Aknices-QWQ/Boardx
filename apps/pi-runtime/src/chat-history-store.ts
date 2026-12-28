@@ -81,6 +81,12 @@ export class ChatHistoryStore {
     })
   }
 
+  findRun(project: string, session: string, run: string): Record<string, unknown> | undefined {
+    const row = this.db.prepare(`SELECT r.payload FROM boardx_runs r JOIN boardx_sessions s ON s.id=r.session_id
+      WHERE s.project_id=? AND s.id=? AND r.id=?`).get(project, session, run) as { payload: string } | undefined
+    return row ? JSON.parse(row.payload) : undefined
+  }
+
   isInitialized(): boolean {
     return Boolean((this.db.prepare('SELECT initialized FROM chat_history_meta WHERE singleton = 1').get() as { initialized?: number } | undefined)?.initialized)
   }

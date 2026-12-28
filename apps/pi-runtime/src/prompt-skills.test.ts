@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createAgentSession, ModelRuntime, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent'
 import { createBoardxResourceLoader } from './agent-policy.js'
+import { createSchematicTool } from './easyeda-schematic.js'
 import { createPromptSkills } from './prompt-skills.js'
 
 test('only skills for available tools are selectable, and invalid selections load nothing', async () => {
@@ -52,8 +53,9 @@ test('Pi sends selected guides in the next system prompt without putting them in
     const skills = createPromptSkills(toolNames)!
     const resourceLoader = createBoardxResourceLoader(cwd, 'normal', false, skills.extension, [...toolNames, skills.tool.name])
     await resourceLoader.reload()
+    const customTools = [skills.tool, ...(toolNames.includes('schematic_operations') ? [createSchematicTool()] : [])]
     const { session } = await createAgentSession({ cwd, agentDir: cwd, sessionManager, settingsManager: SettingsManager.inMemory(),
-      resourceLoader, modelRuntime: runtime, model, noTools: 'builtin', customTools: [skills.tool] })
+      resourceLoader, modelRuntime: runtime, model, noTools: 'builtin', customTools })
     return session
   }
 
@@ -67,6 +69,9 @@ test('Pi sends selected guides in the next system prompt without putting them in
     await first.prompt('先查 USB 芯片数据手册，再画原理图。')
     assert.equal(first.getLastAssistantText(), 'done')
     assert.ok(!prompt(0).includes(searchGuide) && !prompt(0).includes(sdkGuide) && !prompt(0).includes(pcbGuide))
+    const schematicTool = JSON.parse(requests[0]).tools.find((tool: { function: { name: string } }) => tool.function.name === 'schematic_operations')
+    assert.ok(schematicTool.function.parameters.properties.action.anyOf.some((action: { const: string }) => action.const === 'get_target'))
+    assert.equal(schematicTool.function.parameters.properties.queries.maxItems, 6)
     assert.match(prompt(0), /get_saved_revision.*prepare_background.*run_background.*verify_background/)
     assert.match(prompt(0), /pcb_sdk_run.*pcb-sdk.*trial: true.*verified_on_copy/)
     assert.match(prompt(0), /reconcile_required.*pcb_history/)
@@ -74,6 +79,8 @@ test('Pi sends selected guides in the next system prompt without putting them in
     assert.ok(prompt(2).includes(sdkGuide) && prompt(2).includes(pcbGuide))
     assert.doesNotMatch(prompt(0), /align_y\(left\.pin/)
     assert.match(prompt(2), /align_y\(left\.pin/)
+    assert.match(prompt(2), /item\.pin\("1", by="number"\)/)
+    assert.match(prompt(2), /search_devices.{0,120}queries:/)
     assert.match(prompt(2), /后台不要调用 `add_net_label`/)
     assert.match(prompt(2), /`hotspot: \{designators:/)
     assert.equal(prompt(2).split(searchGuide).length, 2)

@@ -10,6 +10,7 @@ import { edaDocumentTabStateScript } from './easyeda-document-state.js'
 import { invokeEasyedaCli, withEasyedaSdkProject } from './easyeda-cli.js'
 import { SheetHistory } from './schematic-history.js'
 import { readBoundSavedSheet, type SavedSheetLocation } from './schematic-saved-source.js'
+import { traceActive, traceObservation } from './sch-dev/capture.js'
 import { addedSchematicPrimitives, savedPageBodyRevision, type AddedSchematicPrimitive } from './schematic-source-diff.js'
 
 type SdkExecution = { ok: boolean; error?: string; mutations?: AddedSchematicPrimitive[]; settled?: boolean }
@@ -91,6 +92,9 @@ export async function runBackgroundSchematic<T extends SdkExecution>(input: {
     const unchanged = additions.length === 0 && after.revision === before.revision && background.settled
     receipt.saved = additions.length > 0
     receipt.written = additions.length ? execution?.ok ? 'all' : 'partial' : unchanged ? 'none' : 'unknown'
+    if (traceActive()) traceObservation('sheet.state', { target, sourceKind: 'saved_file', role: 'after', receiptId: receipt.id,
+      revision: after.revision, verification: 'file_only', written: receipt.written, saved: receipt.saved, verified: false },
+      { source: after.bytes.toString('utf8'), additions })
     if (JSON.stringify(otherPages) !== JSON.stringify(await otherPageVersions(location.projectPath, before.path))) {
       throw new Error('写入期间其他页的已保存版本变化，需核对工程依赖。')
     }

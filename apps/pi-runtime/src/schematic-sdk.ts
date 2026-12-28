@@ -11,12 +11,15 @@ import { schematicWritesEnabled } from '../../../shared/schematic-review.js'
 import type { DrawingMode, SheetTarget } from '../../../shared/schematic-history.js'
 import { withEasyedaSdkProject } from './easyeda-cli.js'
 import { edaDocumentTabStateScript } from './easyeda-document-state.js'
+import { traceSdkMode } from './sch-dev/capture.js'
+import { streamSdkObservations } from './sch-dev/sdk-stream.js'
 import { applySchematicSdkScript, duringReviewWrite, schematicExpectedConnectivitySchema, verifyBackgroundCanvas } from './easyeda-schematic.js'
 import { runBackgroundSchematic, verifyBackgroundSchematic, verifyDependencyVersions, type BackgroundSdkBinding } from './schematic-background.js'
 import { DesignStore, digest } from './design-store.js'
 import { readBoundSavedSheet } from './schematic-saved-source.js'
 import { savedPageBodyRevision, type AddedSchematicPrimitive } from './schematic-source-diff.js'
 import { executePython, resolveBundledPythonPath } from './python-runtime.js'
+import { withSandboxPythonBridge } from './eda-sandbox-runtime.js'
 
 export const schematicSdkToolName = 'schematic_sdk_run'
 const maxScriptBytes = 200_000
@@ -70,12 +73,22 @@ async function prepareScript(workspace: string, scriptPath: string, source?: str
 export async function runSchematicSdkPython(script: string, workspace: string, binding: SheetTarget & {
   executable: string; sessionId: string; projectPath: string; background?: BackgroundSdkBinding; scriptRevision?: string
 }, signal?: AbortSignal, pythonPath = resolveBundledPythonPath()) {
+  return withSandboxPythonBridge(bridge => runSchematicPython(script, workspace, binding, signal, pythonPath, bridge))
+}
+
+async function runSchematicPython(script: string, workspace: string, binding: SheetTarget & {
+  executable: string; sessionId: string; projectPath: string; background?: BackgroundSdkBinding; scriptRevision?: string
+}, signal: AbortSignal | undefined, pythonPath: string, bridge?: { url: string; token: string }) {
   const directory = await mkdtemp(join(tmpdir(), 'boardx-schematic-sdk-'))
+  const diagnosticMode = traceSdkMode()
+  const traceFile = join(directory, 'sdk-observations.jsonl')
+  const finishObserving = diagnosticMode ? streamSdkObservations(traceFile, { projectUuid: binding.projectUuid, sheetId: binding.sheetId }) : undefined
   try {
     const payload = join(directory, 'request.json')
     const reply = join(directory, 'result.json')
     const progressPath = join(directory, 'progress.json')
-    await writeFile(payload, JSON.stringify({ ...binding, script, workspace, progressPath, tabProbe: edaDocumentTabStateScript }), 'utf8')
+    await writeFile(payload, JSON.stringify({ ...binding, bridge, script, workspace, progressPath, tabProbe: edaDocumentTabStateScript,
+      diagnostic: diagnosticMode ? { mode: diagnosticMode, path: traceFile } : undefined }), 'utf8')
     signal?.throwIfAborted()
     const env = { ...process.env }
     for (const key of Object.keys(env)) if (key.toUpperCase().startsWith('PYTHON')) delete env[key]
@@ -92,11 +105,12 @@ export async function runSchematicSdkPython(script: string, workspace: string, b
     }
     const encoded = await readFile(reply, 'utf8')
     if (Buffer.byteLength(encoded, 'utf8') > 96_000) throw new Error('SDK 返回结果过大。')
-    const parsed = JSON.parse(encoded) as { ok?: unknown; value?: unknown; error?: unknown; mutations?: AddedSchematicPrimitive[]; settled?: boolean }
+    const parsed = JSON.parse(encoded) as { ok?: unknown; value?: unknown; error?: unknown; mutations?: AddedSchematicPrimitive[]; settled?: boolean; sourceWriteDispatched?: boolean }
     const evidence = { ...output, mutations: parsed?.mutations, settled: parsed?.settled === true }
-    if (parsed?.ok === true) return { ...evidence, ok: true as const, value: parsed.value }
+    if (parsed?.ok === true) return { ...evidence, ok: true as const, value: parsed.value, sourceWriteDispatched: parsed.sourceWriteDispatched === true }
     return { ...evidence, ok: false as const, error: typeof parsed?.error === 'string' ? parsed.error : 'SDK 未返回有效的运行结果。' }
   } finally {
+    await finishObserving?.()
     await rm(directory, { recursive: true, force: true }).catch(() => undefined)
   }
 }
@@ -165,7 +179,7 @@ export function createSchematicSdkTool(workspace: string, projectUuid?: string, 
             background => runSchematicSdkPython(script.file, script.root, { ...binding, ...input.target, background, scriptRevision: plan?.scriptRevision }, signal)), input.target)
             return { scriptPath: script.displayPath, ...result }
           }
-          const result = await applySchematicSdkScript({ workspace, mode, target: input.target, expectedConnectivity: input.expectedConnectivity, signal },
+          const result = await applySchematicSdkScript({ workspace, mode, target: input.target, savedSheet: binding, expectedConnectivity: input.expectedConnectivity, signal },
             () => runSchematicSdkPython(script.file, script.root, { ...binding, ...input.target }, signal))
           return { scriptPath: script.displayPath, ...result }
         })

@@ -121,7 +121,7 @@ export function createForegroundReviewTool(options: ForegroundReviewOptions) {
     name: 'design_checkpoint',
     label: '设计检查点',
     description: '对多阶段硬件设计的关键决策、写前检查或最终结果做独立只读质量复核并记录检查点。仅在多阶段设计任务的关键节点使用，不用于普通工具调用或普通咨询；真实工具回执由系统附加，不能仅凭本工具通过就声称完成了未核验的步骤。',
-    promptSnippet: '在多阶段硬件设计的关键决策、可能改变设计的关键写入前以及最终交付前调用 design_checkpoint，提交阶段与简短产物摘要；只有复核回执明确通过才可声称通过。',
+    promptSnippet: '在多阶段硬件设计的关键决策、可能改变设计的关键写入前以及最终交付前调用 design_checkpoint，提交阶段与简短产物摘要。最终交付使用 stage="review"；只有本次复核回执明确通过才可声称通过。',
     parameters,
     executionMode: 'sequential',
     async execute(_toolCallId, input, signal) {

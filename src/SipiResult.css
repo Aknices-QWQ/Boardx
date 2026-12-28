@@ -1,0 +1,10 @@
+.sipi-result { display: grid; gap: 6px; min-width: 0; padding: 10px; border: 1px solid var(--border, #75809355); border-radius: 6px; }
+.sipi-heading, .sipi-controls, .sipi-legend { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+.sipi-heading span, .sipi-legend, .sipi-controls, .sipi-result small, .sipi-path { font-size: .85em; }
+.sipi-result svg { width: 100%; max-height: 250px; overflow: visible; }
+.sipi-result svg text { fill: currentColor; font-size: 10px; }
+.sipi-result .sipi-grid { stroke: currentColor; stroke-opacity: .2; }
+.sipi-legend i { display: inline-block; width: 10px; height: 3px; margin-right: 5px; vertical-align: middle; }
+.sipi-controls select { max-width: 16ch; }
+.sipi-result p { margin: 0; }
+.sipi-path { overflow-wrap: anywhere; }

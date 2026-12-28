@@ -8,7 +8,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 export type ForegroundJournalEvent = {
-  kind: 'intent' | 'receipt' | 'checked' | 'checkpoint' | 'finished'
+  kind: 'intent' | 'receipt' | 'checked' | 'background_receipt' | 'checkpoint' | 'objective_set' | 'objective_changed' | 'finished'
   [key: string]: unknown
 }
 

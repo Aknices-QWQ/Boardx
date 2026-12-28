@@ -11,6 +11,7 @@ import { markerColors } from './schematic-markers.js'
 import { invokeEasyedaCli } from './easyeda-cli.js'
 import { createSchematicImageResult, schematicImageScript, type ExportedSheet } from './easyeda-schematic-image.js'
 import type { AddedSchematicPrimitive } from './schematic-source-diff.js'
+import { traceActive, traceObservation } from './sch-dev/capture.js'
 
 export type SheetVersion = { source: string; hash: string; properties: Record<string, Record<string, unknown>> }
 export type BackgroundSheetRecord = {
@@ -176,6 +177,8 @@ export class SheetHistory {
       marks: [], written: 'unknown', verified: false, saved: false }
     const entry = { receipt, before, image }
     await this.publish(entry, 'start')
+    if (traceActive()) traceObservation('sheet.state', { target, sourceKind: 'live_canvas', role: 'before', receiptId: receipt.id,
+      revision: digest(version.source), recoveryHash: version.hash }, { source: version.source, properties: version.properties })
     return entry
   }
 
@@ -197,12 +200,18 @@ export class SheetHistory {
       recoveryHash: before, marks: [], written: 'unknown', verified: false, saved: false, background: true, pendingVerification: true }
     const entry = { receipt, before, background }
     await this.publish(entry, 'start')
+    if (traceActive()) traceObservation('sheet.state', { target, sourceKind: 'saved_file', role: 'before', receiptId: receipt.id, revision: before },
+      { source: bytes.toString('utf8') })
     return entry
   }
 
   async finishBackground(entry: Entry, stage: 'end' | 'verified' | 'reverted') {
     if (!entry.background) throw new Error('该记录不是后台原理图写入。')
     await this.publish(entry, stage)
+    const { receipt, background } = entry
+    traceObservation('sheet.receipt', { target: receipt.target, receiptId: receipt.id, phase: stage, revision: background.afterRevision,
+      written: receipt.written, saved: receipt.saved, verified: receipt.verified, pendingVerification: receipt.pendingVerification,
+      restoreOf: receipt.restoreOf, reverted: receipt.reverted }, receipt)
   }
 
   sourceFile(hash: string) {

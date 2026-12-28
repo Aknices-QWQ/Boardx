@@ -84,14 +84,14 @@ const stageContracts: Record<DesignStageId, { dependencies: string[]; output: st
     dependencies: ['schematic'],
     output: ['仿真是否必要及其依据', '测试边界、实际结果和限制', '对失败/跳过的明确说明'],
     acceptance: ['没有真实工具回执时不得声称仿真通过', '仿真候选与原设计区分', '修改写回必须有用户确认'],
-    tools: ['ask_user', 'schematic_operations', 'ngspice_simulate', 'research', 'pdf'],
+    tools: ['ask_user', 'schematic_operations', 'ngspice_simulate', 'simulation_experiment', 'research', 'pdf'],
     maxToolCalls: 16,
   },
   pcb: {
     dependencies: ['simulation'],
     output: ['板层与关键器件布局原则', '回流/布线约束和制造检查项', '实际写入、回读核验及保存回执'],
     acceptance: ['计划必须与原理图和实际验证结果一致', 'pcb_sdk_run 及 trial 只提供规划或隔离副本结果，不能称作用户 PCB 已修改', '实际 PCB 写入仅使用 pcb_operations 并如实报告回执', '超时或状态未知先用 pcb_history 核对，不能改用其他入口重发'],
-    tools: ['ask_user', 'schematic_operations', 'pcb_inspect', 'pcb_sdk_run', 'pcb_history', 'pcb_operations', 'research', 'pdf'],
+    tools: ['ask_user', 'schematic_operations', 'pcb_inspect', 'pcb_sipi', 'pcb_sdk_run', 'pcb_history', 'pcb_operations', 'research', 'pdf'],
     maxToolCalls: 24,
   },
   review: {
@@ -137,7 +137,7 @@ export function createDesignWorkItem(id: string, stage: DesignStageId | 'plannin
 export function selectDesignTools(workItem: DesignWorkItem, availableToolNames: string[], readOnly = false) {
   return availableToolNames.filter((name) => {
     if (!workItem.allowedTools.some((allowed) => allowed.endsWith('_') ? name.startsWith(allowed) : name === allowed)) return false
-    if (readOnly && ['schematic_write', 'schematic_review', 'pcb_operations', 'ngspice_simulate'].includes(name)) return false
+    if (readOnly && ['schematic_write', 'schematic_review', 'pcb_operations', 'ngspice_simulate', 'simulation_experiment'].includes(name)) return false
     return true
   })
 }
@@ -326,13 +326,13 @@ export function buildHardwareDesignGraph(runAgent: AgentPromptRunner) {
     .addNode('simulation_agent', async (state, config) => ({
       simulation: await runAgent([
         '你是电路仿真工程师。明确要求仿真时必须尝试执行；否则成熟且未修改的可信参考电路默认跳过并说明依据。',
-        '读取原理图，规划测试边界及指标，用 ngspice_simulate inspect、find_models 和 run 查验模型和映射、实测并按改进目标迭代隔离候选。报告候选 ID、变化、依据、实测差异及限制。本阶段不写回；须在交互聊天中由用户选择并确认。',
+        '读取原理图，规划测试边界及指标，用 ngspice_simulate inspect、find_models 查验连接和模型。用 simulation_experiment 运行单次或批量、查询波形和终态；现有 ngspice_simulate run 可做 .meas 标量对照。报告运行 ID、变化、依据、指标及限制。本阶段不写回；须在交互聊天中由用户选择并确认。',
         `原始任务：\n${state.task}`,
         '如果原理图、仿真网表、器件模型或可量化目标缺失，说明具体缺项；没有真实运行结果时不得声称仿真已通过。',
         `需求分析：\n${state.requirements}`,
         `器件选型：\n${state.components}`,
         `电路结构：\n${state.schematic}`,
-      ].join('\n\n'), observeStage(config, '仿真验证')),
+      ].join('\n\n'), observeStage(config, '仿真验证'), { allowedTools: stageContracts.simulation.tools, maxToolCalls: stageContracts.simulation.maxToolCalls }),
     }))
     .addNode('pcb_agent', async (state, config) => ({
       pcb: await runAgent([

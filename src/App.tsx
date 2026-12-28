@@ -42,6 +42,7 @@ import ModelSettings, { refreshActiveModelProxy } from './ModelSettings'
 import ResearchSettings from './ResearchSettings'
 import LcscSettings from './LcscSettings'
 import NetworkSettings from './NetworkSettings'
+import EdaSandboxSettings from './EdaSandboxSettings'
 import { useResearchBrowser } from './research-browser'
 import SchematicReview from './SchematicReview'
 import { schematicReviewEnabled } from '../shared/schematic-review'
@@ -56,6 +57,9 @@ import { WorkflowQuestionForm } from './WorkflowQuestionForm'
 import { EdaWindowLink, offlineEdaMessage, useEdaWindowLink } from './EdaWindowLink'
 import { BoardxMark, CopyReply, MoreActions, ReplyText, SessionList } from './ChatControls'
 import { displayTimeline, toolLabel } from './chat-display'
+import { SchDevFeedback, schDevRequest, type SchFeedbackTarget } from './SchDevFeedback'
+import SipiResult from './SipiResult'
+import SimulationResult from './SimulationResult'
 import './ChatWorkspace.css'
 type CommandRequest = { id: string; program: string; args: string[]; cwd: string; workspacePath: string; timeoutMs: number; createdAt: number }
 type CommandExecutionResult = { exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }
@@ -63,6 +67,7 @@ type ApprovalMode = 'manual' | 'auto_safe' | 'allow_all'
 type TaskStreamEvent =
   | { type: 'started'; workspace: string }
   | { type: 'design_run'; runId: string; resumed: boolean }
+  | { type: 'diagnostic_run'; runId: string }
   | { type: 'agent_ready' }
   | { type: 'inserted'; text: string }
   | { type: 'text_delta'; delta: string }
@@ -76,7 +81,8 @@ type TaskStreamEvent =
   | { type: 'stage_started'; workflowId: string; stage: string; recovering: boolean }
   | { type: 'stage_waiting'; workflowId: string; stage: string }
   | { type: 'stage_done'; stage: string; artifact: string; metrics: DesignModelMetric[]; retryCount: number; verification: unknown; passed: boolean; cached: boolean; toolReceipts: unknown[] }
-  | { type: 'done'; text: string; workspace: string; stopped?: boolean; stages?: DesignStages }
+  | { type: 'done'; text: string; workspace: string; stopped?: boolean; stages?: DesignStages;
+      designStatus?: 'finished' | 'review_required' | 'needs_reconciliation' | 'aborted' }
   | { type: 'error'; error: string }
 type LiveTask = { text: string; activities: ToolActivity[]; timeline: ChatTimelineItem[] }
 type QueuedMessage = { id: string; text: string; drawingMode: DrawingMode }
@@ -94,6 +100,7 @@ type ChatReply = LiveTask & {
   controller: AbortController
   checkpoints: DesignStageCheckpoint[]
   designRunId?: string
+  diagnosticRunId?: string
   id: string
   sessionId: string
   prompt: string
@@ -138,6 +145,8 @@ function useLocalDay() {
 }
 
 function App() {
+  const [schFeedback, setSchFeedback] = useState<SchFeedbackTarget>()
+  const [schStatus, setSchStatus] = useState<{ project: string; enabled: boolean; bytes: number }>()
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [queues, setQueues] = useState<Record<string, MessageQueue>>({})
   const queuesRef = useRef(queues)
@@ -238,6 +247,14 @@ function App() {
     })
   const drawingMode = activeProject?.drawingMode ?? 'normal'
   const activeSession = activeProject?.sessions.find((session) => session.id === activeSessionId) ?? activeProject?.sessions[0]
+  useEffect(() => {
+    if (!activeProjectId || !isTauri()) return
+    let cancelled = false
+    void schDevRequest<{ enabled: boolean; bytes: number }>('project_status', { project: activeProjectId }).then(status => {
+      if (!cancelled) setSchStatus({ project: activeProjectId, ...status })
+    }, () => { if (!cancelled) setSchStatus(undefined) })
+    return () => { cancelled = true }
+  }, [activeProjectId])
   const error = chatError?.sessionId === activeSession?.id ? chatError?.message : undefined
   function setError(message: string) {
     setChatError(message ? { sessionId: activeSession?.id, message } : undefined)
@@ -357,6 +374,9 @@ function App() {
   function sheetResults(activity: ToolActivity, receipts: Map<string, SheetReceipt>) {
     const { sheetReview: group, sheetError, sheetReceipt: write } = activity
     return <>
+      {activity.simulationRunId && activeProject?.workspacePath && <SimulationResult key={activity.simulationRunId}
+        endpoint={`${API_BASE}/api/simulation/experiment`} workspacePath={activeProject.workspacePath}
+        edaProjectUuid={activeProject.edaProjectUuid} projectId={activeProject.id} runId={activity.simulationRunId} />}
       {sheetError && <div className="sheet-warning">原理图写入失败 · {sheetError}</div>}
       {group && <details className="sheet-receipt">
           <summary>Review · {group.title} · {group.sheetName} · {group.items.length} 项</summary>
@@ -941,7 +961,7 @@ function App() {
       }),
     }))
 
-    let status: 'stopped' | 'failed' | undefined
+    let status: 'stopped' | 'failed' | 'completed' | 'review_required' | 'needs_reconciliation' | undefined
     let workspacePath = project.workspacePath
     const imageWrites: Promise<void>[] = []
     try {
@@ -953,6 +973,10 @@ function App() {
       if (reply.stopRequested) {
         status = 'stopped'
       } else {
+        const ticket = isTauri() ? await schDevRequest<{ ticket: string }>('ticket', {
+          project: project.id, conversation: session.id, reply: reply.id, workspace: workspacePath,
+          target: project.edaProjectUuid, mode: message.drawingMode,
+        }).catch(() => undefined) : undefined
         const response = await fetch(`${API_BASE}/api/tasks/stream`, {
           method: 'POST',
           signal: reply.controller.signal,
@@ -960,6 +984,7 @@ function App() {
           body: JSON.stringify({
             prompt: reply.prompt, workspacePath, projectId: project.id, edaProjectUuid: project.edaProjectUuid, conversationId: session.id, replyId: reply.id,
             previousConversation: previousConversationText(session.runs), drawingMode: message.drawingMode, edaOffline,
+            schRunTicket: ticket?.ticket,
           }),
         })
         const result = await consumeTaskStream(response, (event) => {
@@ -969,6 +994,7 @@ function App() {
           }
           if (event.type === 'agent_ready') reply.ready = true
           if (event.type === 'design_run') reply.designRunId = event.runId
+          if (event.type === 'diagnostic_run') reply.diagnosticRunId = event.runId
           if (event.type === 'user_question') {
             reply.question = {
               request: event.request,
@@ -1033,6 +1059,8 @@ function App() {
         if (!reply.text && result.text) reply.timeline.push({ type: 'text', content: result.text })
         reply.text = result.text
         if (result.stopped || reply.stopRequested) status = 'stopped'
+        else if (result.designStatus === 'finished') status = 'completed'
+        else if (result.designStatus === 'review_required' || result.designStatus === 'needs_reconciliation') status = result.designStatus
         setApiReady(true)
       }
     } catch (cause) {
@@ -1496,7 +1524,7 @@ function App() {
         images[id] = { mimeType: image.type, data: btoa(binary) }
       }
       downloadText(`${safeFileName(activeProject.name)}.boardx-backup.json`, JSON.stringify({
-        format: 'boardx-project-backup', version: 1, project: activeProject, images,
+        format: 'boardx-project-backup', version: 1, project: withoutDiagnostics(activeProject), images,
       }, null, 2), 'application/json;charset=utf-8')
     } catch (cause) {
       setProjectError(cause instanceof Error ? `无法导出项目备份：${cause.message}` : '无法导出项目备份。')
@@ -1522,7 +1550,7 @@ function App() {
         for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
         await saveChatImageBlob(id, new Blob([bytes], { type: image.mimeType }))
       }
-      setProjects(current => [backup.project, ...current])
+      setProjects(current => [withoutDiagnostics(backup.project), ...current])
       setProjectError('')
     } catch (cause) {
       setProjectError(cause instanceof Error ? `项目备份导入失败：${cause.message}` : '项目备份导入失败。')
@@ -1651,6 +1679,7 @@ function App() {
 
   return (
     <div className="app-shell ide-shell boardx-workspace" onKeyDown={event => {
+      if (event.key === 'Escape' && schFeedback) { setSchFeedback(undefined); return }
       if (event.key !== 'Escape' || historyImage || event.defaultPrevented || document.querySelector(':popover-open, dialog[open]')) return
       if (showEdaProjectPicker) closeEdaProjectPicker()
       else if (showProjectMenu) { setShowProjectMenu(false); projectPicker.current?.focus() }
@@ -1658,6 +1687,8 @@ function App() {
       else if (sheetHistoryOpen) setSheetHistoryOpen(false)
       else if (chatVisible && activeView !== '工作台') selectView('工作台')
     }}>
+      {schFeedback && <SchDevFeedback key={`${schFeedback.reply}:${schFeedback.event ?? ''}`} target={schFeedback}
+        live={liveReply?.id === schFeedback.reply} onClose={() => setSchFeedback(undefined)} />}
       {drawerOpen && <div className="drawer-shade" onClick={closeSidebar} aria-hidden="true" />}
       <aside id="workspace-sidebar" role={compact ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label="项目与会话" onKeyDown={event => {
         if (!drawerOpen || event.key !== 'Tab') return
@@ -1751,7 +1782,13 @@ function App() {
           {chatVisible && activeProject && <MoreActions label="更多操作">
             {activeSession && <button onClick={() => selectView('会话信息')}><Info size={16} />会话信息</button>}
             {activeSession && <button onClick={() => exportSessionMarkdown(activeSession)}><FileText size={16} />导出 Markdown</button>}
-            <button onClick={() => { selectView('工作台'); setSheetHistoryOpen(true) }}><History size={16} />原理图历史</button>
+             <button onClick={() => { selectView('工作台'); setSheetHistoryOpen(true) }}><History size={16} />原理图历史</button>
+             {schStatus?.project === activeProject.id && <button onClick={() => {
+               const { project, enabled } = schStatus
+               void schDevRequest<{ enabled: boolean }>('project_enabled', { project, enabled: !enabled }).then(result => {
+                 setSchStatus(current => current?.project === project ? { ...current, enabled: result.enabled } : current)
+               }, () => setProjectError('无法更改 SCH DEV 记录设置。'))
+             }}><Settings2 size={16} />{schStatus.enabled ? '暂停新回复诊断记录' : '启用新回复诊断记录'} · {(schStatus.bytes / 1048576).toFixed(1)} MB</button>}
             <hr />
             <button onClick={() => void exportProjectBackup()}><Download size={16} />备份项目</button>
             <button onClick={() => projectBackupInput.current?.click()}><Upload size={16} />导入备份</button>
@@ -1781,9 +1818,9 @@ function App() {
           </section>}
           {schematicReviewEnabled && activeView === '原理图 Review' ? <SchematicReview apiBase={API_BASE} /> : activeView === '设置' ? <div className="unified-settings">
             <nav className="settings-navigation" aria-label="设置分类">
-               {[{ id: 'ai', label: 'AI 服务' }, { id: 'research', label: '资料检索' }, { id: 'lcsc', label: '立创商城' }, { id: 'network', label: '网络与代理' }, { id: 'app', label: '应用设置' }].map(category => <button type="button" key={category.id} aria-current={settingsCategory === category.id ? 'page' : undefined} className={settingsCategory === category.id ? 'selected' : ''} onClick={() => setSettingsCategory(category.id)}>{category.label}</button>)}
+                {[{ id: 'ai', label: 'AI 服务' }, { id: 'research', label: '资料检索' }, { id: 'lcsc', label: '立创商城' }, { id: 'network', label: '网络与代理' }, { id: 'eda-sandbox', label: 'EDA 沙箱' }, { id: 'app', label: '应用设置' }].map(category => <button type="button" key={category.id} aria-current={settingsCategory === category.id ? 'page' : undefined} className={settingsCategory === category.id ? 'selected' : ''} onClick={() => setSettingsCategory(category.id)}>{category.label}</button>)}
             </nav>
-             <div className="settings-category-content">{settingsCategory === 'ai' ? <ModelSettings apiBase={API_BASE} /> : settingsCategory === 'research' ? <ResearchSettings apiBase={API_BASE} /> : settingsCategory === 'lcsc' ? <LcscSettings apiBase={API_BASE} /> : settingsCategory === 'network' ? <NetworkSettings apiBase={API_BASE} /> : <CommandSettings approvalMode={approvalMode} onChange={setApprovalMode} fontScale={fontScale} onFontScaleChange={setFontScale} />}</div>
+              <div className="settings-category-content">{settingsCategory === 'ai' ? <ModelSettings apiBase={API_BASE} /> : settingsCategory === 'research' ? <ResearchSettings apiBase={API_BASE} /> : settingsCategory === 'lcsc' ? <LcscSettings apiBase={API_BASE} /> : settingsCategory === 'network' ? <NetworkSettings apiBase={API_BASE} /> : settingsCategory === 'eda-sandbox' ? <EdaSandboxSettings apiBase={API_BASE} sessionId={activeSession?.id} /> : <CommandSettings approvalMode={approvalMode} onChange={setApprovalMode} fontScale={fontScale} onFontScaleChange={setFontScale} />}</div>
           </div> : !projectStoreReady ? <section className="project-empty-state"><h1>{projectStoreError ? '会话记录未加载' : '正在加载本地会话记录…'}</h1><p>{projectStoreError || '加载完成后再显示项目。'}</p></section> : !activeProject ? <section className="project-empty-state">
             <img src={circuitArtwork} className="project-art" alt="" />
             <h1>{projects.length ? '选择设计项目' : '开始硬件设计'}</h1>
@@ -1887,13 +1924,25 @@ function App() {
               <div className="chat-turns" ref={turnsRef}>
               {[...runs].reverse().map((run) => {
                 const streaming = run.id === liveReply?.id ? liveReply : null
+                const diagnosticRunId = streaming?.diagnosticRunId ?? run.diagnosticRunId
+                const feedback = isTauri() && (diagnosticRunId || schStatus?.project === activeProject?.id && schStatus !== undefined) && activeProject && activeSession
+                  ? (event?: string) => setSchFeedback({ project: activeProject.id, conversation: activeSession.id, reply: run.id, run: diagnosticRunId, event }) : undefined
                 return <article className="chat-exchange" id={`exchange-${run.id}`} tabIndex={-1} key={run.id}>
                 {run.sourceReplyId ? <div className="chat-reply-status">长程设计 · {workflowStatusLabel(run.status ?? 'running')}</div> : <div className="chat-user-message">{run.prompt}</div>}
                 <div className="chat-assistant-message">
-                  <div className="chat-assistant-heading"><BoardxMark /><strong>Boardx</strong>{run.status === 'stopped' && <span className="chat-reply-status">已停止</span>}{run.status === 'failed' && <span className="chat-reply-status failed"><CircleAlert size={14} />回复失败</span>}{run.status === 'interrupted' && <span className="chat-reply-status">前台任务已中断</span>}{streaming ? <span className="chat-thinking"><i />{replyStatus}</span> : <time>{run.time}</time>}</div>
+                   <div className="chat-assistant-heading">
+                     <BoardxMark /><strong>Boardx</strong>
+                     {run.status === 'stopped' && <span className="chat-reply-status">已停止</span>}
+                     {run.status === 'failed' && <span className="chat-reply-status failed"><CircleAlert size={14} />回复失败</span>}
+                     {run.status === 'interrupted' && <span className="chat-reply-status">前台任务已中断</span>}
+                     {(run.status === 'review_required' || run.status === 'needs_reconciliation') &&
+                       <span className="chat-reply-status">{workflowStatusLabel(run.status)}</span>}
+                     {streaming ? <span className="chat-thinking"><i />{replyStatus}</span> : <time>{run.time}</time>}
+                   </div>
                   {streaming && researchVerification && <div className="chat-login-prompt" role="status"><strong>{researchVerification.service} 搜索验证</strong><p>{researchVerification.query}。请在弹出的内置浏览器中完成验证，最多等待 60 秒。验证通过后会继续当前搜索，超时后自动尝试下一来源。</p></div>}
                   {!streaming && !run.timeline?.length && <ReplyText text={run.result} />}
-                  <ToolTimeline timeline={streaming?.timeline ?? run.timeline ?? []} activities={streaming?.activities ?? run.activities ?? []} live={!!streaming} renderSheet={sheetResults} />
+                   {feedback && <button type="button" className="text-button" onClick={() => feedback()}>开发反馈</button>}
+                   <ToolTimeline timeline={streaming?.timeline ?? run.timeline ?? []} activities={streaming?.activities ?? run.activities ?? []} live={!!streaming} renderSheet={sheetResults} onFeedback={feedback} />
                   {streaming && lcscLoginMessage && <div className="chat-login-prompt" role="status"><strong>请登录立创商城</strong><p>{lcscLoginMessage}当前任务会在登录后继续。</p><div><button className="text-button" disabled={lcscLoginBusy} onClick={() => void openLcscLogin()}>{lcscLoginBusy ? '正在打开…' : '打开登录页面'}</button><button className="new-project-button" disabled={lcscLoginBusy} onClick={() => void resumeLcscTask()}>{lcscLoginBusy ? '请稍候…' : '我已登录，继续'}</button></div></div>}
                   {run.status === 'interrupted' && <div className="chat-reply-status">发送“继续”可接着做。涉及未确认的写入时会先回读 EDA。</div>}
                   {run.mode === 'temporal' && run.timeline?.length && ['failed', 'stage_blocked', 'completed', 'awaiting_approval'].includes(run.status ?? '') ? <ReplyText text={run.result} /> : null}
@@ -2067,9 +2116,16 @@ function replySnapshot(reply: ChatReply) {
     timeline: reply.timeline.length ? reply.timeline.map(item => ({ ...item })) : undefined,
     checkpoints,
     designRunId: reply.designRunId,
+    diagnosticRunId: reply.diagnosticRunId,
     currentStage: checkpoints?.at(-1)?.stage,
     metrics: checkpoints?.flatMap(item => item.metrics),
   }
+}
+
+function withoutDiagnostics(project: BoardxProject): BoardxProject {
+  return { ...project, sessions: project.sessions.map(session => ({ ...session, runs: session.runs.map(run => ({
+    ...run, diagnosticRunId: undefined, activities: run.activities?.map(activity => ({ ...activity, diagnosticEventId: undefined })),
+  })) })) }
 }
 
 type ProjectBackup = {
@@ -2197,15 +2253,16 @@ type ToolContext = {
   live: boolean
   receipts: Map<string, SheetReceipt>
   renderSheet: (call: ToolActivity, receipts: Map<string, SheetReceipt>) => ReactNode
+  onFeedback?: (event?: string) => void
 }
 
-function ToolActivityList({ activities, live, receipts, renderSheet }: ToolContext & { activities: ToolActivity[] }) {
+function ToolActivityList({ activities, live, receipts, renderSheet, onFeedback }: ToolContext & { activities: ToolActivity[] }) {
   const [expanded, setExpanded] = useState(false)
   const [inspecting, setInspecting] = useState<string[]>([])
   const running = activities.filter(call => call.status === 'running')
   const failed = activities.filter(call => call.status === 'failed').length
   const single = activities.length === 1
-  const alwaysVisible = (call: ToolActivity) => Boolean(call.status === 'failed' || call.pcbNotice || call.sheetError || call.sheetReceipt || call.sheetReview)
+  const alwaysVisible = (call: ToolActivity) => Boolean(call.status === 'failed' || call.pcbNotice || call.sipi || call.simulationRunId || call.sheetError || call.sheetReceipt || call.sheetReview)
   const collapsible = activities.some(call => !alwaysVisible(call))
   const timed = activities.length > 1 && !running.length && activities.every(call => call.durationMs !== undefined)
   const total = activities.reduce((sum, call) => sum + (call.durationMs ?? 0), 0)
@@ -2230,6 +2287,7 @@ function ToolActivityList({ activities, live, receipts, renderSheet }: ToolConte
         if (!expanded && !important && activity.status !== 'running' && !inspecting.includes(activity.id)) return null
         return <div key={activity.id} className="tool-entry">
           <ToolActivityCard activity={activity} live={live} onInspect={inspect} />
+          {onFeedback && activity.diagnosticEventId && <button type="button" className="text-button" onClick={() => onFeedback(activity.diagnosticEventId)}>反馈此步骤</button>}
           {important && renderSheet(activity, receipts)}
         </div>
       })}
@@ -2237,7 +2295,7 @@ function ToolActivityList({ activities, live, receipts, renderSheet }: ToolConte
   </section>
 }
 
-function ToolTimeline({ timeline, activities, live, renderSheet }: Omit<ToolContext, 'receipts'> & { timeline: ChatTimelineItem[]; activities: ToolActivity[] }) {
+function ToolTimeline({ timeline, activities, live, renderSheet, onFeedback }: Omit<ToolContext, 'receipts'> & { timeline: ChatTimelineItem[]; activities: ToolActivity[] }) {
   const items = displayTimeline(timeline, activities)
   if (!items.length) return null
   const receipts = new Map(activities.flatMap(a => a.sheetReceipt ? [[a.sheetReceipt.id, a.sheetReceipt] as const] : []))
@@ -2252,7 +2310,7 @@ function ToolTimeline({ timeline, activities, live, renderSheet }: Omit<ToolCont
         {item.images.map((image, i) => <ChatImagePreview key={image.imageId ?? i} imageId={image.imageId}
           source={image.source ? toolLabel(image.source) : undefined} />)}
       </div>
-      return <ToolActivityList key={item.calls[0].id} activities={item.calls} live={live} receipts={receipts} renderSheet={renderSheet} />
+      return <ToolActivityList key={item.calls[0].id} activities={item.calls} live={live} receipts={receipts} renderSheet={renderSheet} onFeedback={onFeedback} />
     })}
   </div>
 }
@@ -2323,6 +2381,7 @@ function ToolActivityCard({ activity, live, onInspect }: { activity: ToolActivit
         <button type="button" className={view === 'raw' ? 'active' : ''} onClick={() => setSelectedView('raw')}>原始输出</button>
       </div>}
       {lcscResult && <LcscCatalogResult result={lcscResult} />}
+      {activity.sipi && <SipiResult result={activity.sipi} />}
       {result && !lcscResult && <div><span>{view === 'model' ? '模型输入' : activity.status === 'running' ? '当前输出' : '原始输出'}</span><pre>{result}</pre></div>}
     </div>}
   </details>
@@ -2505,6 +2564,7 @@ function workflowStatusLabel(status: string) {
   const labels: Record<string, string> = {
     planning: '总体规划', running: '运行中', interrupted: '前台任务已中断', stopped: '已停止', pausing: '阶段结束后暂停', paused: '已暂停', awaiting_user: '等待答复',
     awaiting_approval: '等待批准', approval_sent: '批准已发送', completed: '已完成', stage_blocked: '阶段质量门未通过', failed: '失败',
+    review_required: '待最终复核', needs_reconciliation: '待核对写入',
   }
   return labels[status] ?? status
 }

@@ -430,14 +430,14 @@ async function checkBottomViaPadClearance(target: PcbInspectTarget, vias: Throug
 
 type BottomVia = { id: string; kind: 'via'; net: string; centerNm: number[]; sizeNm: number[] }
 
-function bottomVias(before: Observation, candidates: ThroughVia[]): BottomVia[] {
+function savedBottomVias(before: Observation): BottomVia[] {
   const existing = before.objects.vias
   if (existing.status !== 'observed' || !Array.isArray(existing.value)) throw new Error('底层走线试验缺少已核验的通孔清单。')
   const mil = (value: unknown) => {
     if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value * 25_400) > 1e9) throw new Error('底层通孔尺寸或位置无法核验。')
     return value * 25_400
   }
-  const fixed = existing.value.map((row): BottomVia => {
+  return existing.value.map((row): BottomVia => {
     if (row.ViaType !== 0 || (row.DesignRuleBlindViaName !== null && row.DesignRuleBlindViaName !== '') ||
         typeof row.PrimitiveId !== 'string' || !row.PrimitiveId || (row.Net !== null && typeof row.Net !== 'string')) {
       throw new Error('底层走线试验仅支持已核验的普通镀通孔。')
@@ -447,8 +447,32 @@ function bottomVias(before: Observation, candidates: ThroughVia[]): BottomVia[] 
     if (drill <= 0 || diameter <= drill) throw new Error('底层通孔孔径或外径不受支持。')
     return { id: row.PrimitiveId, kind: 'via', net: row.Net ?? '', centerNm: [mil(row.X), mil(row.Y)], sizeNm: [diameter, diameter] }
   })
-  return [...fixed, ...candidates.map(({ id, net, atNm, diameterNm }): BottomVia =>
-    ({ id, kind: 'via', net, centerNm: atNm, sizeNm: [diameterNm, diameterNm] }))]
+}
+
+function bottomVia({ id, net, atNm, diameterNm }: ThroughVia): BottomVia {
+  return { id, kind: 'via', net, centerNm: atNm, sizeNm: [diameterNm, diameterNm] }
+}
+
+export async function checkBottomViaSpacing(target: PcbInspectTarget, before: Observation, existing: BottomVia[],
+  candidates: BottomVia[], holeSpacingVerified: boolean) {
+  const existingCount = existing.length
+  const all = [...existing, ...candidates]
+  if (!candidates.length || !candidates.some(via => all.some(other => other.net !== via.net))) return
+  const { select, fallback } = await readBottomCopperClearance(target, before, all.map(via => via.net), 'Via / Via', holeSpacingVerified)
+  const selected = new Map<string, ReturnType<typeof select>>()
+  for (const [index, via] of candidates.entries()) for (const other of all.slice(0, existingCount + index)) {
+    if (via.net === other.net) continue
+    const [x, y] = via.centerNm
+    const diameter = via.sizeNm[0]!
+    const gap = Math.hypot(x! - other.centerNm[0]!, y! - other.centerNm[1]!) - (diameter + other.sizeNm[0]!) / 2
+    const rule = select({ net: via.net, widthNm: diameter }, via.centerNm, via.centerNm, other)
+    selected.set(JSON.stringify(rule), rule)
+    if (gap > rule.clearanceNm + 1) continue
+    const spacingViolation = { ...rule, viaId: via.id, otherViaId: other.id, nets: [via.net, other.net], gapNm: Math.floor(gap) }
+    throw Object.assign(new Error(`底层跨网通孔间距不足：${via.id} / ${other.id}，${spacingViolation.gapNm} nm < ${rule.clearanceNm} nm（${rule.rule}）。`),
+      { spacingViolation })
+  }
+  return fallback ?? [...selected.values()]
 }
 
 async function checkFootprintTrackClearance(target: PcbInspectTarget, operations: typeof patchSchema.static.operations, tracks: FootprintTrack[]) {
@@ -782,8 +806,11 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     const bottomTracks = patch.operations.filter(op => op.type === 'drawTrace').filter(op => op.layer === 'Bottom')
     const bottomPadClearance = await checkBottomClearance(trialTarget, bottomTracks, bottomPads, before, 'SMD Pad', holeSpacingVerified)
     const bottomViaPadClearance = await checkBottomViaPadClearance(trialTarget, vias, bottomPads, before, holeSpacingVerified)
+    const fixedVias = bottomTracks.length || vias.length ? savedBottomVias(before) : []
+    const candidateVias = vias.map(bottomVia)
+    const bottomViaSpacing = await checkBottomViaSpacing(trialTarget, before, fixedVias, candidateVias, holeSpacingVerified)
     const bottomViaClearance = bottomTracks.length ? await checkBottomClearance(trialTarget, bottomTracks,
-      bottomVias(before, vias), before, 'Via', holeSpacingVerified) : undefined
+      [...fixedVias, ...candidateVias], before, 'Via', holeSpacingVerified) : undefined
     const trackConstraints = await readTrackConstraints(trialTarget, patch.operations, invokeEasyedaCli, holeSpacingVerified)
     const footprintTrackClearance = embeddedTracks.length ? await checkFootprintTrackClearance(trialTarget, patch.operations, embeddedTracks) : undefined
     const footprintFillClearance = footprintFills.length ? await checkFootprintFillClearance(trialTarget, patch.operations, footprintFills) : undefined
@@ -841,7 +868,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     }
     if (JSON.stringify(saved.footprintFills ?? []) !== JSON.stringify(footprintFills)) throw new Error('保存后的封装填充或归属与基线不同。')
     return { applied, saved, groupId, ...staged, committedCanvas, drc: committedDrc, trackConstraints, viaConstraints,
-      ...fixedArtwork, bottomPadClearance, bottomViaClearance, bottomViaPadClearance, footprintTrackClearance, footprintFillClearance }
+      ...fixedArtwork, bottomPadClearance, bottomViaClearance, bottomViaPadClearance, bottomViaSpacing, footprintTrackClearance, footprintFillClearance }
   })
   signal?.throwIfAborted()
   const reopened = await withOfflinePcbTrial(dest, trialTarget, async () => {
@@ -881,6 +908,7 @@ async function checkTrial(dest: string, trialTarget: PcbInspectTarget, observed:
     ...(bottomPadArtwork ? { bottomPadClearance: checked.bottomPadClearance } : {}),
     ...(checked.bottomViaClearance ? { bottomViaClearance: checked.bottomViaClearance } : {}),
     ...(checked.bottomViaPadClearance ? { bottomViaPadClearance: checked.bottomViaPadClearance } : {}),
+    ...(checked.bottomViaSpacing ? { bottomViaSpacing: checked.bottomViaSpacing } : {}),
     ...(checked.footprintArtwork ? { footprintTrackArtwork: { before: checked.footprintArtwork, reopened: reopened.footprintArtwork },
       footprintTrackClearance: checked.footprintTrackClearance } : {}),
     ...(checked.footprintFillArtwork ? { footprintFillArtwork: { before: checked.footprintFillArtwork, reopened: reopened.footprintFillArtwork },

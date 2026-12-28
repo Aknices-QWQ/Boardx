@@ -595,7 +595,7 @@ async function fileBytes(file: string, limit: number) {
   return bytes
 }
 
-async function readSavedPcbBaseline(projectPath: string, target: Target, capture: () => Promise<unknown>, checkTopPolygons: boolean,
+async function readSavedPcbBaseline<T>(projectPath: string, target: Target, capture: (parsed: ReturnType<typeof parseSavedBoard>) => Promise<T>, checkTopPolygons: boolean,
   signal?: AbortSignal, readPhysical = false) {
   signal?.throwIfAborted()
   const root = dirname(projectPath)
@@ -623,7 +623,7 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
   const limit = 32 * 1024 * 1024
   const bytes = await fileBytes(path, limit)
   const parsed = parseSavedBoard(new TextDecoder('utf-8', { fatal: true }).decode(bytes), target.pcbUuid, title, boardId, checkTopPolygons, readPhysical)
-  const observation = await capture()
+  const observation = await capture(parsed)
   signal?.throwIfAborted()
   if (!(await fileBytes(path, limit)).equals(bytes) || !(await fileBytes(projectPath, 4 * 1024 * 1024)).equals(manifest)) {
     throw new Error('保存文件或工程清单在采集期间变化，请重新核对。')
@@ -631,7 +631,23 @@ async function readSavedPcbBaseline(projectPath: string, target: Target, capture
   const manifestRevision = createHash('sha256').update(manifest).digest('hex')
   const boardRevision = createHash('sha256').update(bytes).digest('hex')
   const sourceRevision = createHash('sha256').update(JSON.stringify([target.projectUuid, target.pcbUuid, manifestRevision, boardRevision])).digest('hex')
-  return { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, ...parsed }
+  return { observation, title, boardName, sourceRevision, manifestRevision, boardRevision, manifest, bytes, ...parsed }
+}
+
+/** Bind a native export to one unrotated, persisted PCB placement and exact input bytes. */
+export async function withSavedPcbExport<T>(manifest: string, target: Target, designator: string,
+  capture: (placement: { instanceId: string; xNm: number; yNm: number }) => Promise<T>, signal?: AbortSignal) {
+  const { observation, title, manifestRevision, boardRevision, manifest: manifestBytes, bytes } =
+    await readSavedPcbBaseline(manifest, target, async ({ saved }) => {
+      const placements = [...saved.components].flatMap(([instanceId, value]) => {
+        const [name, [, xNm, yNm, rotation]] = value as [string | null, [number, number, number, number]]
+        return name === designator ? [{ instanceId, xNm, yNm, rotation }] : []
+      })
+      if (placements.length !== 1 || placements[0]!.rotation !== 0) throw new Error('保存版 PCB 未唯一包含指定的零旋转器件。')
+      const { instanceId, xNm, yNm } = placements[0]!
+      return capture({ instanceId, xNm, yNm })
+    }, false, signal)
+  return { observation, manifestBytes, pcbBytes: bytes, pcbFileName: `${title}.epcb2`, manifestRevision, boardRevision }
 }
 
 /** A distinct, read-only SI/PI observation from the folder project. It is not a canvas snapshot. */

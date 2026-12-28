@@ -7,12 +7,16 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { existsSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { EasyedaOpenDecision, EasyedaOpenResult } from '../../../shared/easyeda-project-opening.js'
+import { traceActive, traceObservation } from './sch-dev/capture.js'
+import { managedEdaActive, routeManagedCli } from './eda-sandbox-runtime.js'
 
-type CliEnvelope<T> = { ok: boolean; value?: T; error?: { message?: string; code?: string } | string }
+type CliEnvelope<T> = { ok: boolean; value?: T; durationMs?: number; error?: { message?: string; code?: string } | string }
+type CliPhase = 'session_list' | 'session_probe' | 'project_binding' | 'invoke' | 'render' | 'other'
 class EasyedaCliTimeout extends Error {}
+class EasyedaBridgeNotReady extends Error {}
 export class EasyedaOriginalSessionUnavailable extends Error {
   constructor() { super('嘉立创 EDA 会话列表中已没有原会话。') }
 }
@@ -23,8 +27,8 @@ const invocationTimeoutMs = 45_000
 const maxOutputBytes = 4_000_000
 const sessionContextScript = 'const project=await eda.dmt_Project.getCurrentProjectInfo();if(!project?.uuid)return null;let documentId=null;try{const doc=await eda.dmt_SelectControl.getCurrentDocumentInfo();documentId=doc?.uuid??null}catch{}return {projectUuid:project.uuid,documentId};'
 
-function findCliPath() {
-  if (easyedaTaskContext.getStore()?.offline) {
+function findCliPath(allowLocalOnly = false) {
+  if (!allowLocalOnly && easyedaTaskContext.getStore()?.offline) {
     throw new Error('当前为 EDA 离线模式。请从 Boardx 状态栏连接嘉立创 EDA 后重试。')
   }
   const configured = process.env.BOARDX_JLCEDA_CLI?.trim()
@@ -40,8 +44,12 @@ function findCliPath() {
   return candidates.find(candidate => existsSync(candidate))
 }
 
-function runCli<T>(cliPath: string, args: string[], source?: string, timeoutMs = invocationTimeoutMs): Promise<T> {
+function runCli<T>(cliPath: string, args: string[], source?: string, timeoutMs = invocationTimeoutMs,
+  phase: CliPhase = args[0] === 'session' && args[1] === 'list' ? 'session_list' : 'other'): Promise<T> {
+  if (managedEdaActive() && args[0] !== 'format') return routeManagedCli<T>(args, source, timeoutMs)
   return new Promise((resolve, reject) => {
+    const observation = traceActive() ? { id: randomUUID(), started: performance.now() } : undefined
+    if (observation) traceObservation('eda.cli', { step: observation.id, phase, state: 'started', timeoutMs })
     const child = spawn(cliPath, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
     const stdout: Buffer[] = []
     const stderr: Buffer[] = []
@@ -52,10 +60,15 @@ function runCli<T>(cliPath: string, args: string[], source?: string, timeoutMs =
       finish(new EasyedaCliTimeout('嘉立创 EDA CLI 调用超时。操作是否完成尚未确认，请先重新读取目标工程状态。'))
     }, timeoutMs + 5_000)
 
-    function finish(error?: Error, output?: T) {
+    function finish(error?: Error, output?: T, cliDurationMs?: number, bridgeNotReady?: boolean) {
       if (settled) return
       settled = true
       clearTimeout(timeout)
+      if (observation) traceObservation('eda.cli', { step: observation.id, phase, state: 'finished',
+        outcome: error instanceof EasyedaCliTimeout ? 'timeout' : error ? 'error' : 'ok',
+        durationMs: Math.round(performance.now() - observation.started), outputBytes,
+        ...(bridgeNotReady && { reason: 'bridge_not_ready' }),
+        cliDurationMs: typeof cliDurationMs === 'number' && Number.isFinite(cliDurationMs) && cliDurationMs >= 0 ? cliDurationMs : undefined })
       if (error) reject(error)
       else resolve(output as T)
     }
@@ -93,11 +106,12 @@ function runCli<T>(cliPath: string, args: string[], source?: string, timeoutMs =
       }
       if (code !== 0 || envelope.ok !== true) {
         const message = typeof envelope.error === 'string' ? envelope.error : envelope.error?.message
-        const ErrorType = typeof envelope.error === 'object' && envelope.error?.code === 'REQUEST_TIMEOUT' ? EasyedaCliTimeout : Error
-        finish(new ErrorType(message || errorText || `嘉立创 EDA CLI 调用失败，代码 ${code ?? '未知'}。`))
+        const errorCode = typeof envelope.error === 'object' ? envelope.error?.code : undefined
+        const ErrorType = errorCode === 'REQUEST_TIMEOUT' ? EasyedaCliTimeout : errorCode === 'BRIDGE_NOT_READY' ? EasyedaBridgeNotReady : Error
+        finish(new ErrorType(message || errorText || `嘉立创 EDA CLI 调用失败，代码 ${code ?? '未知'}。`), undefined, envelope.durationMs, errorCode === 'BRIDGE_NOT_READY')
         return
       }
-      finish(undefined, envelope.value as T)
+      finish(undefined, envelope.value as T, envelope.durationMs)
     })
 
     if (source === undefined) child.stdin.end()
@@ -105,16 +119,17 @@ function runCli<T>(cliPath: string, args: string[], source?: string, timeoutMs =
   })
 }
 
-async function invokeInSession<T>(cliPath: string, session: EasyedaSession, code: string, timeoutMs = invocationTimeoutMs): Promise<T> {
+async function invokeInSession<T>(cliPath: string, session: EasyedaSession, code: string, timeoutMs = invocationTimeoutMs,
+  phase: CliPhase = 'invoke'): Promise<T> {
   return await runCli<T>(cliPath, [
     'invoke', '--session', session.sessionId, '--code-file', '-', '--timeout', String(timeoutMs),
-  ], code, timeoutMs)
+  ], code, timeoutMs, phase)
 }
 
 async function readSessionContexts(cliPath: string, sessions: EasyedaSession[], requireAllReadable = false) {
   const results = await Promise.all(sessions.map(async session => {
     try {
-      const context = await invokeInSession<Pick<SessionContext, 'projectUuid' | 'documentId'> | null>(cliPath, session, sessionContextScript)
+      const context = await invokeInSession<Pick<SessionContext, 'projectUuid' | 'documentId'> | null>(cliPath, session, sessionContextScript, undefined, 'session_probe')
       return context ? { session, ...context } : null
     } catch {
       if (requireAllReadable) throw new Error('有嘉立创 EDA 会话无法核对工程身份，不能确认目标图页只有一个编辑会话。')
@@ -130,7 +145,7 @@ function describeSessions(contexts: SessionContext[]) {
 
 type CliTarget = { projectUuid?: string; sheetId?: string; documentId?: string }
 export type EasyedaSessionChoice = { sessionId: string; label: string; projectUuid: string; documentId: string | null }
-type InvokeOptions = { verifiesProject?: boolean; uniqueProjectSession?: boolean; onCommand?: () => void; timeoutMs?: number; onSessionSelection?: (choices: EasyedaSessionChoice[]) => Promise<string | undefined>; beforeInvoke?: (sessionId: string) => void; sessionId?: string }
+type InvokeOptions = { verifiesProject?: boolean; uniqueProjectSession?: boolean; onCommand?: () => void; timeoutMs?: number; onSessionSelection?: (choices: EasyedaSessionChoice[]) => Promise<string | undefined>; beforeInvoke?: (sessionId: string) => void; sessionId?: string; phase?: 'render' }
 type EasyedaTaskContext = { offline: boolean; projectUuid?: string; onSessionSelection?: InvokeOptions['onSessionSelection'] }
 const easyedaTaskContext = new AsyncLocalStorage<EasyedaTaskContext>()
 const sdkSessionStorage = new AsyncLocalStorage<{ cliPath: string; session: EasyedaSession; projectUuid: string }>()
@@ -206,7 +221,7 @@ export async function invokeEasyedaCli<T>(code: string, target?: CliTarget, opti
     if (options?.sessionId && options.sessionId !== binding.session.sessionId) throw new Error('原嘉立创 EDA 会话不可用。')
     options?.onCommand?.()
     options?.beforeInvoke?.(binding.session.sessionId)
-    return invokeInSession<T>(binding.cliPath, binding.session, code, options?.timeoutMs)
+    return invokeInSession<T>(binding.cliPath, binding.session, code, options?.timeoutMs, options?.phase)
   }
   const cliPath = findCliPath()
   if (!cliPath) throw new Error('找不到嘉立创 EDA 官方 CLI。请安装 V4.1.70 或更新版本，或设置 BOARDX_JLCEDA_CLI。')
@@ -221,7 +236,59 @@ export async function invokeEasyedaCli<T>(code: string, target?: CliTarget, opti
   options?.onCommand?.()
   const source = implicitProject ? `if ((await eda.dmt_Project.getCurrentProjectInfo())?.uuid !== ${JSON.stringify(implicitProject)}) throw Error('当前 EDA 工程与聊天绑定不一致。');\n${code}` : code
   options?.beforeInvoke?.(session.sessionId)
-  return await invokeInSession<T>(cliPath, session, source, options?.timeoutMs)
+  return await invokeInSession<T>(cliPath, session, source, options?.timeoutMs, options?.phase)
+}
+
+export async function validateEasyedaSourceFile(path: string) {
+  const executable = findCliPath(true)
+  if (!executable) throw new Error('找不到嘉立创 EDA 官方 CLI，未运行原生格式校验。')
+  const result = await runCli<{ ok: boolean; summary: unknown; problems: unknown[] }>(executable,
+    ['format', 'validate', '--file', path, '--max-problems', '12'])
+  if (typeof result?.ok !== 'boolean') throw new Error('嘉立创 CLI 没有返回格式校验结论。')
+  return { status: result.ok ? 'format_valid' as const : 'format_invalid' as const, summary: result.summary, problems: result.problems }
+}
+
+export function assertEasyedaLibraryCopyAvailable() {
+  if (!findCliPath()) throw new Error('找不到嘉立创 EDA 官方 CLI，不能创建半离线库副本。')
+}
+
+/** Own a half-offline session opened on a newly created Boardx staging library. */
+export async function withEasyedaLibraryCopy<T>(path: string, run: (session: {
+  id: string; invoke: <R>(code: string, timeout?: number) => Promise<R>
+}) => Promise<T>) {
+  const cliPath = findCliPath()
+  if (!cliPath || !/^Boardx-Library-[a-f0-9]{16}\.elib$/.test(basename(path)) || await realpath(path) !== path) {
+    throw new Error('半离线库副本路径或 CLI 不可用。')
+  }
+  const sessions = () => runCli<EasyedaSession[]>(cliPath, ['session', 'list'])
+  const before = await sessions()
+  if (before.some(s => s.status === 'alive' && s.path && resolve(s.path) === path)) throw new Error('库副本已由其他会话打开。')
+  const openLibrary = async (): Promise<EasyedaSession> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await runCli<EasyedaSession>(cliPath, ['open', '--path', path, '--mode', 'half_offline', '--headless'])
+      } catch (error) {
+        if (!(error instanceof EasyedaBridgeNotReady) || attempt === 2 ||
+            (await sessions()).some(s => s.status === 'alive' && s.path && resolve(s.path) === path)) throw error
+      }
+    }
+  }
+  const opened = await openLibrary()
+  if (!opened?.sessionId || before.some(s => s.sessionId === opened.sessionId)) throw new Error('CLI 未返回新库会话。')
+  const owned = (s: EasyedaSession) => s.origin === 'cli' && s.headless === true && s.mode === 'HALF_OFFLINE' &&
+    Boolean(s.path && resolve(s.path) === path)
+  try {
+    const session = (await sessions()).find(s => s.sessionId === opened.sessionId && s.status === 'alive')
+    if (!session || !owned(session)) throw new Error('无法证明 CLI 会话绑定到半离线库副本。')
+    return await run({ id: session.sessionId, invoke: (code, timeout) => invokeInSession(cliPath, session, code, timeout) })
+  } finally {
+    const active = (await sessions()).find(s => s.sessionId === opened.sessionId && s.status === 'alive')
+    if (active) {
+      if (!owned(active)) throw new Error('库会话归属变化，未关闭未知会话。')
+      const closed = await runCli<{ status: string }>(cliPath, ['session', 'close', '--session', active.sessionId, '--destroy'])
+      if (closed?.status !== 'closed') throw new Error('未确认库副本会话已关闭。')
+    }
+  }
 }
 
 export async function withEasyedaSdkProject<T>(target: { projectUuid: string; sheetId: string }, run: (binding: {
@@ -240,7 +307,7 @@ if (sheet?.uuid !== ${JSON.stringify(target.sheetId)}) throw Error('目标图页
 const schematic = await eda.dmt_Schematic.getSchematicInfo(sheet.parentSchematicUuid);
 if (schematic?.uuid !== sheet.parentSchematicUuid || !schematic.name) throw Error('目标原理图不可用。');
 return { names: [project.friendlyName, project.name].filter(Boolean), roots: await eda.sys_FileSystem.getProjectsPaths(),
-  sheet: {uuid:sheet.uuid,name:sheet.name,parentSchematicUuid:sheet.parentSchematicUuid}, schematicName: schematic.name };`)
+  sheet: {uuid:sheet.uuid,name:sheet.name,parentSchematicUuid:sheet.parentSchematicUuid}, schematicName: schematic.name };`, undefined, 'project_binding')
 
   const projectPath = await resolveFolderManifest(target.projectUuid, session, project)
   return sdkSessionStorage.run({ cliPath, session, projectUuid: target.projectUuid }, () => run({

@@ -3,6 +3,9 @@
 // Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
 
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { createCanvas, loadImage } from '@napi-rs/canvas'
 import { decode } from '@toon-format/toon'
@@ -15,6 +18,7 @@ import { placementIsSettled, placementSettlingScript, placementState } from './s
 import { compareJlcSchematicMembership, parseProtel2, verifyExactSchematicNetworks } from './schematic-netlist.js'
 import { addedSchematicPrimitives, compareSavedSheetToCanvas, savedPageBodyRevision } from './schematic-source-diff.js'
 import { createSheetReviews } from './schematic-review-group.js'
+import { TraceRun, type TraceEvent } from './sch-dev/capture.js'
 import { buildQueryGraph } from './schematic-query-graph.js'
 import { createGraphQuery, graphToolResult } from './schematic-query.js'
 import type { GraphRequest, Selector } from './schematic-query-schema.js'
@@ -26,6 +30,198 @@ test('EDA offline chat blocks CLI access before resolving a session', async () =
     await assert.rejects(() => invokeEasyedaCli('throw Error("unexpected invocation")'), /EDA 离线模式/)
     await assert.rejects(() => withEasyedaSdkProject({ projectUuid: 'p', sheetId: 's' }, async () => assert.fail('unexpected SDK invocation')), /EDA 离线模式/)
   })
+})
+
+test('get_target resolves an active or explicit page without querying canvas or switching tabs', async () => {
+  const tool = createSchematicTool()
+  assert.ok(Value.Check(tool.parameters, { action: 'get_target' }))
+  const pages = [{ uuid: 'p1', name: 'P1', parentSchematicUuid: 's1' }, { uuid: 'p2', name: 'P1', parentSchematicUuid: 's2' }]
+  let active = 'p1'
+  let directoryReads = 0
+  // The native script has no canvas APIs available: a geometry, netlist or tab action would fail.
+  const eda = {
+    dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: 'project', friendlyName: 'Fixture' }) },
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: active }) },
+    dmt_Schematic: {
+      getSchematicPageInfo: async (id: string) => pages.find(page => page.uuid === id),
+      getAllSchematicPagesInfo: async () => { directoryReads++; return pages },
+    },
+  }
+  const run = (target = {}) => new Function('eda', `return (async () => { ${getOperationScript('resolve-page', target)} })()`)(eda)
+  assert.deepEqual(await run(), { target: { projectUuid: 'project', sheetId: 'p1' }, targetSource: 'active-schematic-page',
+    projectName: 'Fixture', sheetName: 'P1', schematicUuid: 's1', selectionRequired: false })
+  assert.equal((await run({ projectUuid: 'project', sheetId: 'p2' })).targetSource, 'explicit-page')
+  await assert.rejects(run({ projectUuid: 'other', sheetId: 'p2' }), /目标工程不一致/)
+  await assert.rejects(run({ projectUuid: 'project', sheetId: 'missing' }), /目标原理图页不存在/)
+  assert.equal(directoryReads, 0)
+  active = 'pcb'
+  const ambiguous = await run()
+  assert.equal(ambiguous.selectionRequired, true)
+  assert.equal(ambiguous.target, null)
+  assert.deepEqual(ambiguous.pages.map((page: { schematicUuid: string }) => page.schematicUuid), ['s1', 's2'])
+  pages.pop()
+  assert.equal((await run()).targetSource, 'single-page-fallback')
+})
+
+test('combined context matches explicit readback, without guessing or switching across drafts', async () => {
+  const pages = [{ uuid: 'p1', name: 'P1', parentSchematicUuid: 's1' }, { uuid: 'p2', name: 'P1', parentSchematicUuid: 's2' }]
+  let active = 'p1'
+  let projectUuid = 'project'
+  let draft = false
+  let canvasReads = 0
+  let changedProject = false
+  const activations: string[] = []
+  const eda = {
+    dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: projectUuid, friendlyName: 'Fixture' }) },
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: active, tabId: active, parentProjectUuid: projectUuid }) },
+    dmt_Schematic: {
+      getSchematicPageInfo: async (id: string) => pages.find(page => page.uuid === id),
+      getAllSchematicPagesInfo: async () => pages,
+    },
+    dmt_EditorControl: {
+      getSplitScreenTree: async () => ({ tabs: [{ tabId: active, isUnSaved: draft }] }),
+      openDocument: async (id: string) => id,
+      activateDocument: async (id: string) => { activations.push(id); active = id; return true },
+    },
+    sch_PrimitiveWire: { getAll: async () => {
+      canvasReads++
+      if (changedProject) projectUuid = 'a-different-copy-with-the-same-page-uuid'
+      return []
+    } },
+  }
+  const run = (options = {}) => new Function('eda', `return (async () => {
+    ${getOperationScript('context', { fields: ['wires'], includeCanvasState: true, ...options })}
+  })()`)(eda)
+  assert.deepEqual(await run(), await run({ projectUuid, sheetId: 'p1' }))
+  assert.equal(canvasReads, 2)
+  assert.deepEqual(activations, [])
+  active = 'pcb'
+  assert.equal((await run()).selectionRequired, true)
+  assert.equal(canvasReads, 2)
+  pages.pop()
+  await assert.rejects(run({ activeOnly: true }), /未打开其他图页/)
+  draft = true
+  await assert.rejects(run(), /未保存草稿/)
+  assert.deepEqual(activations, [])
+  draft = false
+  assert.equal((await run()).sheetId, 'p1')
+  assert.deepEqual(activations, ['p1', 'pcb'])
+  active = 'p1'
+  changedProject = true
+  await assert.rejects(run({ includeCanvasState: false }), /读取期间工程发生变化/)
+})
+
+test('combined context and batched device searches minimize CLI discovery and record only timing metadata', async t => {
+  const childProcess = createRequire(import.meta.url)('node:child_process')
+  const configured = process.env.BOARDX_JLCEDA_CLI
+  process.env.BOARDX_JLCEDA_CLI = process.execPath
+  const sessionId = 'fixture-session'
+  const page = { uuid: 'sheet', name: 'P1', parentSchematicUuid: 'schematic' }
+  let currentProject = 'project'
+  let bridgeReady = true
+  const searchCalls: Array<[string, number]> = []
+  const eda = {
+    dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: currentProject, friendlyName: 'Fixture' }) },
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: page.uuid }) },
+    dmt_Schematic: { getSchematicPageInfo: async () => page },
+    dmt_EditorControl: { getSplitScreenTree: async () => ({ tabs: [{ tabId: 'sheet@project', isUnSaved: false }] }) },
+    sys_FileManager: { getDocumentSource: async () => '{"type":"DOCHEAD"}||{"docType":"SCH_PAGE","uuid":"sheet"}|\n' +
+      '{"type":"ATTR","id":"a1"}||{"key":"Page Name","value":"P1"}|\n' },
+    sch_PrimitiveAttribute: { getAll: async () => [] },
+    sch_PrimitiveComponent: { getAll: async () => [] },
+    sch_PrimitiveWire: { getAll: async () => [] },
+    lib_Device: { search: async (query: string, _library: unknown, _category: unknown, _classification: unknown, limit: number) => {
+      searchCalls.push([query, limit])
+      if (query === 'unavailable') throw new Error('fixture search error')
+      if (query === 'switch-project') currentProject = 'a different project'
+      return [{ uuid: query, libraryUuid: 'lib', name: query }]
+    } },
+  }
+  const spawn = t.mock.method(childProcess, 'spawn', (_executable: string, args: string[]) => {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() })
+    let source = ''
+    child.stdin.setEncoding('utf8').on('data', chunk => { source += chunk })
+    child.stdin.once('end', async () => {
+      try {
+        if (!bridgeReady && args[0] === 'invoke') {
+          child.stdout.end(JSON.stringify({ ok: false, durationMs: 17,
+            error: { code: 'BRIDGE_NOT_READY', message: 'fixture native renderer unavailable' } }))
+          child.emit('close', 1)
+          return
+        }
+        const value = args[0] === 'session' ? [{ sessionId, status: 'alive' }]
+          : await new Function('eda', `return (async () => { ${source} })()`)(eda)
+        child.stdout.end(JSON.stringify({ ok: true, value, durationMs: 5 }))
+        child.emit('close', 0)
+      } catch (error) {
+        child.stderr.end(String(error))
+        child.emit('close', 1)
+      }
+    })
+    return child
+  })
+  syncBuiltinESMExports()
+  try {
+    const tool = createSchematicTool()
+    const call = (input: Parameters<typeof tool.execute>[1]) => tool.execute('fixture', input, undefined, undefined, undefined as never)
+    const events: TraceEvent[] = []
+    const trace = new TraceRun('fixture', false, event => { events.push(event); return true })
+    await trace.within(() => withEasyedaTaskContext({ offline: false, projectUuid: 'project' }, async () => {
+      const combined = await call({ action: 'get_context' })
+      assert.ok(!combined.isError, JSON.stringify(combined.details))
+      assert.equal((combined.details as { canvasState: string }).canvasState, 'clean')
+      assert.match((combined.details as { canvasRevision: string }).canvasRevision, /^[a-f0-9]{64}$/)
+      assert.equal(spawn.mock.callCount(), 2)
+      assert.equal(events.filter(event => event.kind === 'eda.queue').length, 1)
+      const timings = events.filter(event => event.kind === 'eda.cli')
+      assert.deepEqual(timings.map(({ meta }) => [meta.phase, meta.state]), [
+        ['session_list', 'started'], ['session_list', 'finished'], ['invoke', 'started'], ['invoke', 'finished'],
+      ])
+      for (const timing of timings) {
+        assert.equal(timing.body, undefined)
+        assert.doesNotMatch(JSON.stringify(timing.meta), /fixture-session|getDocumentSource|capabilities|projectUuid/)
+        if (timing.meta.state === 'finished') assert.equal(timing.meta.cliDurationMs, 5)
+      }
+      const target = (await call({ action: 'get_target' })).details as { target: { projectUuid: string; sheetId: string } }
+      const separate = await call({ action: 'get_context', target: target.target })
+      assert.equal(spawn.mock.callCount(), 6)
+      assert.deepEqual(combined, separate)
+
+      const deviceSearch = { action: 'search_devices' as const, queries: ['  resistor  ', 'unavailable', 'capacitor'], limit: 2 }
+      assert.ok(Value.Check(tool.parameters, deviceSearch))
+      const batched = await call(deviceSearch)
+      assert.equal(spawn.mock.callCount(), 8)
+      assert.deepEqual(searchCalls, [['resistor', 2], ['unavailable', 2], ['capacitor', 2]])
+      assert.deepEqual(batched.details, [
+        { query: 'resistor', devices: [{ uuid: 'resistor', libraryUuid: 'lib', name: 'resistor' }] },
+        { query: 'unavailable', error: 'fixture search error' },
+        { query: 'capacitor', devices: [{ uuid: 'capacitor', libraryUuid: 'lib', name: 'capacitor' }] },
+      ])
+      const single = await call({ action: 'search_devices', query: 'resistor', limit: 2 })
+      assert.deepEqual(single.details, (batched.details as Array<{ devices: unknown }>)[0].devices)
+      assert.equal((await call({ ...deviceSearch, query: 'both' })).isError, true)
+      assert.equal((await call({ ...deviceSearch, queries: ['  '] })).isError, true)
+      assert.equal(spawn.mock.callCount(), 10)
+      const switched = await call({ ...deviceSearch, queries: ['switch-project', 'should-not-run'] })
+      assert.equal(switched.isError, true)
+      assert.match(JSON.stringify(switched.details), /与目标工程不一致/)
+      assert.deepEqual(searchCalls.at(-1), ['switch-project', 2])
+
+      bridgeReady = false
+      await assert.rejects(invokeEasyedaCli('return true;', target.target, { verifiesProject: true, phase: 'render' }), /native renderer unavailable/)
+      const nativeTiming = events.filter(event => event.kind === 'eda.cli' && event.meta.state === 'finished').at(-1)
+      assert.equal(nativeTiming?.meta.phase, 'render')
+      assert.equal(nativeTiming?.meta.outcome, 'error')
+      assert.equal(nativeTiming?.meta.reason, 'bridge_not_ready')
+      assert.equal(nativeTiming?.meta.cliDurationMs, 17)
+      assert.doesNotMatch(JSON.stringify(nativeTiming), /fixture native renderer unavailable/)
+    }))
+  } finally {
+    spawn.mock.restore()
+    syncBuiltinESMExports()
+    if (configured === undefined) delete process.env.BOARDX_JLCEDA_CLI
+    else process.env.BOARDX_JLCEDA_CLI = configured
+  }
 })
 
 test('schematic recovery source crosses the native CLI as lossless ASCII', async () => {

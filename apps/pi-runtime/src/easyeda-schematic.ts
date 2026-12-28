@@ -8,13 +8,14 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { schematicReviewEnabled, schematicWritesEnabled } from '../../../shared/schematic-review.js'
 import { invokeEasyedaCli, withEasyedaSdkProject } from './easyeda-cli.js'
 import { createSchematicImageResult, schematicImageScript, type ExportedSheet } from './easyeda-schematic-image.js'
+import { traceActive, traceObservation } from './sch-dev/capture.js'
 import { compareJlcSchematicMembership, parseProtel2, pinKey, verifyExactSchematicNetworks, type ExactNetwork } from './schematic-netlist.js'
 import { readMarkersScript } from './schematic-markers.js'
 import { querySourceScript, type QuerySource, type SourcePlan } from './schematic-query-source.js'
 import { graphRequestSchema } from './schematic-query-schema.js'
 import { createGraphQuery, graphToolResult, normalizeQueryGraphToolInput } from './schematic-query.js'
 import { edaDocumentTabStateScript } from './easyeda-document-state.js'
-import { readBoundSavedSheet, readSavedSchematicGeometry } from './schematic-saved-source.js'
+import { readBoundSavedSheet, readSavedSchematicGeometry, type SavedSheetLocation } from './schematic-saved-source.js'
 import { compareSavedSheetToCanvas, savedPageBodyRevision } from './schematic-source-diff.js'
 import { assertNoBackgroundWritePending, undoBackgroundSchematic, verifyBackgroundSchematic } from './schematic-background.js'
 import type { DrawingMode, SheetAction, SheetMark, SheetReceipt } from '../../../shared/schematic-history.js'
@@ -150,10 +151,12 @@ const managedOperationSchema = Type.Object({
 
 const readActions = [
   Type.Literal('query_graph'), Type.Literal('read_image'), Type.Literal('get_context'),
+  Type.Literal('get_target', { description: 'Resolve project and sheet IDs without reading geometry or netlists, changing tabs, or settling an earlier write.' }),
   Type.Literal('list_objects'), Type.Literal('get_simulation_netlist'), Type.Literal('get_connectivity'),
   Type.Literal('search_devices'), Type.Literal('compare_saved'), Type.Literal('get_saved_revision'),
 ] as const
 const reviewActions = [Type.Literal('preview_edits'), Type.Literal('preview_management'), Type.Literal('list_reviews')]
+const maxDeviceQueries = 6
 
 const readProperties = {
   graph: Type.Optional(graphRequestSchema),
@@ -173,6 +176,8 @@ const readProperties = {
     }) }),
   ], { description: 'Optional detail region for read_image. Rectangle coordinates are fractions of the overview, measured from its top-left corner.' })),
   query: Type.Optional(Type.String()),
+  queries: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 120 }), { minItems: 1, maxItems: maxDeviceQueries,
+    description: 'For search_devices only: search several terms in one call instead of query. limit applies to each term.' })),
   pins: Type.Optional(Type.Array(Type.Object({ designator: Type.String(), pinNumber: Type.String() }), { maxItems: 100 })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })),
   target: Type.Optional(Type.Object({ projectUuid: Type.String(), sheetId: Type.String() }, {
@@ -249,7 +254,11 @@ function asJsonLiteral(value: unknown) {
 }
 
 function queueEasyeda<T>(run: () => Promise<T>): Promise<T> {
-  const current = bridgeQueue.then(run)
+  const queued = traceActive() ? performance.now() : undefined
+  const current = bridgeQueue.then(() => {
+    if (queued !== undefined) traceObservation('eda.queue', { durationMs: Math.round(performance.now() - queued) })
+    return run()
+  })
   bridgeQueue = current.then(() => undefined, () => undefined)
   return current
 }
@@ -316,25 +325,41 @@ async function runEasyedaCode<T>(code: string, params: unknown): Promise<T> {
   return await invokeEasyedaCli<T>(code, target)
 }
 
-export function getOperationScript(action: string, input: unknown) {
-  const encodedInput = asJsonLiteral(input)
-  if (action === 'resolve-page') {
-    return `const project = await eda.dmt_Project.getCurrentProjectInfo();
-if (!project?.uuid) throw Error('嘉立创 EDA 当前没有打开工程。');
-const currentDocument = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+const resolveSchematicPageScript = `async (project, currentDocument, requested) => {
+const describePage = (page, targetSource) => ({
+  target:{projectUuid:project.uuid,sheetId:page.uuid}, targetSource, selectionRequired:false,
+  projectName:project.friendlyName||project.name||'', sheetName:page.name, schematicUuid:page.parentSchematicUuid,
+});
+if (requested.projectUuid) {
+  if (project.uuid !== requested.projectUuid) throw Error('当前嘉立创 EDA 工程与目标工程不一致。');
+  const page = await eda.dmt_Schematic.getSchematicPageInfo(requested.sheetId);
+  if (page?.uuid !== requested.sheetId) throw Error('目标原理图页不存在。');
+  return describePage(page, 'explicit-page');
+}
 let currentPage;
 if (currentDocument?.uuid && (!currentDocument.parentProjectUuid || currentDocument.parentProjectUuid === project.uuid)) {
   try { currentPage = await eda.dmt_Schematic.getSchematicPageInfo(currentDocument.uuid); } catch {}
 }
 if (currentPage && currentPage.uuid === currentDocument?.uuid) {
-  return {target:{projectUuid:project.uuid,sheetId:currentPage.uuid},targetSource:'active-schematic-page',selectionRequired:false};
+  return describePage(currentPage, 'active-schematic-page');
 }
-const pages = (await eda.dmt_Schematic.getAllSchematicPagesInfo()).map(page => ({
+const allPages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+if (allPages.length === 1) return describePage(allPages[0], 'single-page-fallback');
+const pages = allPages.map(page => ({
   projectUuid:project.uuid, schematicUuid:page.parentSchematicUuid, sheetId:page.uuid, sheetName:page.name,
 }));
-const target = pages.length === 1 ? {projectUuid:project.uuid,sheetId:pages[0].sheetId} : null;
-return {project:{uuid:project.uuid,friendlyName:project.friendlyName,name:project.name},currentDocument,pages,target,
-  targetSource:target ? 'single-page-fallback' : null,selectionRequired:pages.length > 1};`
+return {project:{uuid:project.uuid,friendlyName:project.friendlyName,name:project.name},currentDocument,pages,target:null,
+  targetSource:null,selectionRequired:pages.length > 1};
+}`
+
+export function getOperationScript(action: string, input: unknown) {
+  const encodedInput = asJsonLiteral(input)
+  if (action === 'resolve-page') {
+    return `const requested = JSON.parse(${encodedInput});
+const project = await eda.dmt_Project.getCurrentProjectInfo();
+if (!project?.uuid) throw Error('嘉立创 EDA 当前没有打开工程。');
+const currentDocument = requested.projectUuid ? undefined : await eda.dmt_SelectControl.getCurrentDocumentInfo();
+return (${resolveSchematicPageScript})(project, currentDocument, requested);`
   }
   if (action === 'list-objects') {
     return `const input=JSON.parse(${encodedInput});const context=await (async()=>{const project=await eda.dmt_Project.getCurrentProjectInfo();if(!project?.uuid)throw new Error("嘉立创 EDA 当前没有打开工程。");if(input.target?.projectUuid&&input.target.projectUuid!==project.uuid)throw new Error("当前嘉立创 EDA 工程与目标工程不一致。");const [boards,schematics,pages,pcbs]=await Promise.all([eda.dmt_Board.getAllBoardsInfo(),eda.dmt_Schematic.getAllSchematicsInfo(),eda.dmt_Schematic.getAllSchematicPagesInfo(),eda.dmt_Pcb.getAllPcbsInfo()]);const libraries=await eda.lib_LibrariesList.getAllLibrariesList();return {project,boards,schematics,pages,pcbs,libraries}})();const libraryUuids=[...new Set([await eda.lib_LibrariesList.getProjectLibraryUuid(),await eda.lib_LibrariesList.getPersonalLibraryUuid(),await eda.lib_LibrariesList.getSystemLibraryUuid(),await eda.lib_LibrariesList.getFavoriteLibraryUuid()].filter(Boolean))];const libraryResults=[];for(const libraryUuid of libraryUuids){const [devices,symbols,footprints]=await Promise.all([eda.lib_Device.search(input.query||"",libraryUuid,undefined,undefined,input.limit,1).catch(()=>[]),eda.lib_Symbol.search(input.query||"",libraryUuid,undefined,undefined,input.limit,1).catch(()=>[]),eda.lib_Footprint.search(input.query||"",libraryUuid,undefined,input.limit,1).catch(()=>[])]);libraryResults.push({libraryUuid,devices:(devices||[]).map(item=>({id:item.uuid,libraryUuid:item.libraryUuid,name:item.name,symbolUuid:item.symbolUuid,footprintUuid:item.footprintUuid})),symbols:(symbols||[]).map(item=>({id:item.uuid,libraryUuid:item.libraryUuid,name:item.name})),footprints:(footprints||[]).map(item=>({id:item.uuid,libraryUuid:item.libraryUuid,name:item.name}))})}return {...context,libraryResults}`
@@ -383,11 +408,15 @@ try {
     return `${edaDocumentTabStateScript}
 const input=JSON.parse(${encodedInput});
 const project=await eda.dmt_Project.getCurrentProjectInfo();
-if(project?.uuid!==input.projectUuid)throw Error('当前嘉立创 EDA 工程与目标工程不一致。');
-const page=await eda.dmt_Schematic.getSchematicPageInfo(input.sheetId);
-if(page?.uuid!==input.sheetId)throw Error('目标原理图页不存在。');
+if(!project?.uuid)throw Error('嘉立创 EDA 当前没有打开工程。');
 const current=()=>eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(input.projectUuid && project.uuid!==input.projectUuid)throw Error('当前嘉立创 EDA 工程与目标工程不一致。');
+const explicitPage=input.sheetId ? await eda.dmt_Schematic.getSchematicPageInfo(input.sheetId) : undefined;
+if(input.sheetId && explicitPage?.uuid!==input.sheetId)throw Error('目标原理图页不存在。');
 const original=await current();
+const resolved=explicitPage ? undefined : await (${resolveSchematicPageScript})(project, original, {});
+if(resolved && !resolved.target)return {selectionRequired:resolved.selectionRequired,context:resolved};
+const page=explicitPage ?? {uuid:resolved.target.sheetId,name:resolved.sheetName};
 const switched=original?.uuid!==page.uuid;
 if(switched&&input.activeOnly)throw Error('活动图页已切换，未打开其他图页。');
 if(switched)await assertEdaMaySwitchTabs();
@@ -445,18 +474,42 @@ try {
     const stable=${stableBody.toString()};
     if(!latest||stable(latest.slice(latest.indexOf('|\\n')))!==stable(source.slice(source.indexOf('|\\n'))))throw Error('读取期间原理图内容发生变化。');
   }
-  if (input.includeCanvasState && typeof eda.dmt_EditorControl.getSplitScreenTree === 'function') {
-    canvasState=(await edaDocumentTabState({projectUuid:input.projectUuid,documentId:input.sheetId})).state;
+  if (input.includeCanvasState && typeof eda.dmt_EditorControl?.getSplitScreenTree === 'function') {
+    canvasState=(await edaDocumentTabState({projectUuid:project.uuid,documentId:page.uuid})).state;
   }
   if((await current())?.uuid!==page.uuid)throw Error('读取期间活动图页发生变化，请重试。');
+  if((await eda.dmt_Project.getCurrentProjectInfo())?.uuid!==project.uuid)throw Error('读取期间工程发生变化，请重试。');
 } finally {
-  if(switched&&original?.tabId&&(await current())?.uuid===page.uuid&&(!await eda.dmt_EditorControl.activateDocument(original.tabId)||(await current())?.uuid!==original.uuid))throw Error('无法恢复查询前的活动文档。');
+  if(switched&&original?.tabId&&(await eda.dmt_Project.getCurrentProjectInfo())?.uuid===project.uuid&&
+    (await current())?.uuid===page.uuid&&(!await eda.dmt_EditorControl.activateDocument(original.tabId)||(await current())?.uuid!==original.uuid))throw Error('无法恢复查询前的活动文档。');
 }
 const encodedSource=typeof source==='string'?(${asciiJson.toString()})(source):undefined;
 return {projectUuid:project.uuid,projectName:project.friendlyName||project.name||'',sheetId:page.uuid,sheetName:page.name,coordinateUnit:'10mil',gridSpacing:null,components,wires,obstacles,netlist,encodedSource,canvasState}`
   }
   if (action === 'search') {
-    return `const input=JSON.parse(${encodedInput});const items=await eda.lib_Device.search(input.query,undefined,undefined,undefined,input.limit,1);return (items||[]).map(item=>({uuid:item.uuid,libraryUuid:item.libraryUuid,name:item.name,symbolName:item.symbolName,symbolUuid:item.symbolUuid,footprintName:item.footprintName,footprintUuid:item.footprintUuid,manufacturer:item.manufacturer,manufacturerId:item.manufacturerId,supplier:item.supplier,supplierId:item.supplierId,description:item.description}))`
+    return `const input=JSON.parse(${encodedInput});
+const currentProject = async () => (await eda.dmt_Project.getCurrentProjectInfo())?.uuid;
+const projectUuid = input.projectUuid ?? await currentProject();
+async function assertProject() {
+  if (await currentProject() !== projectUuid) throw Error('当前嘉立创 EDA 工程与目标工程不一致。');
+}
+async function search(query) {
+  const items=await eda.lib_Device.search(query,undefined,undefined,undefined,input.limit,1);
+  return (items||[]).map(item=>({uuid:item.uuid,libraryUuid:item.libraryUuid,name:item.name,symbolName:item.symbolName,symbolUuid:item.symbolUuid,footprintName:item.footprintName,footprintUuid:item.footprintUuid,manufacturer:item.manufacturer,manufacturerId:item.manufacturerId,supplier:item.supplier,supplierId:item.supplierId,description:item.description}));
+}
+await assertProject();
+if (!input.queries) {
+  const devices = await search(input.query);
+  await assertProject();
+  return devices;
+}
+const results=[];
+for (const query of input.queries) {
+  try { results.push({query,devices:await search(query)}); }
+  catch (error) { results.push({query,error:error instanceof Error ? error.message : String(error)}); }
+  await assertProject();
+}
+return results;`
   }
   throw new Error('未知的嘉立创 EDA 操作。')
 }
@@ -509,22 +562,40 @@ function getSnapshotHash(snapshot: Omit<Snapshot, 'hash'>) {
   })).digest('hex')
 }
 
-async function readSnapshot(target: Target, fields?: Array<'components' | 'wires' | 'obstacles' | 'netlist'>, capture = false, activeOnly = false,
-  includeCanvasState = false): Promise<Snapshot & { source?: string; canvasState?: CanvasReadState; canvasRevision?: string }> {
-  const raw = await queueEasyeda(() => invokeEasyedaCli<{
-    projectUuid: string
-    projectName: string
-    sheetId: string
-    sheetName: string
-    coordinateUnit: string
+type SnapshotFields = Array<'components' | 'wires' | 'obstacles' | 'netlist'>
+type ReadSnapshot = Snapshot & { source?: string; canvasState?: CanvasReadState; canvasRevision?: string }
+type SnapshotSelection = { selectionRequired: boolean; context: unknown }
+
+async function readSnapshot(target: Target, fields?: SnapshotFields, capture?: boolean, activeOnly?: boolean,
+  includeCanvasState?: boolean, signal?: AbortSignal): Promise<ReadSnapshot>
+async function readSnapshot(target: Target | undefined, fields?: SnapshotFields, capture?: boolean, activeOnly?: boolean,
+  includeCanvasState?: boolean, signal?: AbortSignal): Promise<ReadSnapshot | SnapshotSelection>
+async function readSnapshot(target: Target | undefined, fields?: SnapshotFields, capture = false, activeOnly = false,
+  includeCanvasState = false, signal?: AbortSignal): Promise<ReadSnapshot | SnapshotSelection> {
+  const script = getOperationScript('context', { ...target, fields, capture, activeOnly, includeCanvasState })
+  const raw = await queueEasyeda(() => {
+    signal?.throwIfAborted()
+    return invokeEasyedaCli<SnapshotSelection | {
+      projectUuid: string
+      projectName: string
+      sheetId: string
+      sheetName: string
+      coordinateUnit: string
       gridSpacing: number | null
       components: Array<Omit<Component, 'mirror' | 'labels'> & { mirror?: boolean; labels?: Component['labels'] }>
-    wires: Array<Omit<Wire, 'line' | 'paths' | 'bounds'> & { line: number[] | number[][] }>
-    obstacles: PrimitiveObstacle[]
-    netlist: string
-    encodedSource?: string
-    canvasState?: CanvasReadState
-  }>(getOperationScript('context', { ...target, fields, capture, activeOnly, includeCanvasState }), target, { verifiesProject: true }))
+      wires: Array<Omit<Wire, 'line' | 'paths' | 'bounds'> & { line: number[] | number[][] }>
+      obstacles: PrimitiveObstacle[]
+      netlist: string
+      encodedSource?: string
+      canvasState?: CanvasReadState
+    }>(script, target, { verifiesProject: true })
+  })
+  signal?.throwIfAborted()
+  if ('selectionRequired' in raw) {
+    if (target) throw new Error('原理图回读未确认目标图页。')
+    return raw
+  }
+  if (target && (raw.projectUuid !== target.projectUuid || raw.sheetId !== target.sheetId)) throw new Error('原理图回读与目标图页不一致。')
   const components = raw.components.map(component => ({ ...component, mirror: component.mirror ?? false, labels: (component.labels ?? []).sort((a, b) => a.id.localeCompare(b.id)), pins: [...component.pins].sort((a, b) => a.number.localeCompare(b.number)) })).sort((a, b) => a.id.localeCompare(b.id))
   const wires = raw.wires.map(wire => {
     const paths = wirePaths(wire.line)
@@ -535,7 +606,7 @@ async function readSnapshot(target: Target, fields?: Array<'components' | 'wires
   const { encodedSource, ...context } = raw
   const source = encodedSource === undefined ? undefined : JSON.parse(encodedSource) as string
   const snapshotWithoutHash = { ...context, components, wires, obstacles }
-  const canvasRevision = includeCanvasState && source ? createHash('sha256').update(stableBody(documentBody(source, target))).digest('hex') : undefined
+  const canvasRevision = includeCanvasState && source ? createHash('sha256').update(stableBody(documentBody(source, raw))).digest('hex') : undefined
   return { ...snapshotWithoutHash, ...(capture && { source }), ...(canvasRevision && { canvasRevision }), hash: getSnapshotHash(snapshotWithoutHash) }
 }
 
@@ -546,8 +617,15 @@ async function readManagedObjects(query = '', limit = 20, target?: { projectUuid
 
 async function resolveTargetOrSelection(target?: Target) {
   if (target) return { target }
-  const context = await executeOnEasyeda<{ target: Target | null; selectionRequired: boolean }>(getOperationScript('resolve-page', {}))
+  const context = await readSchematicTarget()
   return { target: context.target, selectionRequired: context.selectionRequired, context }
+}
+
+async function readSchematicTarget(target?: Target, signal?: AbortSignal) {
+  return queueEasyeda(() => {
+    signal?.throwIfAborted()
+    return invokeEasyedaCli<{ target: Target | null; selectionRequired: boolean }>(getOperationScript('resolve-page', target ?? {}), target, { verifiesProject: true })
+  })
 }
 
 export async function getSchematicSimulationNetlist(target: Target, preserveActiveSheet?: boolean) {
@@ -1712,16 +1790,35 @@ return true;`, target, { verifiesProject: true }))
 async function finishBatch(history: SheetHistory, entry: Awaited<ReturnType<SheetHistory['begin']>>, before: Snapshot, after?: CapturedSheet, conflict = false) {
   const { receipt } = entry
   if (after) receipt.marks = actualSheetMarks(before, after)
+  if (traceActive()) {
+    traceObservation('sheet.state', { target: receipt.target, sourceKind: 'live_canvas', role: 'before_geometry', receiptId: receipt.id,
+      revision: 'source' in before && typeof before.source === 'string' ? createHash('sha256').update(before.source).digest('hex') : undefined },
+      { components: before.components, wires: before.wires, netlist: before.netlist })
+    traceObservation('sheet.state', { target: receipt.target, sourceKind: 'live_canvas', role: 'after', receiptId: receipt.id,
+      observation: after ? conflict ? 'conflicted' : 'observed' : 'missing',
+      revision: after ? createHash('sha256').update(after.source).digest('hex') : undefined,
+      written: receipt.written, verified: receipt.verified, saved: receipt.saved },
+      after ? { components: after.components, wires: after.wires, netlist: after.netlist, source: after.source } : undefined)
+  }
   if (!entry.image) warn(receipt, '未取得修改前预览图。')
   try { await history.finish(entry, conflict ? undefined : after?.source, after && !conflict ? recoveryHash(after) : undefined) } catch { warn(receipt, '历史结果未能写入，保留了修改前快照。') }
 }
 
-type SchematicScriptExecution = { ok: boolean; value?: unknown; error?: string; stdout?: string; stderr?: string }
+type SchematicScriptExecution = { ok: boolean; value?: unknown; error?: string; stdout?: string; stderr?: string; sourceWriteDispatched?: boolean }
+
+async function synchronizeSdkCanvas(target: Target) {
+  await queueEasyeda(() => invokeEasyedaCli(`${edaDocumentTabStateScript}\n${sheetScript(target, `
+    if(await edaHasDraftsOrUnknownTabs())throw Error('EDA 仍有未保存草稿或标签状态不明，暂缓全工程网表同步与核验。');
+    const result=await eda.sch_Document.waitForAllDocsConsistent({timeoutMs:10000});
+    await check();
+    if(result?.ok!==true)throw Error('目标画布尚未完成同步，不能核验网表。');
+    return true;`)}`, target, { verifiesProject: true }))
+}
 
 export function applySchematicSdkScript(input: {
-  workspace: string; target: Target; mode: DrawingMode; expectedConnectivity?: ExpectedConnectivity; signal?: AbortSignal
+  workspace: string; target: Target; mode: DrawingMode; savedSheet: SavedSheetLocation; expectedConnectivity?: ExpectedConnectivity; signal?: AbortSignal
 }, execute: () => Promise<SchematicScriptExecution>) {
-  const { workspace, target, mode, expectedConnectivity = {}, signal } = input
+  const { workspace, target, mode, savedSheet, expectedConnectivity = {}, signal } = input
   return duringReviewWrite(async () => {
     if (!schematicWritesEnabled) throw new Error('原理图写入已关闭。')
     await assertNoBackgroundWritePending(workspace, target)
@@ -1755,14 +1852,32 @@ export function applySchematicSdkScript(input: {
     let error = execution.ok ? undefined : execution.error || 'SDK 脚本未完成。已执行的操作可能已落盘，请先回读核对。'
     let connectivity: ReturnType<typeof verifyConnectivity> | undefined
     let netChanges: ReturnType<typeof netlistDiff> | undefined
+    const differsFromBefore = (current: CapturedSheet) => recoveryHash(current) !== version.hash ||
+      stableBody(documentBody(current.source, target)) !== stableBody(documentBody(before.source, target))
+    let readbackConflict = false
     try {
       after = await captureSheet(target, true)
+      if (execution.ok && execution.sourceWriteDispatched && !differsFromBefore(after)) {
+        // A source transaction can persist without immediately updating the active canvas.
+        // Prove the unchanged result against disk before accepting it.
+        readbackConflict = true
+        const saved = await readBoundSavedSheet(target, savedSheet, { compare: true, signal })
+        if (compareSavedSheetToCanvas(saved.bytes, after.source, target.sheetId).length) {
+          await synchronizeSdkCanvas(target)
+          after = await captureSheet(target, true)
+          const confirmed = await readBoundSavedSheet(target, savedSheet, { compare: true, signal })
+          if (confirmed.revision !== saved.revision || compareSavedSheetToCanvas(confirmed.bytes, after.source, target.sheetId).length) {
+            throw new Error('保存版与画布回读不一致；SDK 操作可能已落盘，禁止重发，请先核对。')
+          }
+        }
+        readbackConflict = false
+      }
       const beforeNets = netMembership(before)!
       const afterNets = netMembership(after)
       if (!afterNets) throw new Error('未取得执行后的原理图网表。')
       netChanges = netlistDiff(beforeNets, afterNets)
       const netChanged = Boolean(netChanges.addedNets.length || netChanges.removedNets.length || netChanges.changedNets.length)
-      const changed = recoveryHash(after) !== version.hash || stableBody(documentBody(after.source, target)) !== stableBody(documentBody(before.source, target))
+      const changed = differsFromBefore(after)
       receipt.written = changed ? execution.ok ? 'all' : 'partial' : execution.ok ? 'none' : 'unknown'
       connectivity = verifyConnectivity(after, expectedConnectivity, netChanged, new Set())
       const pinChecks = connectivity.sameNet.length + connectivity.separateNet.length + connectivity.disconnected.length
@@ -1782,7 +1897,7 @@ export function applySchematicSdkScript(input: {
       pendingReadback.add(targetKey(target))
       warn(receipt, error)
     }
-    await finishBatch(history, entry, before, after, !execution.ok || !after)
+    await finishBatch(history, entry, before, after, !execution.ok || !after || readbackConflict)
     return { status: error ? 'needsReconcile' as const : receipt.saved ? 'applied' as const : 'unchanged' as const,
       receipt, error, execution, connectivity, netChanges }
   }, target)
@@ -1790,12 +1905,7 @@ export function applySchematicSdkScript(input: {
 
 export async function verifyBackgroundCanvas(target: Target, expected: unknown, requiresNetlist: boolean, saved: Buffer) {
   await assertSdkCanvasWritable(target)
-  await queueEasyeda(() => invokeEasyedaCli(`${edaDocumentTabStateScript}\n${sheetScript(target, `
-    if(await edaHasDraftsOrUnknownTabs())throw Error('EDA 仍有未保存草稿或标签状态不明，暂缓全工程网表同步与核验。');
-    const result=await eda.sch_Document.waitForAllDocsConsistent({timeoutMs:10000});
-    await check();
-    if(result?.ok!==true)throw Error('目标画布尚未完成同步，不能核验网表。');
-    return true;`)}`, target, { verifiesProject: true }))
+  await synchronizeSdkCanvas(target)
   const before = await captureSheet(target, true)
   let independentNetlist: ReturnType<typeof compareJlcSchematicMembership> | undefined
   if (requiresNetlist || expected) {
@@ -2293,7 +2403,7 @@ export function createSchematicTool(): ToolDefinition<typeof toolSchema> {
   return {
     name: 'schematic_operations',
     label: 'Schematic operations',
-    description: 'Query schematic objects and paths, read native PNGs, and search devices. For a background write baseline, use {"action":"get_saved_revision","target":{"projectUuid":...,"sheetId":...}}; it does not activate the page. For saved component, pin or wire geometry, use query_graph with graph.source saved_file and explicit selected fields, without regions or labels. For the active page, use {"action":"get_context"} without target or graph; never add placeholder IDs.'
+    description: 'Read schematic data. For project/sheet IDs only use {"action":"get_target"}; pass its target directly to SDK tools. Use get_context for a full live snapshot, including recovery reads. For search_devices, batch multiple terms in queries; limit is per term. For a background baseline use get_saved_revision with a real target. For saved component/pin/wire geometry use query_graph with graph.source saved_file and explicit fields. Do not pass placeholder IDs.'
       + ' Read schematic write results with list_reviews.',
     promptSnippet: 'Use query_graph with {"action":"query_graph","graph":{"version":1,"steps":[...]}} for focused reads, batches and chains; version belongs inside graph. It defaults to the active page. Set graph.target.sheetIds or sheetNames for specific pages and crossSheet:true to cover the containing schematic. Select by kind and where filters (e.g. designator eq C11). Each step selects with start; select/emit/where/groupBy/placement reference that initial selection as alias "start" (the step id is also accepted, but walk aliases come only from walk.as). Walk has_pin component→pin and on_net pin→net; use direction=in to reverse an edge. other_pin indicates common ownership. For datasheet-supported internal relations, add documentedRelations with exact sheet/component/model/pin identifiers and a cited URL/locator, then walk documented_function; this is distinct from electrical connectivity and only references caller-supplied material. Use select to project fields; emit names an alias referenced by later steps start:{from:<step id>,output:<emit name>,kind}, with type=paths on both ends to extend a path. Use snapshotId with evidenceRefs for source proof; omit snapshotId to read current EDA data. For drawing, query nearby objects from a pin or component, use region for rectangle filtering and placement for clearance candidates. For library pin definitions, pass graph.libraryObjects:[{type:"device",id,libraryUuid,pins:true}] and either omit steps/evidenceRefs to return the loaded libraryObjects directly or add a step starting at {"kind":"library_object","where":[{"field":"id","op":"eq","value":id}]} and select fields such as id,name,type,pins. Use read_image for a PNG, get_context for full edit context, and get_connectivity for exact pins. Resolve ambiguous targets with the user.'
       + (schematicWritesEnabled ? ' Use schematic_write to directly apply, verify and save edits without approval.' : ' Schematic writing is disabled. Report proposed changes without applying them.'),
@@ -2337,9 +2447,21 @@ export function createSchematicTool(): ToolDefinition<typeof toolSchema> {
           return asToolResult(filter?.summary ? reviews.map(({ reviewId, status, projectName, sheetName, createdAt, changes }) => ({ reviewId, status, projectName, sheetName, createdAt, changes: changes.length })) : reviews)
         }
         if (input.action === 'search_devices') {
-          const query = input.query?.trim()
-          if (!query || query.length > 120) throw new Error('器件搜索词长度需在 1 到 120 个字符之间。')
-          return asToolResult(await executeOnEasyeda<unknown[]>(getOperationScript('search', { query, limit: input.limit ?? 10 }), { method: 'searchDevices', params: { query, limit: input.limit ?? 10, target: input.target } }))
+          const { query, queries, target, limit = 10 } = input
+          if (queries !== undefined && (query !== undefined || !Array.isArray(queries) || !queries.length || queries.length > maxDeviceQueries)) {
+            throw new Error(`请提供 query 或 1 到 ${maxDeviceQueries} 个 queries 搜索词，不能同时提供。`)
+          }
+          const terms = (queries ?? [query]).map(term => typeof term === 'string' ? term.trim() : '')
+          if (terms.some(term => !term || term.length > 120)) throw new Error('器件搜索词长度需在 1 到 120 个字符之间。')
+          if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('每个搜索词的结果数量需在 1 到 20 之间。')
+          const search = queries === undefined ? { query: terms[0] } : { queries: terms }
+          const source = getOperationScript('search', { ...search, limit, projectUuid: target?.projectUuid })
+          const results = await queueEasyeda(() => {
+            signal?.throwIfAborted()
+            return invokeEasyedaCli<unknown[]>(source, target, { verifiesProject: true })
+          })
+          signal?.throwIfAborted()
+          return asToolResult(results)
         }
         if (input.action === 'list_objects') return asToolResult(input.directoryOnly
           ? await queueEasyeda(() => invokeEasyedaCli(getOperationScript('directory', input.target ?? null), input.target, { verifiesProject: true }))
@@ -2349,6 +2471,11 @@ export function createSchematicTool(): ToolDefinition<typeof toolSchema> {
           throw new Error('当前模型不支持图片输入。请在「设置 → 模型服务」为支持图片的模型启用「文本与图片」，或选择其他图片模型。')
         }
         signal?.throwIfAborted()
+        if (input.action === 'get_target') {
+          const context = await readSchematicTarget(input.target, signal)
+          if (!context.target && !context.selectionRequired) throw new Error('当前嘉立创 EDA 没有可用的原理图页目标。')
+          return asToolResult(context)
+        }
         if (input.action === 'get_saved_revision') {
           if (!input.target) throw new Error('请明确指定保存版版本对应的工程 ID 和图页 ID。')
           const target = input.target
@@ -2366,6 +2493,20 @@ export function createSchematicTool(): ToolDefinition<typeof toolSchema> {
             return asToolResult(result)
           })
         }
+        if (input.action === 'get_context') {
+          const snapshot = await readSnapshot(input.target, input.contextFields, false, input.preserveActiveSheet, true, signal)
+          if ('selectionRequired' in snapshot) {
+            if (snapshot.selectionRequired) return asToolResult(snapshot)
+            throw new Error('当前嘉立创 EDA 没有可用的原理图页目标。')
+          }
+          if (!input.contextFields) {
+            if (!activeReviewWrites && snapshotNetlist(snapshot).status === 'ok') pendingReadback.delete(targetKey(snapshot))
+            return asToolResult(snapshot)
+          }
+          const { components, wires, obstacles, netlist, ...metadata } = snapshot
+          const fields = { components, wires, obstacles, netlist }
+          return asToolResult({ ...metadata, capturedFields: input.contextFields, ...Object.fromEntries(input.contextFields.map(field => [field, fields[field]])) })
+        }
         const resolved = await resolveTargetOrSelection(input.target)
         if (resolved.selectionRequired) return asToolResult({ selectionRequired: true, context: resolved.context })
         const target = resolved.target
@@ -2373,7 +2514,7 @@ export function createSchematicTool(): ToolDefinition<typeof toolSchema> {
         if (input.action === 'read_image') {
           const sheet = await queueEasyeda(() => {
             signal?.throwIfAborted()
-            return invokeEasyedaCli<ExportedSheet>(schematicImageScript(target, input.preserveActiveSheet), target, { verifiesProject: true, timeoutMs: 90_000 })
+            return invokeEasyedaCli<ExportedSheet>(schematicImageScript(target, input.preserveActiveSheet), target, { verifiesProject: true, timeoutMs: 90_000, phase: 'render' })
           })
           signal?.throwIfAborted()
           return createSchematicImageResult(sheet, target, input.hotspot)
@@ -2399,16 +2540,6 @@ export function createSchematicTool(): ToolDefinition<typeof toolSchema> {
           })
         }
         if (input.action === 'preview_edits') return previewEdits({ ...input, target }, signal)
-        if (input.action === 'get_context') {
-          const snapshot = await readSnapshot(target, input.contextFields, false, input.preserveActiveSheet, true)
-          if (!input.contextFields) {
-            if (!activeReviewWrites && snapshotNetlist(snapshot).status === 'ok') pendingReadback.delete(targetKey(target))
-            return asToolResult(snapshot)
-          }
-          const { components, wires, obstacles, netlist, ...metadata } = snapshot
-          const fields = { components, wires, obstacles, netlist }
-          return asToolResult({ ...metadata, capturedFields: input.contextFields, ...Object.fromEntries(input.contextFields.map(field => [field, fields[field]])) })
-        }
         return asToolResult({ error: '未知的原理图操作。' }, true)
       } catch (error) {
         return asToolResult({ error: error instanceof Error ? error.message : '原理图操作失败。' }, true)

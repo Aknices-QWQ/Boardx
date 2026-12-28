@@ -6,6 +6,7 @@ import { inflateRawSync } from 'node:zlib'
 import { readMarkersScript } from './schematic-markers.js'
 import { edaDocumentTabStateScript } from './easyeda-document-state.js'
 import { crop, PhotonImage, resize, SamplingFilter } from '@silvia-odwyer/photon-node'
+import { fingerprint, traceActive, traceObservation } from './sch-dev/capture.js'
 
 type Bounds = { minX: number; minY: number; maxX: number; maxY: number }
 type NamedBounds = { name: string; bounds: Bounds }
@@ -16,6 +17,7 @@ type ExportedSheet = {
   components: NamedBounds[]
   labels: NamedBounds[]
   frames: Bounds[]
+  renderSource?: 'native_region' | 'native_export' | 'native_archive'
   png: { data: string; method: 0 | 8 }
 }
 export type SchematicHotspot =
@@ -167,7 +169,7 @@ if (schematicName && eda.sch_Document?.renderRegion) {
     // Older editors may not support the same region-rendering options.
   }
   if (await activePageId() !== page.uuid) throw new Error('导出期间活动图页已切换，请重试。');
-  if (png) return { ...metadata, bounds: region, png };
+  if (png) return { ...metadata, bounds: region, png, renderSource: 'native_region' };
 }
 try {
   png = await readPng(await eda.sch_ManufactureData.getExportDocumentFile?.('Boardx-schematic', 'PNG', undefined, 'Current Schematic Page'));
@@ -175,7 +177,7 @@ try {
   // Older editors or unsupported export settings use the legacy export below.
 }
 if (await activePageId() !== page.uuid) throw new Error('导出期间活动图页已切换，请重试。');
-if (png) return { ...metadata, png };
+if (png) return { ...metadata, png, renderSource: 'native_export' };
 
 const pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
 for (const width of [4096, 3072, 2048]) {
@@ -184,7 +186,7 @@ for (const width of [4096, 3072, 2048]) {
   if (await activePageId() !== page.uuid) throw new Error('导出期间活动图页已切换，请重试。');
   const entry = selectEntry(new Uint8Array(await file.arrayBuffer()), pages, schematicName);
   if (entry.bytes.length <= byteLimit) {
-    return { ...metadata, png: { data: base64(entry.bytes), method: entry.method } };
+    return { ...metadata, png: { data: base64(entry.bytes), method: entry.method }, renderSource: 'native_archive' };
   }
 }
 throw new Error('目标图页 PNG 超出 CLI 返回大小限制。');
@@ -338,10 +340,13 @@ export function createSchematicImageResult(sheet: ExportedSheet, target: Target,
         ...(region && { hotspot: { ...region, rectangle: describeRect(region.rect) } }),
         ...(!region && { regions: [...regions.named, ...regions.grid].map(({ rect, ...index }) => ({ ...index, rectangle: describeRect(rect) })) }),
       }
+      const data = Buffer.from(image.get_bytes()).toString('base64')
+      if (traceActive()) traceObservation('sheet.image', { ...details, bounds: sheet.bounds, imageDigest: fingerprint(data), renderSource: sheet.renderSource ?? 'unknown', mapping: 'unbound' },
+        { image: `data:image/png;base64,${data}` })
       return {
         content: [
           { type: 'text' as const, text: JSON.stringify(details) },
-          { type: 'image' as const, mimeType: 'image/png', data: Buffer.from(image.get_bytes()).toString('base64') },
+          { type: 'image' as const, mimeType: 'image/png', data },
         ],
         details,
       }

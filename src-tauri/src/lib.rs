@@ -15,6 +15,7 @@ use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod lcsc_browser;
 mod research_search;
+mod sch_dev;
 mod pi_runtime;
 mod webview_profile;
 #[cfg(windows)]
@@ -524,6 +525,7 @@ fn open_research_browser_window(
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            sch_dev::sch_dev_request,
             prepare_project_workspace,
             ensure_project_workspace,
             move_project_workspace,

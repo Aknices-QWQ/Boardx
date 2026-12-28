@@ -1,0 +1,383 @@
+{
+  "easyedaVersion": "4.1.140.8cc86230",
+  "deviceTrials": [
+    {
+      "part": "SN74LVC1G04DBVR",
+      "documentation": "TI SCES214AF p3, p34-p36",
+      "package": "DBV0005A",
+      "strictLibraryFormat": { "errors": 0, "warnings": 0 },
+      "schematicPins": 5,
+      "pcbPads": 5,
+      "explicitPcbSave": true,
+      "reopened": true,
+      "canvasAndNativeNetlist": { "1": "", "2": "BX_LIB_A", "3": "BX_LIB_GND", "4": "BX_LIB_Y", "5": "BX_LIB_VCC" },
+      "nativeSymbolPng": {
+        "evidence": "Temp/opencode/boardx-lib-live-b91abaf6/native-symbol.png",
+        "sha256": "b5bfe9542a2b644f32edb03719e1ebfd483441eb5f06cb63d83922c90443eac5"
+      },
+      "nativeGerber": {
+        "verifiedPadCountPerLayer": 5,
+        "widthHeightRadiusNm": { "topCopper": [1100000, 600000, 50000], "topMask": [1200000, 700000, 100000], "topPaste": [1100000, 600000, 0] },
+        "matchesDatasheet": false,
+        "pasteCornerRadiusExpectedNm": 50000,
+        "drillFiles": 0,
+        "toleranceNm": 20,
+        "evidence": "Temp/opencode/boardx-lib-live-b91abaf6/gerber-datasheet-check.json",
+        "archiveSha256": "4ef1259fdd5627dfabf68c22646c68c7ffe843606ca5cfa075674b326b7e3862"
+      },
+      "standaloneTopStencil": {
+        "passed": true,
+        "explicitApertures": 5,
+        "widthHeightRadiusNm": [1100000, 600000, 50000],
+        "automaticPadFlashes": 0,
+        "evidence": "Temp/opencode/boardx-lib-live-fdc22b11/stencil-datasheet-check.json",
+        "nativeReceipt": "Temp/opencode/boardx-lib-live-fdc22b11/live-evidence.json",
+        "archiveSha256": "bd43de58c84dc679af8f09303a4d87cc63738dcde9a3ddbb0313fa2cffc17ccd"
+      },
+      "evidence": "Temp/opencode/boardx-lib-live-0a113c9c/net-transfer-evidence.json",
+      "sha256": "4797bd0ad9c0f545cf0af60dffabaaaa02d96f21b9b601f785de2614792c2324"
+    },
+    {
+      "part": "LM358BDR",
+      "documentation": "TI SLOS068AB p3, p54-p55",
+      "package": "D0008A",
+      "strictLibraryFormat": { "errors": 0, "warnings": 0 },
+      "schematicUnits": { "LM358B.1": ["1", "2", "3"], "LM358B.2": ["5", "6", "7"], "LM358B.3": ["4", "8"] },
+      "pcbInstances": 1,
+      "pcbPads": 8,
+      "explicitPcbSave": true,
+      "reopened": true,
+      "evidence": "Temp/opencode/boardx-lib-live-107dacaa/live-evidence.json",
+      "sha256": "f21c09402ccb9eea6b27973fc70fdd5ed720a4ef8697a41c4a1524ec53092947"
+    },
+    {
+      "part": "CRCW060310K0FKEA",
+      "documentation": "Vishay 20035 revision 14-Apr-2026 p11",
+      "package": "CRCW0603 reflow",
+      "strictLibraryFormat": { "errors": 0, "warnings": 0 },
+      "productToolCopy": "isolated_project_copy",
+      "productToolNativeFormat": { "errors": 0, "warnings": 1, "info": 1 },
+      "nativeReopenStatus": "bridge_not_ready_on_first_attempt",
+      "evidence": "Temp/opencode/boardx-library-copy-tool-6a55c4bc/artifacts/library/candidate-2xJccV/report.json"
+    }
+  ],
+  "nativeProjectLibraryFootprint": {
+    "mode": "OFFLINE",
+    "projectFormat": "eprj3",
+    "uuid": "4a2b4cafcb130992",
+    "canvasPads": [
+      { "number": "1", "shape": "RECT", "centerMil": [-31, 19], "sizeMil": [42, 24] },
+      { "number": "2", "shape": "ELLIPSE", "centerMil": [37, -7], "sizeMil": [30, 30] }
+    ],
+    "saveReturnedTrue": true,
+    "reopenedInNewSession": true,
+    "reopenedGeometry": null,
+    "reopenedSource": null,
+    "reopenedSearch": [],
+    "unchangedProjectFiles": 7,
+    "persisted": false,
+    "evidence": "Temp/opencode/boardx-lib-live-94837b09/footprint-persistence-summary.json"
+  },
+  "nativeProjectLibrarySourceWriteBack": [
+    {
+      "uuid": "8cfc2b5fe4f6d0f3", "inputType": "PCB", "writeReturnedTrue": false,
+      "reopenedGeometry": null, "reopenedSource": null, "reopenedSearch": [], "unchangedProjectFiles": 7,
+      "evidence": "Temp/opencode/boardx-lib-live-f632a398/footprint-source-persistence-summary.json"
+    },
+    {
+      "uuid": "04e9d325ce03372e", "inputType": "FOOTPRINT", "writeReturnedTrue": true,
+      "strictLibraryFormat": { "errors": 0, "warnings": 0 },
+      "reopenedGeometry": null, "reopenedSource": null, "reopenedSearch": [], "unchangedProjectFiles": 7,
+      "evidence": "Temp/opencode/boardx-lib-live-94ac3e72/footprint-source-persistence-summary.json"
+    }
+  ],
+  "offlineElibCliCreateProbe": {
+    "file": "BoardxCliOnlyProbe.elib",
+    "sessionOpened": true,
+    "sessionMode": "OFFLINE",
+    "fileExistsAfterOpen": false,
+    "matchingIsolatedLibraries": 0,
+    "fileExistsAfterClose": false,
+    "sessionClosed": true,
+    "evidence": "Temp/opencode/boardx-elib-cli-LRMbbC/cli-library-probe.json"
+  },
+  "halfOfflineElibCliCreateProbe": {
+    "file": "BoardxCliHalfOfflineProbe.elib",
+    "sessionOpened": true,
+    "sessionMode": "HALF_OFFLINE",
+    "fileExistsAfterOpen": false,
+    "matchingIsolatedLibraries": 0,
+    "fileExistsAfterClose": false,
+    "sessionClosed": true,
+    "evidence": "Temp/opencode/boardx-elib-cli-half-0HVgFJ/cli-half-offline-library-probe.json"
+  },
+  "halfOfflineElibFootprintPersistence": {
+    "mode": "HALF_OFFLINE",
+    "library": "默认",
+    "name": "Boardx_ELIB_Probe_RGxry9",
+    "uuid": "8e56837b4d6f45a5a7d851359c74ce9f",
+    "saveReturnedTrue": true,
+    "reopenedInNewSession": true,
+    "nameSearchMatched": true,
+    "geometryAndSourceMatched": true,
+    "diskMetadataMatched": true,
+    "pads": [
+      { "number": "1", "shape": "RECT", "centerMil": [-31, 19], "sizeMil": [42, 24] },
+      { "number": "2", "shape": "ELLIPSE", "centerMil": [37, -7], "sizeMil": [30, 30] }
+    ],
+    "evidence": "Temp/opencode/boardx-elib-half-live-RGxry9/persistence-summary.json"
+  },
+  "halfOfflineElibFootprintRepeatedPlacement": {
+    "passed": true,
+    "mode": "HALF_OFFLINE",
+    "libraryFootprintUuid": "8e56837b4d6f45a5a7d851359c74ce9f",
+    "embeddedFootprintUuid": "b076f2cd241e19ad",
+    "instanceIds": ["6ae3f84969f16678", "6763c2830fca1a40"],
+    "rotationsDegrees": [0, 90],
+    "reopenedPadCentersMil": [[[119, -231], [187, -257]], [[401, -381], [427, -313]]],
+    "librarySha256Unchanged": true,
+    "evidence": "Temp/opencode/boardx-elib-place-e732a037/placement-summary.json"
+  },
+  "halfOfflineElibDeviceAssociation": {
+    "passed": true,
+    "mode": "HALF_OFFLINE",
+    "libraryUuid": "默认",
+    "device": {"name": "Boardx_ELIB_2P_Device_9c0a74ed", "uuid": "ebadc3e27af346d4b18d46e076dbad3e"},
+    "symbol": {"name": "Boardx_ELIB_2P_Symbol_9c0a74ed", "uuid": "e31fdaa1e682460784d96d8a41690344", "pins": {"1": "A", "2": "B"}},
+    "footprint": {"name": "Boardx_ELIB_Probe_RGxry9", "uuid": "8e56837b4d6f45a5a7d851359c74ce9f"},
+    "explicitSymbolSave": true,
+    "reopenedLibrarySearchAndGet": true,
+    "readOnlySqliteAssociationMatch": true,
+    "evidence": "Temp/opencode/boardx-elib-device-live-9c0a74ed/transfer-before-placement.json",
+    "evidenceSha256": "56dd8bd36b2313cd5042571ac71235ea37678c8f463c072494cfb542af96af23"
+  },
+  "halfOfflineElibDeviceSchematicToPcb": {
+    "passed": true,
+    "mode": "HALF_OFFLINE",
+    "explicitSchematicSave": true,
+    "explicitPcbSave": true,
+    "reopenedInNewSession": true,
+    "persistedSourceReferencesMatch": true,
+    "libraryUnchangedByPlacement": true,
+    "schematicEmbeddedUuids": {"symbol": "377d13ff300d3003", "device": "8e6c73259130d3cc", "footprint": "2503b79030e63fa4"},
+    "pcbEmbeddedFootprintUuid": "2503b79030e63fa4",
+    "instances": [
+      {"ref": "X1", "schematicInstanceId": "a0769b3722602ac4", "pcbInstanceId": "baa6b83a79a83c68", "nets": {"1": "BX_ELIB_1_A", "2": "BX_ELIB_1_B"}},
+      {"ref": "X2", "schematicInstanceId": "7d3e48f9ced2e1d0", "pcbInstanceId": "d40ff936c02698c6", "nets": {"1": "BX_ELIB_2_A", "2": "BX_ELIB_2_B"}}
+    ],
+    "evidence": "Temp/opencode/boardx-elib-device-live-9c0a74ed/device-summary.json"
+  },
+  "halfOfflineRuntimePublishCopyMirrorControl": {
+    "passed": false,
+    "mode": "HALF_OFFLINE",
+    "partNumber": "SN74LVC1G04DBVR",
+    "status": "persisted_on_library_copy",
+    "libraryUuid": "Boardx-Library-d82492754f78195a",
+    "ids": {"symbol": "9a0996f7c6544986ac8045c31d730fc0", "footprint": "a24c806d62b042ab954320583e4be95d", "device": "5630ee178d4144e58049e710b813cdf5"},
+    "reopened": {"symbol": {"PART": 1, "POLY": 3, "PIN": 5, "ATTR": 18}, "footprint": {"POLY": 2, "PAD": 5}},
+    "strictFormatErrors": 0,
+    "strictFormatWarnings": 0,
+    "copySeedAndSourceLibraryUnchanged": true,
+    "sourceRoundtripPassed": true,
+    "schematicPlacementSymbolYMatchesDraft": false,
+    "manufacturingVerified": false,
+    "evidence": "Temp/opencode/boardx-library-publish-6e14c0b7/runtime-publish-1798424236179.json",
+    "evidenceSha256": "e7a12f3711ed0d10493131fc3b6bc5470e6966e6854532f0241de82f9e14f191"
+  },
+  "halfOfflineRuntimeDeviceExport": {
+    "passed": true,
+    "mode": "HALF_OFFLINE",
+    "libraryUuid": "默认",
+    "deviceUuid": "ebadc3e27af346d4b18d46e076dbad3e",
+    "fileType": "elibz2",
+    "size": 7332,
+    "sha256": "b789cceaf3146a439e67285f0c33b9a0c03ece9711581c22be8c960f60e349c1",
+    "evidence": "Temp/opencode/boardx-library-publish-6e14c0b7/runtime-read-1798424444139.json"
+  },
+  "halfOfflineRuntimePublishCopy": {
+    "passed": true,
+    "mode": "HALF_OFFLINE",
+    "partNumber": "SN74LVC1G04DBVR",
+    "status": "persisted_on_library_copy",
+    "libraryUuid": "Boardx-Library-ade9a3a97c519a46",
+    "ids": {"symbol": "c437a066dd5040e49e432a1f95eae598", "footprint": "6ff89777b0674e9f8693c61737bdd03c", "device": "ca9cb396040844b1bda218d3818f492c"},
+    "reopened": {"symbol": {"PART": 1, "POLY": 3, "PIN": 5, "ATTR": 18}, "footprint": {"POLY": 2, "PAD": 5}},
+    "nativeSymbolGeometryVerified": true,
+    "strictFormatErrors": 0,
+    "strictFormatWarnings": 0,
+    "copySeedAndSourceLibraryUnchanged": true,
+    "manufacturingVerified": false,
+    "schematicPlacementSymbolYMatchesDraft": true,
+    "pcbConversionAndSavePassed": true,
+    "reopenedProjectVerified": true,
+    "reopenedProjectEvidence": "Temp/opencode/boardx-lib-live-published4e982d8a/published-device-reopen-e9fed59b.json",
+    "reopenedProjectEvidenceSha256": "9ca773c6ab8015bb6b2eaaef36d0b766ce2efe2e7fb8db02bab51ed51d08ae58",
+    "savedPinNets": {"1": "", "2": "BX_LIB_A", "3": "BX_LIB_GND", "4": "BX_LIB_Y", "5": "BX_LIB_VCC"},
+    "sourceReferencesInSchematicAndPcb": true,
+    "diskEvidence": "Temp/opencode/boardx-lib-live-published4e982d8a/published-device-disk-proof.json",
+    "evidence": "Temp/opencode/boardx-library-publish-6e14c0b7/runtime-publish-1798425187123.json",
+    "evidenceSha256": "74e1598e511768c15f6d3177678d95766d1c09e783d9c8b8e6f7697e03def77d"
+  },
+  "halfOfflinePublishedDbvManufacturingLayers": {
+    "passed": true,
+    "scope": "single_device_top_copper_mask_and_stencil",
+    "gerberArchiveSha256": "b48b35ef43f2ad9e5511d6a58dc10fdc76a896cea70dbe1b702d353cddcf8f76",
+    "padsPerLayer": 5,
+    "topCopperWidthHeightRadiusNm": [1100000, 600000, 50000],
+    "topMaskWidthHeightRadiusNm": [1200000, 700000, 100000],
+    "topStencilWidthHeightRadiusNm": [1100000, 600000, 50000],
+    "drillFiles": 0,
+    "mismatches": 0,
+    "evidence": "Temp/opencode/boardx-lib-live-published4e982d8a/published-gerber-datasheet-check.json"
+  },
+  "halfOfflineRuntimeDbvExchangeRoundTrip": {
+    "passed": true,
+    "mode": "HALF_OFFLINE",
+    "partNumber": "SN74LVC1G04DBVR",
+    "fileType": "elibz2",
+    "fileBytes": 8595,
+    "archiveSha256": "0ab58122a0482e516ab2bcaa8ccfba9fa37d4ac180f7585ffa09cda086db1296",
+    "targetLibraryUuid": "Boardx-Library-e201dd3e5ad06e1f",
+    "targetItemUuids": {"devices": "89d0f7573af04638a76ad27f4cff4758", "symbols": "a672f05ac73845e59977c998810a37a6", "footprints": "6bf3258994524926ab3cec0a8af20c29"},
+    "inputsUnchanged": true,
+    "independentReopenNumberMappingVerification": "Temp/opencode/boardx-library-publish-6e14c0b7/product-import-1798427853502.json",
+    "independentReopenNumberMappingEvidenceSha256": "f4385625ac6042da03683ff69c128bedfe5ca90011ab1d5a96da403cb88894f2",
+    "evidence": "Temp/opencode/boardx-library-publish-6e14c0b7/product-import-1798426456403.json",
+    "evidenceSha256": "66b7245197245e8d91574065a6289c1d893fe2cbb27994442b2ed320828b3682"
+  },
+  "offlineElibDependencyInventory": {
+    "passed": true,
+    "confirmedDeviceUuid": "ebadc3e27af346d4b18d46e076dbad3e",
+    "confirmedReferencesPerTarget": {"symbol": 1, "footprint": 1},
+    "snapshotUnchanged": true,
+    "projectReferencesChecked": false,
+    "deletionVerified": false,
+    "evidence": "Temp/opencode/boardx-library-publish-6e14c0b7/elib-dependency-inventory-offline.json",
+    "evidenceSha256": "cf0fe60f4cc656ee7fa51f3e48310049393caa013c34c32077e0c2de8fd9aefe"
+  },
+  "offlineProjectLibraryUsage": {
+    "passed": true,
+    "sourceLibraryUuid": "默认",
+    "designators": ["X1", "X2"],
+    "savedDocumentTypes": ["SCH_PAGE", "PCB"],
+    "confirmedPlacementsPerTarget": {"symbol": 4, "footprint": 4},
+    "inputsUnchanged": true,
+    "deletionVerified": false,
+    "evidence": "Temp/opencode/boardx-elib-device-live-9c0a74ed/project-usage-offline.json",
+    "evidenceSha256": "c0253f1eaf5229772d8d59c6139ed23b96d422d52af3901a184bb37f1bb5e90a"
+  },
+  "halfOfflineNative3dLookup": {
+    "passed": false,
+    "modelFilePersisted": true,
+    "modelReopenedByIdentifier": false,
+    "footprintAssociationAttempted": true,
+    "footprintModifyReturnedTrue": true,
+    "footprintAssociationReopened": false,
+    "evidence": "Temp/opencode/boardx-library-publish-6e14c0b7/Boardx-Library-9fab1db85137c87e-model3d-verify-1798428098663.json"
+  },
+  "halfOfflineNativeDeviceLifecycle": {
+    "copiedAndReopened": true,
+    "copySharesOriginalDependencies": true,
+    "renamed": false,
+    "disposableCopyDeletedAndReopened": true,
+    "originalLibraryUnchanged": true,
+    "renameEvidence": "Temp/opencode/boardx-library-publish-6e14c0b7/Boardx-Library-98485a500aa2ddb3-lifecycle-resume-1798426845318.json",
+    "copyAndDeleteEvidence": "Temp/opencode/boardx-library-publish-6e14c0b7/Boardx-Library-98485a500aa2ddb3-lifecycle-resume-1798426917080.json"
+  },
+  "halfOfflinePublishedNpthManufacturingControl": {
+    "passed": false,
+    "libraryAndProjectReopenPassed": true,
+    "plated": false,
+    "widthNm": 500000,
+    "lengthNm": 1500000,
+    "copperFlashesInsideDrill": true,
+    "extraCopperFlashes": 2,
+    "extraTopMaskFlashes": 1,
+    "extraBottomMaskFlashes": 1,
+    "evidence": "Temp/opencode/boardx-lib-live-npthpublished29cf21/published-npth-manufacturing-two-sided.json",
+    "evidenceSha256": "f5568d074ee5b3818901892d46d32603b4fb9e83e416a8109285e5b037b1af02"
+  },
+  "offlineNpthManufacturingControls": {
+    "passed": true,
+    "syntheticControls": true,
+    "nativeManufacturingVerified": false,
+    "cleanApproved": true,
+    "singleFlashRejected": ["top-copper", "bottom-copper", "top-mask", "bottom-mask"],
+    "missingBottomCopperAndMaskRejectedIndividually": true,
+    "sourceExcellonAndStencilUnchanged": true,
+    "reproducedByteForByte": true,
+    "cleanArchive": "Temp/opencode/boardx-library-npth-controls-v1/clean.zip",
+    "cleanArchiveSha256": "c459f2a9249b284bf6b071b26174d0c503493d7b1a991496b08cbb4ddb39a87a",
+    "evidence": "Temp/opencode/boardx-library-npth-controls-v1/report.json",
+    "evidenceSha256": "264188a3f001f67f30668e5ba271566ed0392bffdb8fdef1624d904d6196f6ab"
+  },
+  "strictNpthExcellonReplay": {
+    "passed": true,
+    "nativeManufacturingVerified": false,
+    "originalArchivesWithExpectedDrill": 2,
+    "rejectedMutations": ["incremental-mode", "unaccounted-route", "conflicting-plating"],
+    "evidence": "Temp/opencode/boardx-library-npth-strict-drill-d1c00922/strict-excellon-report.json",
+    "evidenceSha256": "acb085b77316bc3b78b7ad3fa80c35b8831052bf0440af762e419fbb3d4a896b"
+  },
+  "offlineManagedManufacturingReceiptBinding": {
+    "passed": true,
+    "simulatedManagedReceipts": true,
+    "newManagedExportExecuted": false,
+    "matchingCleanExit": 0,
+    "matchingHistoricalNativeExit": 1,
+    "mismatchesBeforeAuditExit": 2,
+    "historicalNativeManufacturingMismatches": 4,
+    "sourceProjectUnchanged": true,
+    "evidence": "Temp/opencode/boardx-managed-export-offline-k6g0n82s/offline-binding-report.json",
+    "evidenceSha256": "d2bf62d4df169522eb856a10815dcebcb4f2ac9b4b3e32dbb269c3c2165ebeca"
+  },
+  "matchedDsbgaProjectionBenchmark": {
+    "delivery": "datasheet_geometry_projection",
+    "budgetMs": 240000,
+    "allAcceptedArtifactsPassed": true,
+    "manufacturingEvaluated": false,
+    "cases": [
+      {"model": "gpt-6.2-sol", "method": "sdk", "wallMs": 209969, "usageReports": 11, "modelRequests": 11, "totalTokens": 362658, "evidence": "Temp/opencode/boardx-library-agent-Ilm8MF/benchmark.json"},
+      {"model": "gpt-6.2-sol", "method": "raw", "wallMs": 123053, "usageReports": 7, "modelRequests": 7, "totalTokens": 183721, "evidence": "Temp/opencode/boardx-library-agent-eytBRw/benchmark.json"},
+      {"model": "gpt-6.2-astra", "method": "sdk", "wallMs": 207490, "usageReports": 10, "modelRequests": 10, "totalTokens": 303368, "evidence": "Temp/opencode/boardx-library-agent-8p77j0/benchmark.json"},
+      {"model": "gpt-6.2-astra", "method": "raw", "wallMs": 199306, "usageReports": 13, "modelRequests": 13, "totalTokens": 363890, "evidence": "Temp/opencode/boardx-library-agent-fmCKoG/benchmark.json"}
+    ]
+  },
+  "syntheticNpthSlot": {
+    "evidence": "Temp/opencode/boardx-lib-live-a01c05e8/npth-measurements.json",
+    "archiveSha256": "f6c62192aaa9ac0e627fbe02b87207376dd8cf63cb819cd54c23b0f695b3eef0",
+    "widthNm": 500000,
+    "lengthNm": 1500000,
+    "drillGeometryPassed": true,
+    "copperArtworkPassed": false,
+    "unexpectedCopperFlashDiameterNm": 400000
+  },
+  "realModelHoldout": {
+    "part": "TPS7A2012PYCJR",
+    "inputOnly": "TI SBVS338H PDF; no device data given to the model",
+    "datasetSha256": "d742b23b3fbec4ada78e9c4fe80e94077c92ec8ef615b021e0507d266008486a",
+    "comparisonScope": "Pin names, package, PCB-top view, four land dimensions and mapping; raw does not create native artwork.",
+    "runs": [
+      { "model": "gpt-6.2-sol", "route": "raw", "wallMs": 94476, "toolCalls": 24, "modelCalls": 11, "passed": true,
+        "tokensProvider": { "input": 47241, "output": 3121, "cacheRead": 295186, "total": 345548 },
+        "evidence": "Temp/opencode/boardx-library-agent-hsgFSl/benchmark.json" },
+      { "model": "gpt-6.2-sol", "route": "sdk", "wallMs": 230870, "toolCalls": 33, "modelCalls": 21, "passed": true,
+        "nativeCompile": "blocked_pending_manufacturing_parameters",
+        "tokensProvider": { "input": 67423, "output": 7110, "cacheRead": 984093, "total": 1058626 },
+        "evidence": "Temp/opencode/boardx-library-agent-UnCXnM/benchmark.json",
+        "sha256": "e5c1fcbcd0a5d5e82a9d9135a38613492941898e9b1425aace75cc576d5b30a6" },
+      { "model": "gpt-6.2-astra", "route": "raw", "wallMs": 90975, "toolCalls": 26, "modelCalls": 12, "passed": true,
+        "usageReports": 11, "completeUsage": false,
+        "tokensProvider": { "input": 39822, "output": 3025, "cacheRead": 299730, "total": 342577 },
+        "evidence": "Temp/opencode/boardx-library-agent-6pafo1/benchmark.json" },
+      { "model": "gpt-6.2-astra", "route": "sdk", "wallMs": 211008, "toolCalls": 37, "modelCalls": 21,
+        "passed": false, "artifactPassed": true, "completed": false, "nativeCompile": "blocked_pending_manufacturing_parameters",
+        "usageReports": 20, "completeUsage": false,
+        "tokensProvider": { "input": 57532, "output": 6969, "cacheRead": 775316, "total": 839817 },
+        "evidence": "Temp/opencode/boardx-library-agent-B1UK51/benchmark.json" },
+      { "model": "deepseek-v4.1-flash-1214", "route": "sdk", "wallMs": 4787, "toolCalls": 0, "modelCalls": 1, "passed": false,
+        "error": "insufficient_user_quota", "tokensProvider": null,
+        "evidence": "Temp/opencode/boardx-library-agent-kgMWow/benchmark.json" }
+    ]
+  }
+}

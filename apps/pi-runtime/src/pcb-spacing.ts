@@ -93,12 +93,13 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
   return bottomCopperSpacingRules(configuration, assignments, regionShapes, 'Track / SMD Pad', holeSpacingVerified)
 }
 
-export type BottomCopperPair = 'Track / SMD Pad' | 'Track / Via' | 'Via / SMD Pad'
 export const bottomCopperCells = {
   'Track / SMD Pad': ['SMD Pad', 'Track'],
   'Track / Via': ['Via', 'Track'],
   'Via / SMD Pad': ['Via', 'SMD Pad'],
+  'Via / Via': ['Via', 'Via'],
 } as const
+export type BottomCopperPair = keyof typeof bottomCopperCells
 
 export function bottomCopperSpacingRules(configuration: unknown, assignments: unknown, regionShapes: unknown,
   pair: BottomCopperPair, holeSpacingVerified = false) {
@@ -121,7 +122,7 @@ export function bottomCopperSpacingRules(configuration: unknown, assignments: un
     }
     const nativeGap = cell(rowKind, columnKind)
     // Native tables are lower triangular; take the larger value if a mirror is present.
-    const mirroredGap = pair === 'Track / SMD Pad' ? undefined : cell(columnKind, rowKind)
+    const mirroredGap = pair === 'Track / Via' || pair === 'Via / SMD Pad' ? cell(columnKind, rowKind) : undefined
     const gaps = mirroredGap === undefined ? [nativeGap] : [nativeGap, mirroredGap]
     const scale = value?.unit === 'mm' ? 1_000_000 : value?.unit === 'mil' ? milNm : 0
     if (!scale || table?.status !== 1 || gaps.some(gap => typeof gap !== 'number' || !Number.isFinite(gap) || gap < 0 || gap * scale > 1e9)) {

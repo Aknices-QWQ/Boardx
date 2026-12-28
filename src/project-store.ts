@@ -4,6 +4,7 @@
 
 import type { UserQuestionRequest, UserQuestionResult } from '../shared/user-question'
 import type { DrawingMode, SheetReceipt, SheetReviewGroup } from '../shared/schematic-history.js'
+import type { SipiReceipt } from './SipiResult'
 
 export type DesignStages = { requirements: string; components: string; schematic: string; simulation: string; pcb: string }
 export type DesignModelMetric = {
@@ -36,10 +37,13 @@ export type ToolActivity = {
   result?: string
   modelResult?: string
   pcbNotice?: string
+  sipi?: SipiReceipt
+  simulationRunId?: string
   sheetReceipt?: SheetReceipt
   sheetReview?: SheetReviewGroup
   sheetError?: string
   durationMs?: number
+  diagnosticEventId?: string
 }
 export type ChatTimelineItem =
   | { type: 'text'; content: string }
@@ -59,6 +63,7 @@ export type Run = {
   metrics?: DesignModelMetric[]
   currentStage?: string
   designRunId?: string
+  diagnosticRunId?: string
   question?: UserQuestionRequest
   paused?: boolean
   workflowId?: string

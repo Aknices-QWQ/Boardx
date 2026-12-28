@@ -80,7 +80,7 @@ flowchart LR
 | `pcb_sdk_run` | Agent 用 `{target, snapshotId, scope, source? , scriptPath?}`，源码或文件二选一；也可仅传 `{target, planId}` 重放已有计划。 | 解释受限 `run(project, pcb)` 并独立复验，返回计划 ID、候选或拒绝原因。 |
 | `pcb_sdk_run` 发布副本 | `{target, planId, publish:{artifactId,directory}}`；只读核对可在 `publish` 内加 `checkOnly:true`，或传 `{target,publicationId}`。 | 将已验收副本发布到工作区内的新目录，不覆盖活动源板或现有目录。 |
 | `pcb_apply` | 拟实现 `{target, candidateId, operationId}` | 校验候选、目标、权限及版本，进入共享写入队列。当前不注册。 |
-| `pcb_history` | `{action, pcbUuid?, operationId?}`；`list`, `get`, `reconcile` | 查绑定工程的写入记录；`reconcile` 只读原会话终止回执和保存证据。自动撤销与逆候选尚未实现。 |
+| `pcb_history` | `{action, pcbUuid?, operationId?, evidenceId?}`；`list`, `get`, `reconcile`, `inspect_recovery`, `resolve_recovery` | `reconcile` 只查询原会话终止回执并核对保存证据；原会话关闭后的未决移动可以先只读核对，再经用户确认接受当前状态。自动撤销与逆候选尚未实现。 |
 
 面向 LLM 的简短指引拟通过 `load_skills` 按需加载 `pcb-sdk`。初始工具不列出全部几何原语；需要时查询签名和例子。脚本 `project` 为只读工程上下文，`pcb` 为绑定的源快照和候选工厂。以下为本地命令可读取的请求和离线夹具脚本：
 
@@ -373,7 +373,6 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 新铜接触开孔报告 `COPPER_NPTH_OVERLAP`，钻孔重叠或不足报告 `NPTH_DRILL_SPACING`。跨层同网走线终止于同一孔中心，仍报告 `CONNECTION_OPEN`；已经与开孔相交的旧铜不作为已证明的物理路径。按夹具 `hole2Hole≈0.300 mm` 复验，8.5 mil 边缘间距违规、17.5 mil 通过；8.5 mil 的原生试验在发写入前拒绝，副本字节未变。绕孔经两枚真正的镀通过孔连接 `C1.2 → U1.2 / GND`，保存重开后路径匹配，NPTH 对照仍为 **2/2**，DRC **42→42、零新增**。证据见本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/` 的 `sdk-npth-manufacturing.json`、`sdk-npth-explicit-spacing.json`、`sdk-npth-native-gap-rejected.json` 和 `sdk-npth-bypass-trial.json`。
 
-
 现有 `pcb_operations` 写入通过 [SQLite 账本](../apps/pi-runtime/src/pcb-write-journal.ts) 在发送前登记全局工程级待完成操作。明确传相同 `operationId` 和同一请求可回读原回执；同 ID 不同请求拒绝。发生不明结果时写入保护持续跨进程。隔离工程实测 CLI 超时后器件移动迟到执行：重开账本拒绝后续写入；`pcb_history/reconcile` 从原会话取得终止回执并独立核对活动对象与保存版后恢复，重试同 ID 只回读同一结果。会话列表确认原会话缺失时，返回 `recoveryState: original_session_unavailable` 并保留待核对状态；打开同一工程的新会话也不能替代原会话的终止回执。没有终止回执，或保存证据不一致时继续阻止写入。该恢复只验证已发生的动作，不把未知草稿状态转成写入许可。
 
 **原会话关闭后的实机验收：**在新的 `.eprj3` 隔离副本里，经 `pcb_operations` 实际将 C1 从 628 移至 629 mil。试验驱动独立保存 EDA 返回的成功回执，故意不交给 Boardx，再关闭原 EDA 会话及 SQLite 连接。重开工程时会话 ID 已改变，`.epcb2` 与画布仍匹配，C1 仍在 629 mil；重开 SQLite 后原操作保持 `reconcile_required`，`pcb_history/reconcile` 在新会话开板前后都报告 `original_session_unavailable`。重复原请求只返回账本中的待核对回执，新的操作 ID 被拒绝，原生命令总计只发送一次。源工程和用户会话未变。证据保存在本机临时目录 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-original-session-loss-full-evidence.json`。本试验验证保留未决状态和防重发，未验证原会话丢失后解除写入保护。
@@ -385,6 +384,8 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 **器件放置的恢复证据：**`placeComponent` 每次只处理单个器件。原会话关闭后，要求请求姿态（坐标、铜层、角度）唯一匹配活动画布中的器件；画布器件与库 UUID 必须匹配原请求，画布器件与封装 UUID 必须匹配同一图元 ID 的 `.epcb2` 属性。无唯一匹配、器件或封装不符、保存版不一致时继续暂停。匹配只证明当前保存状态，不证明原命令结果。用户显式接受后既不重发原请求，也不自动补做后续放置。
 
 **放置序列部分落盘实机验收：**嘉立创离线隔离副本通过 `pcb_operations` 放置首件 R0603。试验驱动在首件原生保存后、操作回读前注入失败，截留回执；第二次独立放置被未决账本拦截。关闭原会话后用新会话核验：器件 **9→10**、焊盘 **50→52**；唯一新增 R3（`0f2213314ac1aa97`）在 `(1040, -335) mil`、顶层、90°，器件和封装 UUID 在保存版与画布一致。通过真实 Boardx 提问事件提交模拟选择，拒绝保持暂停，显式接受后重取证并保存 `resolved_by_user`、`originalOutcome: unknown`。重开 SQLite 后旧 ID 只回读同一回执，新 ID 可登记，未执行第二次放置。原请求发送 **1 次**、恢复期间 EDA 写入 **0 次**，源工程、用户会话和恢复期副本文件未变。独立校验磁盘摘要及 SQLite 回执，证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-partial-placement-recovery-verified.json`。
+
+嘉立创隔离夹具用同一个未决操作及独立账本副本验证：只读读出 C1 位于 `(629, -467) mil`、保存版与画布匹配；错误证据拒绝，拒绝确认保持暂停，接受并复查后账本持久保存 `resolved_by_user`，新操作可登记，恢复过程中 **0 次原生写入**。正式工程定位逻辑实测在板文件未变的情况下仍拒绝重开前的会话证据，新证据才可确认。试验通过 Boardx 提问事件与回答校验链路提交模拟选择，未实测桌面点击。原板、副本文件、原始账本和用户会话均未变。
 
 **隔离原生试验入口：**Agent 可通过 `pcb_sdk_run {target, planId, trial:true}` 触发；操作者也可运行 `npm --silent --prefix apps/pi-runtime run pcb_sdk_trial -- <workspace> <manifest.eprj3> <projectUuid> <pcbUuid> <planId>`。入口在 `%LOCALAPPDATA%\Temp\opencode` 下复制工程文件并校验源工程不变，只在新建且归属经核验的 `OFFLINE + headless` CLI 会话中写入试验副本。只接受无本地硬违规、范围受限的顶层直角移动和双面直线，或两层板普通通孔与走线。复核实际焊盘、指定图元、未修改对象、必需端点连通、完整 DRC 差异、保存版语义及关闭重开一致。该入口不针对原工程下发写入，并返回 `readyForWrite: false`。所有副本与试验/失败回执保留在临时目录供检查。
 
@@ -432,7 +433,7 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 | 场景 | 已验证 | 待验证 |
 | --- | --- | --- |
-| PCB01–PCB02：快照与几何 | 活动采集、历史回读、保存版绑定、真实板框及挖孔；顶面简单贴片焊盘和经制造核验的实心单层多边形；两层板上的同心圆孔、椭圆外铜镀槽孔、独立圆形 NPTH，以及独立和顶面封装内的直角无残铜 NPTH 槽。 | 其他偏心孔、带残铜或非直角 NPTH 槽、封装内圆形 NPTH 及特殊焊盘；封装内嵌铜、底面原生变换的一致映射。 |
+| PCB01–PCB02：快照与几何 | 活动采集、历史回读、保存版绑定、真实板框及挖孔；顶面简单贴片焊盘、制造核验的实心单层多边形和底面正交矩形、长圆贴片焊盘；两层板上的同心圆孔、椭圆外铜镀槽孔、独立圆形 NPTH，以及独立与顶底面封装内的直角无残铜 NPTH 槽；封装内嵌正交圆头铜线。 | 其他偏心孔、带残铜或非直角 NPTH 槽、封装内圆形 NPTH 及特殊焊盘；封装内嵌填充等其他铜形。 |
 | PCB03–PCB04：候选和负例 | `DECPL-2L` 可复现；候选按目标、基线和范围复验；越界、跨网接触、缺证据不放行；区分铜环、孔内空区和非镀孔；制造核验的实心覆铜岛支持接触、避空和铜间距检查。 | 曲线及网格覆铜、重铺后的原生路径、更复杂结构及嘉立创通孔规则的完整解析。 |
 | PCB05、PCB08：写入与核验 | 隔离副本中的移动、精确走线、物理路径、原生线宽规则、DRC 差异、命令组提交及撤回、磁盘语义、关板重开。 | 用户活动工程中的候选提交；重复/相邻线段引起的原生合并和分段等价。 |
 | PCB06–PCB07：并发与恢复 | 模拟草稿和活动板变化拦截、真实 CLI 迟到回执；实机验证原会话关闭后的器件移动、放置序列和直线走线部分落盘，显式接受当前保存状态后解除暂停、原请求不重发；单次 `invoke` 命令组仍会纳入另一个客户端的编辑。 | 生产环境独占编辑或操作级事务能力；其他操作类型及无法核验保存版的部分落盘恢复。 |

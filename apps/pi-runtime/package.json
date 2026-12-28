@@ -13,7 +13,10 @@
     "pcb_sdk_trial": "tsx src/pcb-sdk-trial.ts",
     "pcb_sipi": "tsx src/pcb-sipi.ts",
     "test:sipi": "tsx --test src/pcb-sipi.test.ts",
-    "test": "tsx --test src/agent-policy.test.ts src/ai-models.test.ts src/ask-user.test.ts src/chat-history-store.test.ts src/design-document-write-lock.test.ts src/design-memory.test.ts src/design-orchestration-store.test.ts src/easyeda-pcb.test.ts src/pcb-inspect.test.ts src/pcb-saved-source.test.ts src/pcb-sdk.test.ts src/pcb-top-polygon.test.ts src/foreground-design.test.ts src/foreground-review.test.ts src/hardware-design-graph.test.ts src/ngspice.test.ts src/prompt-skills.test.ts src/research.test.ts src/sch-dev-capture.test.ts src/schematic-query.test.ts src/temporal-workflow-tool.test.ts src/toon-tool-results.test.ts src/python-runtime.test.ts src/schematic-layout.test.ts src/schematic-sdk.test.ts",
+    "sch-dev": "node src/sch-dev/cli.mjs",
+    "test:library": "tsx --test src/library-sdk.test.ts",
+    "test:simulation": "node --import tsx --test --test-concurrency=1 src/ngspice.test.ts src/simulation-experiment.test.ts ../../tests/simulation_runtime.test.mjs",
+    "test": "tsx --test src/agent-policy.test.ts src/ai-models.test.ts src/ask-user.test.ts src/chat-history-store.test.ts src/design-document-write-lock.test.ts src/design-memory.test.ts src/design-orchestration-store.test.ts src/easyeda-pcb.test.ts src/pcb-inspect.test.ts src/pcb-saved-source.test.ts src/pcb-sdk.test.ts src/pcb-top-polygon.test.ts src/foreground-design.test.ts src/foreground-review.test.ts src/hardware-design-graph.test.ts src/ngspice.test.ts src/simulation-experiment.test.ts src/prompt-skills.test.ts src/research.test.ts src/sch-dev-capture.test.ts src/schematic-query.test.ts src/temporal-workflow-tool.test.ts src/toon-tool-results.test.ts src/python-runtime.test.ts src/schematic-layout.test.ts src/schematic-sdk.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

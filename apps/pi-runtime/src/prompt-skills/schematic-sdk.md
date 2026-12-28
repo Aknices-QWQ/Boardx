@@ -1,6 +1,6 @@
 ## Boardx 技能：原生 Schematic SDK 脚本
 
-本地 `.eprj3` 工程的布局、器件放置、连线优先走 `schematic_sdk_run`。旧 `schematic_layout` / `schematic_write` 用于 SDK 未覆盖的功能。先用 `schematic_operations` 的 `get_context` 读取 `projectUuid` 和 `sheetId`；不要猜测目标。
+本地 `.eprj3` 的摆件与连线用 `schematic_sdk_run`。SDK 未覆盖的编辑用 `schematic_write`；旧 `schematic_layout` 用于其相对约束预览。若只需要 ID，调用 `schematic_operations` 的 `{"action":"get_target"}`，把返回的 `target` 直接传给 SDK。它不切页、不读网表、不能解除未决写入；未决活动页用完整 `get_context` 回读。已有核实的目标时直接复用。
 
 规划其他页时，先用 `schematic_operations` 的 `list_objects` 和 `directoryOnly: true` 获取页目录。页名可能重复，按 **原理图名 / 页名** 匹配 UUID，再对每个目标调用 `get_saved_revision`，传 `target: {projectUuid, sheetId}`。这是只读版本查询，不切页，也不证明某区域为空。用户已明确目标是空白测试页且只需版本时，到此即可。确实需要保存版几何时才用 `query_graph`，一次只查一页，`start.kind` 只选 `component`、`pin` 或 `wire`，`select.fields` 使用明确字段；不要让它猜区域、标签、障碍物、边框或网表。例如 `{"action":"query_graph","graph":{"version":1,"source":"saved_file","target":{"projectUuid":"实际工程UUID","sheetIds":["目标图页UUID"]},"steps":[{"id":"parts","start":{"kind":"component"},"select":[{"from":"start","as":"part","fields":["id","designator","x","y"]}]}]}}`。查询不可用时按限制收窄输入，不用相同查询反复试探，也不自动改查实时画布。同类查询可复用 `snapshotId`。
 
@@ -14,7 +14,7 @@
 
 ### 先规划，再写入
 
-1. **逐脚定义连接。** 用 `search_devices` 查立创 C 编号，再用 `query_graph` 的 `libraryObjects: [{type: "device", id, libraryUuid, pins: true}]` 或 SDK `project.resolve_device(lcsc)` 查真实符号引脚。根据器件定义核对电源和极性，列出网络与 `(位号, 引脚号)`。把短局部线、页内公共母线和跨页接口区分开。多页先确定网络由谁驱动、在哪页接收、哪些成员会在后续批次出现；在最终核验前不把还没出现的对端当成已连通。`scope: "schematic"` 会核对所在原理图的全部网络，多页增量通常用 `specified`；对尚未形成的跨页网，先核验已完成的本地电路，待两端都完成后用网表补验完整成员。
+1. **逐脚定义连接。** 用 `search_devices` 查立创 C 编号；有多种器件时一次传 `queries: ["<关键词1>", "<关键词2>"]` 和每词 `limit`，结果按搜索词分组，分别检查 `devices` 或 `error`。再用 `query_graph` 的 `libraryObjects: [{type: "device", id, libraryUuid, pins: true}]` 或 SDK `project.resolve_device(lcsc)` 查真实符号引脚。根据器件定义核对电源和极性，列出网络与 `(位号, 引脚号)`。把短局部线、页内公共母线和跨页接口区分开。多页先确定网络由谁驱动、在哪页接收、哪些成员会在后续批次出现；在最终核验前不把还没出现的对端当成已连通。`scope: "schematic"` 会核对所在原理图的全部网络，多页增量通常用 `specified`；对尚未形成的跨页网，先核验已完成的本地电路，待两端都完成后用网表补验完整成员。
    已核实为当前工程库的器件可用 `project:<器件 UUID>`，同一个标识传给 `project.resolve_device`、`layout.component` 和 `sch.add`；使用的是器件 UUID，不是符号或封装 UUID。离线库查不到料号时先区分本地缓存、在线目录和当前工程库；不能用搜索返回的近似名称代替指定型号。
 2. **安排主路径和辅助区。** 输入、保护/处理和输出按阅读顺序靠拢，配套去耦靠对应供电脚，配置和回流有自己的通道。重复电路采用可对应的器件顺序和方向；留出接口扇出及位号、参数、标题的占用，再按实际边缘收紧器件。不要把主通路分散到整页、用空白填满图纸，或为了机械等距牺牲短直连。
 3. **用现有布局函数确定坐标。** `layout.component(ref, lcsc, rotation=..., mirror=..., visual_text={"top": [...]})` 取得真实几何，预留附加文字；`layout.place(item, at=..., anchor="origin" | "body_center" | "visual_center")` 建立基准。用 `align_y(a.pin(...), b.pin(...), anchor="point", on_grid=True)` 对齐水平直连的引脚（垂直直连用 `align_x`）；排齐器件本体用 `anchor="body_center"`。重复子电路可用 `layout.group(items, direction="horizontal", gap=...)` 整体安排，组内电气对齐用 `cross_anchors`，不要分别拉散组员。检查 `layout.solve()` 的 `positions`、`visual_bounds` 与计划的走线通道；求解无重叠不代表导线或文字已通过。对齐后检查真实端点在栅格上且仍满足预期方向；不要假定不同库件的原点对齐就能直连。
@@ -24,7 +24,7 @@
 
 脚本入口是 `run(project, sch)`；`sch` 已经是目标 `Page`，直接调用 `sch.layout`、`sch.add` 和 `sch.trace`，没有 `sch.page`，也无需另开工程或调用 CLI。先用工作区文件工具保存到 `scripts/schematic/`，再把相对路径和真实 `target` 交给 `schematic_sdk_run`；目录已存在时可随调用附 `source` 新建文件。现有脚本传路径即可。先在脚本内完成器件解析和布局预检，再开始新增图元。纳入 `expectedConnectivity` 的连接应按需求预先确定，不能从写完之后的实际网表反推。未确认、超时或部分执行时先回读，禁止重放或盲目补写。
 
-活动页的脚本执行上限为 120 秒。复杂图页按功能拆成独立脚本，用 `sch.components` 属性取已放置器件（它是列表，不是函数）。器件放置、属性写入和每组导线都可能触发原生操作及读回；先以少量图元测得本机耗时，再据此控制每一批的大小。续画从已保存图页、回执和缺失网络开始，不重复放置已经存在的器件，也不要用换 `key` 的方式跳过未知写入的核对。
+活动页每次脚本执行上限 120 秒。多页设计先分开提交放置与接线标注，先拿到放置回执与实际引脚，再按需要分接线批次；不要在同一批里包下整页的布局、放置、布线、标注和出图。一条导线已有 `net` 时，不再加同名标签。`sch.components` 列出已放置器件，`part.pins` 列出真实引脚（两者都是属性）。遇到数字脚名或重名，规划与实图都可用 `item.pin("1", by="number")` 或 `item.pin("IN", by="name")`；名称不区分大小写，多个匹配会报错。实图 `pin.position` 是可直接用于 `sch.trace` 的 `(x, y)`，单位 10 mil，X 向右、Y 向上；不要再旋转、镜像或吸附真实引脚。续画从确认落盘的图页和缺失网络开始，不换 `key` 绕过未知写入。
 
 需要核验漏接和多接时，使用 `expectedConnectivity.exactNetworks`：`{scope: "specified", networks: [{name: "VBUS", pins: [{designator: "U1", pinNumber: "1"}, ...]}]}`。`specified` 要求所列各网的成员无遗漏或多接；`schematic` 还拒绝该原理图里的其他网。未明确命名的网可以省略 `name`，按引脚集合匹配。
 

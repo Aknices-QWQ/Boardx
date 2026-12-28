@@ -1,11 +1,13 @@
 # Boardx Architecture
 
-## Delivery sequence
+## Current architecture
 
 1. **Pi Runtime** provides the independently executable agent. The Node service embeds the official Pi TypeScript SDK and uses the selected Boardx project's working directory for its chat. Tauri and React provide the desktop workbench.
-2. **MCP** adds separately permissioned EDA, component catalog, and simulation tools. The Pi runtime connects to stdio and Streamable HTTP servers from the local `.mcp.json`, lists their tools, and registers them as Pi custom tools.
-3. **LangGraph** composes requirement analysis, component selection, schematic, simulation, and PCB agents. Checkpointed graph state and approval interrupts coordinate work that must be reviewed.
-4. **Temporal** runs long-lived design workflows, retries external tool activities, records progress durably, and resumes after application or machine restarts. A Rust worker owns durable workflow orchestration.
+2. **Engineering tools** run through Boardx project binding, the official JLCEDA CLI and domain SDKs. Separate MCP integrations cover services such as the component catalog; the runtime discovers configured stdio and Streamable HTTP tools from `.mcp.json`.
+3. **Foreground design** keeps new multi-stage work in the current Pi chat. Boardx records checkpoints and write receipts, attaches independent review, and resumes through later messages with readback of uncertain writes.
+4. **Legacy design endpoints** retain LangGraph and the optional Temporal Rust worker for explicit callers. New chat tasks do not transfer to them. Asynchronous deterministic jobs such as ngspice experiments have their own runtime lifecycle and artifacts.
+
+See [Agent Runtime audit and architecture experiments](agent-orchestration.md) for the execution path, orchestration choices and measured results.
 
 ## Runtime boundaries
 
@@ -14,7 +16,7 @@
 - `apps/pi-runtime` runs as a local Node process. It embeds Pi, connects configured MCP servers, provides component research, and hosts the LangGraph design graph.
 - `apps/pi-runtime/src/research.ts` defines `ResearchPlanner`, `ResearchProvider`, and `ResearchFetcher` contracts. The UI calls the local search and extraction API, while providers can be adapted to MCP tools without coupling search logic to the workbench.
 - LangGraph is a JavaScript/TypeScript state graph. Each specialist node starts a Pi session and can call MCP tools discovered at runtime.
-- `apps/temporal-worker` uses the Temporal Rust SDK. It calls the LangGraph endpoint as an activity, heartbeats during long runs, and waits for a human approval signal before completing.
+- `apps/temporal-worker` uses the Temporal Rust SDK. Its activity calls the Pi design-stage HTTP endpoint and heartbeats while waiting; the workflow retains stage checkpoints and approval signals.
 
 ## Current boundary
 

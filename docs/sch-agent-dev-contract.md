@@ -265,3 +265,95 @@ letterbox 之外的点击不命中；框选先裁到图像实际边界；图页�
 | `P3-EXPERIMENT` | SDK-only 与 Prompt-only 的成功和失败均入分母，运行期间从未触碰真实用户工程；候选经独立电气硬门及视觉审核。故意把一个任务族的回流或草稿保护降级，候选即使修好了当前用例仍被阻止（J）。 |
 
 **实施前仍需实机取证的项目：** 嘉立创原生选择和图像与几何同版能力、实际 SDK 入口加载身份及导入依赖覆盖、真实 EDA 下的开关性能对照、模型缓存预热/更多 transport 的计量覆盖。它们已有明确的降级或验收门槛，不改变本方案的工程边界和优先顺序。
+
+## 8. 实施与使用
+
+### 8.1 开启捕获和提交反馈
+
+在开发环境以 `BOARDX_SCH_DEV=1` 启动 Pi Runtime 后使用 Boardx 桌面端。`BOARDX_SCH_DEV=detail` 额外观察 `schematic.project`、`schematic.circuit`、`schematic.layout`、`schematic.netlist` 的公开 Python 方法；标准档已包含有界的 SDK → EDA 原生操作证据。关闭录制时没有诊断 worker，旧产品聊天和图页数据照常工作。自定义实验 profile 用绝对路径 `BOARDX_SCH_DEV_ROOT` 指定，桌面和 Runtime 必须使用同一 profile/端口。
+
+记录开启时，聊天回复的 **开发反馈** 和工具卡的 **反馈此步骤** 可提交文字。展开仍在执行的工具证据，面板会显示已写入的 SDK 步骤和原生耗时。详情可查看已记录的原生图片，或对同一图页版本的派生几何点选组件、引脚、线段和框选；点选重叠对象时先列出候选。允许附 PNG、保留上一视图作对照。只有截图的历史采用图像区域，控件不会为图片猜测原生对象。已保存的反馈 ID 是 Coding Agent 使用的定位入口。普通聊天备份不附带诊断引用或证据。
+
+```powershell
+# 从仓库根目录：已运行的 Runtime 需要在开启开关后重新启动。
+$env:BOARDX_SCH_DEV = 'detail'
+npm --prefix apps/pi-runtime run start
+```
+
+### 8.2 查询、标记与对比
+
+```powershell
+npm --prefix apps/pi-runtime run sch-dev -- feedback list --state open
+npm --prefix apps/pi-runtime run sch-dev -- feedback show <反馈ID>
+npm --prefix apps/pi-runtime run sch-dev -- tool call <调用ID> <运行ID> --project <项目ID>
+npm --prefix apps/pi-runtime run sch-dev -- event show <事件ID> --project <项目ID> --section observed
+npm --prefix apps/pi-runtime run sch-dev -- sheet diff <前态几何事件ID> <后态事件ID> --project <项目ID>
+npm --prefix apps/pi-runtime run sch-dev -- run stats --project <项目ID> --last 10
+npm --prefix apps/pi-runtime run sch-dev -- feedback resolve <反馈ID> --project <项目ID> --state investigating --reason "已关联同一调用的实际请求"
+```
+
+只读查询可以在 Runtime 和 EDA 均已退出时执行。结案或导出前按需要筛选具体证据；`evidence export` 默认预览，`--to` 只创建新文件。界面内的 SDK `native.started` 是进入适配器，`native.dispatching` 表示适配器即将发出有副作用的原生请求，`native.returned` 只表示原生调用返回，最终是否保存或核验以 `sheet.state` 和原生回执为准。`python.returned_or_unwound` 是 Python profiler 的退出点，不能仅凭返回值判定成功。脚本正常 `runpy` 路径明确标 `loaded_bytes_not_observed`；带 `scriptRevision` 的准备路径记录已校验的实际编译字节摘要。图片内容按 digest 关联 `model.request` 实际送出的 PNG，未捕获或被版本保护拒绝的内容不会补造。诊断模块不触发自动布线。
+
+### 8.3 隔离模型实验
+
+`experiment check` 校验计划；`experiment run ... --live --to ...` 才会启动实际实验。每个版本指向一个干净且具备实验预算支持的本地 Git checkout；候选只提供受测 Runtime，基线和候选共用发起端的用例与评分器。每次尝试使用独立临时资料目录、Pi profile、端口及嘉立创离线工程。无法确认系统代理或本机配置时实测脚本会中止。报告按次更新，记录未取得终态的尝试、每组具体 commit、评分器与用例摘要、模型配置指纹、独立网表/DRC、全尝试与成功样本的可见 Token、图面待人工评价和跨族回归。模型配置不一致的样本不进入配对。`maxWallSeconds` 是启动尝试和模型请求的预算，已经发生的 EDA 回读与清理仍可结束；`maxTokens` 在已报告总量到达上限后阻止新请求，不能中途收回 provider 已生成的 token。
+
+```json
+{
+  "variants": { "baseline": "C:/work/boardx-base", "sdk-only": "C:/work/boardx-sdk" },
+  "cases": ["A", "B", "C"],
+  "fixtures": { "A": "C:/work/fixtures/DrawingLab-A-123abc" },
+  "repetitions": 3,
+  "maxTurnSeconds": 600,
+  "maxWallSeconds": 10800,
+  "maxModelCalls": 50,
+  "maxTokens": 450000
+}
+```
+
+`fixtures` 可选。路径指向隔离测试工程目录，允许相对于计划文件；每次都复制到新的目录，不复用旧运行或未决回执。报告记录初态文件摘要，若开跑前发现夹具文件变化，该次尝试记为未评估。未提供模板的用例会创建新离线工程。
+
+```powershell
+npm --prefix apps/pi-runtime run sch-dev -- experiment check plan.json
+npm --prefix apps/pi-runtime run sch-dev -- experiment run plan.json --live --to new-report.json
+npm --prefix apps/pi-runtime run sch-dev -- experiment compare new-report.json
+```
+
+### 8.4 实现范围与覆盖状态
+
+- 公共聊天、复核、已知压缩/重试、工具原始/投影证据、核心 SDK、画布读回、后台保存版、桌面反馈/截图和分段 CLI 已接到产品链。已有的历史且无运行记录时只能读取旧聊天最小摘要。全程使用现有防重复写和草稿保护；不将诊断数据作为写入恢复基线。
+- 存储以 SQLite 索引及 Worker 批写，内容文件按同项目摘要去重。保存反馈可验证项目/轮次/锚点；读取一个过期的载荷有缺失原因。项目范围核验和本机 Tauri 令牌不能防御拥有同一用户文件权限的代码。后续真实工作负载的开启/关闭时延对照仍是验收项。
+- 已有 EDA 回读在安全的隔离工具入口内才能关联到当前 trace。当前未对遗留 Temporal、所有直接写入/恢复入口和 GUI 手工编辑自动建立因果链。原生画布直接选择和导出图精确像素→对象映射保留为可选实机能力；Boardx 派生图支持结构选择，原生截图采用区域标注。实验 CLI 现有高层用例是 A/B/C 绘图夹具及 SDK 原生用例，具体历史反馈仍须提升为合适的可分享测试资产。
+
+### 8.5 本轮工程验收证据
+
+- Pi Runtime 全量 **195/195**；设计契约、真实本机模拟 Runtime/离线重开、版本退化拦截另有 **8/8**；Runtime TypeScript 检查、前端生产构建、Tauri `cargo check --offline` 通过。
+- 嘉立创隔离副本 `BoardxSDKCases-ed9fd0af`：真实器件布局、引脚、布线及双网表通过，原生 DRC/PNG 通过。轨迹中 `wire` 有进入、派发、返回三步（该次约 2.9 秒）及独立已保存回执。共记录 72 条原生、400 条 Python、9 条图页观测。第三项器件移动/重命名时出现 `SESSION_DEAD`，记 `written=unknown`，未重发，后续用例没有宣称通过。
+- 真实模型隔离 `DrawingLab-A-d690b45`：系统代理路径已观测，4 次可计量请求共 78,914 Token；在 `read_image` 达到任务时间上限，无确认保存结果。恢复后在隔离诊断库提交测试反馈 `7be6291a-e305-4b33-8938-f9013c920fe4`，关联原工具开始、对应的模型请求、HTTP 回应及模型结果；标为 `interrupted`，没有工具结束或原理图成功记录。这证明取证可工作，不代表绘图任务验收通过。
+- 增量采集已验证运行中可见、跨读取的 UTF-8 字符完整、残行不会伪造返回事件。离线查询通过超过 80 条 SDK 步骤的夹具核对到最终保存与工具终态。通过浏览器模拟桌面桥验证实时更新、重叠引脚候选、斜线框选、原生 PNG 区域及保存表示；实际 Windows Tauri 窗口流程待验收。
+- 第二次真实嘉立创隔离副本 `BoardxSDKCases-b29e39a1` 再次通过 `SDK-LIVE-01/02`（74 条原生、400 条 Python、9 条图页观测）。`SDK-LIVE-03` 的原生回执报告移动及重命名各 1 项；`.esch2` 独立读到 `R44 @ (460,590), 90°`，但活动画布回读仍为旧版，不能采信产品原 `unchanged` 回执。现有逻辑在已派发的 SDK 写入后遇到不变画布时核对保存版，仅在无草稿的情况下尝试同步并重新读回；无法确认时保留待核对状态。后续两个新隔离会话都在创建夹具阶段超时，修复和 `SDK-LIVE-03–06` 尚无完整实机通过证据。真实 EDA 性能开关对照、完整模型候选配对也待验收。
+
+### 8.6 桌面、历史图面与 SDK 复验
+
+- 实际 Windows Tauri/WebView2 使用独立聊天数据库、诊断配置和已录制夹具：打开历史回复的「开发反馈」，查看 43 ms 原生返回事件，选择派生图上的 R1，获得反馈 `cd1077bd-ec3f-4867-bfa5-ecdf3bbcb3f0`。关闭桌面及 Runtime 后，CLI 回读到同一运行、图元和版本。证据为 `boardx-sch-tauri-3qAbCL/result.json`，本次桌面图面来自夹具记录。
+- 第二次实际桌面测试在独立端口复验图元标注并以原生图像事件夹具保存截图区域 `(0.25,0.25,0.5,0.5)`，反馈 `0c650ea4-3ed6-40f9-94ed-3ddd049795e7`；停机 CLI 仅返回像素比例与图像事件 ID。证据为 `boardx-sch-tauri-bNPEE4/result.json`。
+- 真实模型 D 的 `TEST OUT` 写入已由[原理图 SDK 实验](schematic-sdk-audit.md)完成。复制该轮诊断库，在 J42 图元上补一条测试反馈 `fe088673-1123-4e94-8e45-0aeddf7e486d`，停机后凭 ID 查到实际发起写入的模型请求、SDK 原生步骤、工具终态及 `saved:true, verified:true` 的回执 `1798420712588-a8cd3fc4-92e0-4b3e-a4c2-fb5f4c7358c4`。`relatedRefs` 指出确切关联，附近的其他活动仅作上下文。证据为 `boardx-sch-feedback-D-3AuA46/offline-proof.json`。此验收与候选配对评分独立。
+- 当前代码在新的嘉立创离线副本 `boardx-sdk-cases-nKOMYv` 实测通过 `SDK-LIVE-03`：R44 移至 `(490,590)`、旋转 `180°` 并改名 R45，图元 ID 保持，画布与 `.esch2` 差异为零；回执 `1798468017227-79143a4c-a28f-45d2-b7b9-21cf13fc2d73`。其 04 在执行前因另一个会话的工程身份无法核实而拒绝，P2 文件哈希未变。另一个新副本 `boardx-sdk-cases-MIZmad` 再次通过 03；在 04 保存三件器件及一组导线后，下一个原生 `project` 读回因无效句柄失败。回执 `1798470636972-e161a763-340e-41d5-91c1-68a6fba668dd` 保留 `written:partial, saved:true, verified:false, pendingVerification:true`；从磁盘核对实际四个新增图元，保留副本，未重放。此前 `boardx-sdk-cases-iENg0H`、`boardx-sdk-cases-wfNWiI`、`boardx-sdk-cases-jWaCzx` 有 04–06 的分段通过记录，不能代替当前代码的复验。
+
+在 `apps/pi-runtime` 从已经保存了 SDK_PAIR、R41/R42/R44 且 P2 未绘制的隔离夹具复跑。驱动始终复制源文件，并在发起 SDK 操作前验证工程身份和图页状态：
+
+```powershell
+$env:BOARDX_SCH_BENCH_VISIBLE = '0'
+node --import tsx ../../tests/schematic_sdk_live.mjs '<隔离夹具>.eprj3' receipts
+node --import tsx ../../tests/schematic_sdk_live.mjs '<隔离夹具>.eprj3' background
+node --import tsx ../../tests/schematic_sdk_live.mjs '<隔离夹具>.eprj3' draft
+node --import tsx ../../tests/schematic_sdk_live.mjs '<隔离夹具>.eprj3' compare-capture
+```
+
+`compare-capture` 是在同一只读图页上交错测量录制关闭与标准档，各三次；核对原生引脚、网表和工程文件摘要。实机 `boardx-sdk-cases-eApOpm` 六次均通过，关闭档中位数 85.227 秒（64.468–97.872），标准档 88.250 秒（68.969–88.444），仅标准档每次记录 7 条原生事件。均未写入，耗时包含会话寻址和原生回读，样本不足以估算稳定差值、写入吞吐或 p95。
+
+`draft` 的新副本 `boardx-sdk-cases-Oo8DDm` 通过 `SDK-LIVE-06`：向 P1 添加隔离的人工作图标记，P2 后台 SDK 因草稿拒绝，原生画布的标记仍存在，P1 与 P2 保存文件分别与源 SHA-256 一致。失败回执不含任何原生 SDK 派发。
+
+随后 `background` 在新副本 `boardx-sdk-cases-F9G1xO` 通过 `SDK-LIVE-04/05/06`。P2 后台写入回执 `1798471252061-85dd96a2-3587-43e4-8d52-6ae48a33205c` 确认落盘，双网表独立识别 `R51.2`、`R52.1`、`R53.1`，比合同多一脚，故该批保持待核验。撤回回执 `1798471477535-96111659-3e83-4468-9561-e28d07878229` 通过保存与回读，P2 恢复至原图页语义版本，P1 保存字节与源完全相同。之后在 P1 制造的草稿再次拦截 P2 写入。六项 SDK 实机用例现已分批覆盖；先前受阻和部分落盘的副本仍保留独立记录。
+
+后台保存版 `sheet.state` 明列 `written`、`saved` 和 `verified:false`；账本成功写入后，另记录 `sheet.receipt` 的 `end`、`verified` 或 `reverted` 阶段。已有记录仍可从工具结果读取原回执；无终态的派发不能作为保存或核验凭据。

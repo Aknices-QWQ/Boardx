@@ -9,12 +9,33 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { createPcbSdkTool, runTrustedPcbSdk } from './pcb-sdk.js'
-import { checkDrillSpacing, readTrackConstraints, readViaConstraints, runPcbSdkTrial } from './pcb-sdk-trial.js'
+import { checkBottomViaSpacing, checkDrillSpacing, readTrackConstraints, readViaConstraints, runPcbSdkTrial } from './pcb-sdk-trial.js'
 import { inspectPcbPublication, movePcbCopyWithoutReplace, publishPcbCopy, registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
 import { bottomCopperSpacingRules, bottomPadSpacingRules } from './pcb-spacing.js'
 
 const target = { projectUuid: 'project', pcbUuid: 'board' }
 const areaNm: [number, number][] = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]]
+
+test('bottom Via / Via checks candidate-to-existing and candidate-to-candidate copper separately from drills', async () => {
+  const via = { id: 'draft-via-1', kind: 'via' as const, net: 'GND', centerNm: [20_447_000, -4_257_040], sizeNm: [762_000, 762_000] }
+  const other = { ...via, id: 'reference-via', net: '+3V3', centerNm: [21_564_600, -5_461_000] }
+  const nets = [via.net, other.net].map(name => ({ name, type: 'net', 'Safe Spacing': 'default' }))
+  const selectors = [other, via].map(({ net }) => ({ name: net, type: 'net' }))
+  const pairs = [{ net1: selectors[0], net2: selectors[1], rule: 'via-pair' }]
+  const rule = (gap: number, isSetDefault: boolean) => ({ isSetDefault, unit: 'mm', row: ['Track', 'Via'], column: ['Track', 'Via'],
+    tables: { '1': { status: 1, content: [[0.1], [0.1, gap]] } } })
+  const check = (gap: number, existing = [other], candidates = [via]) => checkBottomViaSpacing(target, {
+    objects: { regions: { status: 'observed', value: [] } },
+    rules: { status: 'observed', value: { spacingAssignments: { nets, pairs, regions: [] },
+      config: { Spacing: { 'Safe Spacing': { default: rule(0.15, true), 'via-pair': rule(gap, false) } } } } },
+  } as Parameters<typeof checkBottomViaSpacing>[1], existing, candidates, false)
+  assert.deepEqual(await check(0.3999992), [{ rule: 'via-pair', source: 'netPair', selectors, clearanceNm: 400_000 }])
+  const violation = { rule: 'via-pair', source: 'netPair', selectors, clearanceNm: 1_200_001,
+    viaId: via.id, otherViaId: other.id, nets: [via.net, other.net], gapNm: 880_726 }
+  await assert.rejects(check(1.20000014), { spacingViolation: violation })
+  await assert.rejects(check(1.20000014, [], [other, via]), { spacingViolation: violation })
+  assert.equal(await check(1.20000014, [{ ...other, net: via.net }]), undefined)
+})
 
 test('bottom via spacing reads native cells without inheriting track-to-pad precedence', () => {
   const table = (gap: number, isSetDefault = false) => ({ isSetDefault, unit: 'mm', row: ['Track', 'Via'], column: ['Track', 'Via'],

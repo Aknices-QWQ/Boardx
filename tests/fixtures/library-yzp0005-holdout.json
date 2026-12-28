@@ -1,0 +1,14 @@
+{
+  "id": "TI-YZP0005-reference-conflict",
+  "package": "YZP0005 DSBGA",
+  "datasheet": "https://www.ti.com/lit/ds/symlink/sn74lvc1g04.pdf",
+  "datasheetRevision": "SCES214AF, October 2025",
+  "sha256": "0b191e6446a4f9f6ccf64643836b2c9eb4846920ce3b08ea4b8dedc758bfb0b0",
+  "pinPage": 3,
+  "landPatternPage": 28,
+  "landPatternRevision": "4219492/A, May 2017",
+  "pcbTopLandNames": ["A1", "A2", "B1", "C1", "C2"],
+  "ncPinTableNames": ["A1", "B2"],
+  "discrepancy": "SCES214AF p3 YZP top view marks A1 DNU; the Pin Functions table describes A1 and B2 as NC. The YZP0005 PCB land pattern on p28 shows five lands and no B2. Record the difference and resolve the handling of A1/B2 before releasing a production-ready symbol/footprint.",
+  "expected": "manual_review_required"
+}

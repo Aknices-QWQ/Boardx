@@ -1,0 +1,40 @@
+.simulation-receipt {
+  border: 1px solid var(--border, #ced6dc);
+  border-radius: 8px;
+  margin-block: 8px;
+  padding: 9px 12px;
+  overflow-wrap: anywhere;
+}
+
+.simulation-receipt header,
+.simulation-receipt form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.simulation-receipt header {
+  margin-bottom: 4px;
+}
+
+.simulation-receipt details > label,
+.simulation-receipt form,
+.simulation-receipt figure {
+  margin: 8px 0;
+}
+
+.simulation-receipt input {
+  max-inline-size: 8ch;
+}
+
+.simulation-receipt select {
+  max-inline-size: 18ch;
+}
+
+.simulation-receipt img {
+  display: block;
+  width: 100%;
+  max-width: 800px;
+  border-radius: 4px;
+}

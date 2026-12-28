@@ -16,6 +16,7 @@ ROUND_RECT = ("%AMRoundRect*1,1,$1,$2,$3*1,1,$1,$4,$5*1,1,$1,0-$2,0-$3*1,1,$1,0-
               "20,1,$1,$2,$3,$4,$5,0*20,1,$1,$4,$5,0-$2,0-$3,0*20,1,$1,0-$2,0-$3,0-$4,0-$5,0*"
               "20,1,$1,0-$4,0-$5,$2,$3,0*4,1,4,$2,$3,$4,$5,0-$2,0-$3,0-$4,0-$5,$2,$3,0*%")
 NUMBER = r"-?\d{1,4}(?:\.\d{1,5})?"
+DRILL_DECIMAL = r"-?\d{1,4}\.\d{1,5}"
 LANDS = {"1": (-1300000, 950000), "2": (-1300000, 0), "3": (-1300000, -950000),
          "4": (1300000, -950000), "5": (1300000, 950000)}
 STENCIL_LAYER = "Gerber_TopPasteMaskLayer.GTP"
@@ -250,26 +251,36 @@ def verify_npth_slot(archive, anchor, tolerance):
         raise ValueError("expected exactly one non-plated drill file")
     if archive.getinfo(name).file_size > 50_000:
         raise ValueError("oversized drill layer")
-    lines = archive.read(name).decode("ascii").splitlines()
-    if ";TYPE=NON_PLATED" not in lines or not any(line.startswith("METRIC,LZ,") for line in lines):
-        raise ValueError("expected metric, explicitly non-plated Excellon output")
-    tools = {match[1]: int(Decimal(match[2]) * 1_000_000) for line in lines
-             if (match := re.fullmatch(r"T(\d{2})C(" + NUMBER + ")", line))}
-    active = None
-    slots = []
-    for line in lines:
-        if match := re.fullmatch(r"T(\d{2})", line):
-            active = match[1]
-        elif line.startswith(("X", "Y")):
-            match = re.fullmatch(rf"X({NUMBER})Y({NUMBER})G85X({NUMBER})Y({NUMBER})", line)
-            if not match or active not in tools:
-                raise ValueError("unexpected hole or unsupported Excellon route")
-            x1, y1, x2, y2 = (int(Decimal(value) * 1_000_000) for value in match.groups())
-            slots.append((tools[active], sorted(((x1, y1), (x2, y2)))))
+    lines = [line.strip() for line in archive.read(name).decode("ascii").splitlines() if line.strip()]
+    comments = [line for line in lines if line.startswith(";")]
+    informational = (";EasyEDA Pro Client ", ";Gerber Generator version ", ";Hole size ")
+    declarations = [line for line in comments if not line.startswith(informational)]
+    if declarations not in ([";TYPE=NON_PLATED"], [";TYPE=NON_PLATED", ";Layer: NPTH_Through"]):
+        raise ValueError("expected unambiguous non-plated Excellon declarations")
+    commands = [line for line in lines if not line.startswith(";")]
+    if commands[:2] != ["M48", "METRIC,LZ,0000.00000"] or commands.count("%") != 1:
+        raise ValueError("expected the fixture's metric Excellon header and one program separator")
+    separator = commands.index("%")
+    tools = {}
+    for line in commands[2:separator]:
+        match = re.fullmatch(rf"T(\d{{2}})C({DRILL_DECIMAL})", line)
+        if not match or match[1] in tools or Decimal(match[2]) <= 0:
+            raise ValueError("unexpected or duplicate Excellon tool definition")
+        tools[match[1]] = int(Decimal(match[2]) * 1_000_000)
+    body = commands[separator + 1:]
+    if len(body) != 5 or body[:2] != ["G05", "G90"] or body[-1] != "M30":
+        raise ValueError("expected one absolute Excellon slot with no other program commands")
+    active = re.fullmatch(r"T(\d{2})", body[2])
+    slot = re.fullmatch(rf"X({DRILL_DECIMAL})Y({DRILL_DECIMAL})G85X({DRILL_DECIMAL})Y({DRILL_DECIMAL})", body[3])
+    if not active or active[1] not in tools or not slot:
+        raise ValueError("expected one G85 slot with explicit decimal coordinates and a defined tool")
+    width = tools[active[1]]
+    x1, y1, x2, y2 = (int(Decimal(value) * 1_000_000) for value in slot.groups())
+    endpoints = sorted(((x1, y1), (x2, y2)))
     expected = [(anchor[0], anchor[1] - 6_500_000), (anchor[0], anchor[1] - 5_500_000)]
-    if len(slots) != 1 or slots[0][0] != 500_000 or any(abs(a - b) > tolerance for p, q in zip(slots[0][1], expected, strict=True) for a, b in zip(p, q, strict=True)):
+    if width != 500_000 or x1 != x2 or any(abs(a - b) > tolerance for p, q in zip(endpoints, expected, strict=True) for a, b in zip(p, q, strict=True)):
         raise ValueError("synthetic slot does not match the independent Excellon dimensions and location")
-    return {"plated": False, "widthNm": slots[0][0], "lengthNm": 1_500_000, "toolTravelEndpointsNm": slots[0][1]}
+    return {"plated": False, "widthNm": width, "lengthNm": abs(y2 - y1) + width, "toolTravelEndpointsNm": endpoints}
 
 
 def flash_inside_slot(item, slot, tolerance):

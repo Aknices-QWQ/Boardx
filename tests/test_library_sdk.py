@@ -3,6 +3,7 @@
 
 from dataclasses import replace
 from hashlib import sha256
+from io import BytesIO
 from itertools import combinations
 import json
 from pathlib import Path
@@ -24,6 +25,34 @@ build = run_path(str(EXAMPLE))["build"]
 
 
 class ManufacturingAuditTests(unittest.TestCase):
+    def test_npth_drill_rejects_ambiguous_or_unaccounted_commands(self):
+        audit = run_path(str(Path(__file__).with_name("library_dbv_gerber.py")))
+        drill = (
+            ";TYPE=NON_PLATED\nM48\nMETRIC,LZ,0000.00000\nT01C0.50000\n%\n"
+            "G05\nG90\nT01\nX0.0Y-6.5G85X0.0Y-5.5\nM30\n"
+        )
+
+        def measure(source):
+            with ZipFile(BytesIO(), "w") as archive:
+                archive.writestr("Drill_NPTH_Through.DRL", source)
+                return audit["verify_npth_slot"](archive, (0, 0), 20)
+
+        self.assertEqual(measure(drill)["lengthNm"], 1_500_000)
+        self.assertEqual(measure(drill.replace("Y-5.5", "Y-5.50001"))["lengthNm"], 1_499_990)
+        cases = {
+            "incremental coordinates": ("G90", "G91", "absolute"),
+            "extra mode change": ("M30", "G91\nM30", "absolute"),
+            "extra routed cut": ("M30", "G00X1.0Y-6.5\nM15\nG01X1.0Y-5.5\nM16\nM30", "no other program commands"),
+            "conflicting plating": (";TYPE=NON_PLATED", ";TYPE=NON_PLATED\n;TYPE=PLATED", "non-plated"),
+            "conflicting coordinate format": ("M48", ";FILE_FORMAT=2:4\nM48", "declarations"),
+            "tool redefinition": ("T01C0.50000", "T01C0.60000\nT01C0.50000", "duplicate"),
+            "undefined selected tool": ("T01\nX", "T02\nX", "defined tool"),
+            "implicit coordinate scale": ("X0.0Y-6.5", "X0Y-650000", "decimal coordinates"),
+        }
+        for title, (old, new, message) in cases.items():
+            with self.subTest(title=title), self.assertRaisesRegex(ValueError, message):
+                measure(drill.replace(old, new))
+
     def test_npth_clean_and_each_single_copper_or_mask_flash(self):
         audit = run_path(str(Path(__file__).with_name("library_dbv_gerber.py")))
         header = "%FSLAX45Y45*%\n%MOMM*%\n"

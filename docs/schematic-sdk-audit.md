@@ -314,4 +314,12 @@ Astra 绘图轮次 **611.803 秒**，13 次 HTTP 200、391,012 Token，再次派
 
 **Astra 的 D 结果为部分落盘，未通过任务验收。** 120 秒内执行完 5 次器件放置、4 次连线；最后一次连线已返回，随后 `project` 回读只记录开始，未派发网名与普通文字。写入回执 `1798423819880-d25668d1-e72a-4b7e-ba69-bbec776c46ef` 为 `written:partial, saved:false, verified:false`。会话关闭后，磁盘 SHA-256 `87d151e41ec81a1606adb66ca1177c0eac19d015d9ba8c2d9cb7aa9cc019b873` 与独立审查相同，其余 3 个设计文件与模板一致。Protel2/JLCEDA 的四组引脚成员均正确，但为 `$1N1`—`$1N4`；四组共 16 段正交线，`(580,460)` 的物理三支路单独验证通过，按 `TAP` 名称筛选的硬门未通过。DRC 零项、画布与保存零差异、原生 PNG 已归档；白底复核能读到连接器引脚号，接口用途和网名确未落盘。未提交或重发未知写入，也未发送反馈。证据见 `model-pair-report.json`、`timing-report.json`、`Schematic1-P1.json`、`Schematic1-P1-crop-on-white.png`。
 
-为复验同等图片工具能力，另在全新空白副本启动同供应商、配置支持图片输入的 `gpt-6.1-sol`，仍使用原 D 题面与相同预算；与 Astra 部分落盘的证据分开。匿名图包尚无指定独立评审者或收件地址，未发送，无评分回传。
+配置支持图片输入的同供应商 `gpt-6.1-sol` 在全新空白副本 `boardx-drawing-D-X91aNR` 复跑结束。题面、空白页摘要、22 个工具名称、原理图 schema 和预算与 6.2 Sol 匹配；`library_sdk` 和 `pcb_sipi` 仍有历史版本差异。绘图轮次 **471.813 秒**、12 次 HTTP 200、399,483 Token，下一次派发被预算拒绝，实际金额未知。配置允许图片，但这轮没有图像请求，不能据此比较读图表现。Runtime 的 16 次 `invoke` 主进程耗时合计 195.938 秒，模型响应耗时合计 98.712 秒；两者是分段统计，不能直接相减或将整轮差异归因于模型。
+
+6.1 Sol 获得放置回执 `1798424640844-12f1de92-326e-4423-9bce-5792ce22849b`（`written:all, saved:true, verified:true`），但预算拦截前没有任何连线派发。独立复核关闭后的 P1 仅 5 个器件、0 导线，Protel2 与 JLCEDA 一致为空，没有四网或 `TAP`。DRC 两项警告 `ATTRMATCHCODE` 和 `CHECKFLOATPIN`，后者含全部 10 个未接引脚。原生图、画布与磁盘零差异；保存 SHA-256 `1d13d7574bbe7afa606c7bd835c7027df2095016ad77bfa865098b69ad1074aa`，其余 3 个设计文件与模板一致。初图硬门失败，未派发反馈。证据见该目录 `model-pair-report.json`、`timing-report.json`、`Schematic1-P1.json` 和原生 PNG。
+
+三个实际进入模型的 D 初图样本中，6.2 Sol 通过，6.2 Astra 落盘了正确的四组匿名网络，6.1 Sol 只确认保存了放置。每模型只有一个样本；可以确认本次的验收结果，不能据此排序模型或分离 SDK 时限与模型行为的影响。匿名图包尚无指定独立评审者或收件地址，未发送，无评分回传。
+
+**Astra 图片能力复核：** 用户指出 Astra 支持图片。Boardx 当时存储的 `gpt-6.2-astra.supportsImages=false` 是本地拦截原因，不是供应商能力结论。通过 Windows 系统代理向同一 OpenAI Responses 服务发送随机排序的六色 PNG；HTTP 200、响应模型 `gpt-6.2-astra`、状态 `completed`、140 Token。正确识别图片顺序 `GREEN,YELLOW,BLUE,ORANGE,RED,PURPLE`；颜色顺序没有写进提示。复跑可使用 `BOARDX_SCH_EXPERIMENT_MODEL_ID=gpt-6.2-astra` 与 `BOARDX_SCH_EXPERIMENT_ENABLE_IMAGES=1` 仅为该次隔离 Runtime 启用图片，仍需用实际请求的图像事件证明绘图模型收到了图。桌面模型设置未更改，旧 Astra 部分落盘档保留。
+
+首次启用图片的新 D 副本 `boardx-drawing-D-S3BzXN` 在 37.596 秒报 `BRIDGE_NOT_READY`，未到图页门禁或模型请求。4 个设计文件与空白模板一致。该失败不影响独立的图片识别证据；绘图复跑另用空白副本继续。

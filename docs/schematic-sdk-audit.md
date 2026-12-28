@@ -326,4 +326,10 @@ Astra 绘图轮次 **611.803 秒**，13 次 HTTP 200、391,012 Token，再次派
 
 启用图片的 Astra 在新副本 `boardx-drawing-D-2jYxTY` 通过空白门禁并完成 14 次 HTTP 200，共 **393,683 Token**，实际金额未知。绘图请求在 720 秒截止时取消（驱动记录 721.933 秒，诊断 run 墙钟 728.281 秒）；无预算派发拒绝事件、无图像进入模型请求。归一化题面、空白页、工具名称和原理图 schema 与 6.2 Sol 相同，非原理图的 `library_sdk` / `pcb_sipi` schema 仍不同。已经验证供应商的图片识别，但这轮 D 没有验证模型读图。
 
-初图仍未通过：一次 SDK 超时只得到 `written:partial, saved:false, verified:false`；之后另一次 SDK 调用仅有开始事件，原生轨迹显示回流线派发、无终点。首轮独立审核用的早期磁盘摘要 `b90a2e348441b5804babefe7e4ba155e7ac881bbda505cda2eb2fcd120ba40ff` 较画布缺回流导线及 8 条分段（9 条记录）。会话结束后只读复核，回流线已落盘；最终 P1 SHA-256 `658ee0498a9b80556e78cff348c969cc44c3054bc65c570ad42a0ca86feb9b94` 与**先前归档的原生画布**结构零差异，另 3 个设计文件不变。最终 5 件、4 组线共 16 段，双网表的四组成员正确但网名仍匿名，物理三支路通过，DRC 有 1 项 `ATTRMATCHCODE` 警告，原生图已取得。迟到落盘未补出保存回执，未重发该写入或派发 `TEST OUT`。证据为 `model-pair-report.json`、`timing-report.json`、`Schematic1-P1.json`、`closed-disk-audit.json` 及原生 PNG。
+初图仍未通过：第一次 SDK 写入超时，回执 `written:partial, saved:false, verified:false`。第二次 SDK 调用的聊天流只有开始事件；原生轨迹显示回流线已派发，无返回或失败事件。首轮独立审核用的早期磁盘摘要 `b90a2e348441b5804babefe7e4ba155e7ac881bbda505cda2eb2fcd120ba40ff` 较画布缺回流导线及 8 条分段（9 条记录）。会话结束后只读复核，回流线已落盘；最终 P1 SHA-256 `658ee0498a9b80556e78cff348c969cc44c3054bc65c570ad42a0ca86feb9b94` 与**先前归档的原生画布**结构零差异，另 3 个设计文件不变。最终 5 件、4 组线共 16 段，双网表的四组成员正确但网名仍匿名，物理三支路通过，DRC 有 1 项 `ATTRMATCHCODE` 警告，原生图已取得。未重发该写入或派发 `TEST OUT`。证据为 `model-pair-report.json`、`Schematic1-P1.json`、`closed-disk-audit.json` 及原生 PNG。
+
+#### 离线诊断：区分聊天流、Runtime 回执与原生子步骤
+
+用 `node tests/schematic_drawing_timing.mjs '<归档目录>'` 从只读 SQLite 按调用 ID 关联 `tool.started`、`tool.finished` 与 `sdk.native`，并用供应商工具调用 ID 对照聊天 `.ndjson`。新的 `turns[].sdkCalls` 把客户端是否得到结束事件、Runtime 是否给出终态、原生步骤是否返回分别列出。没有终点的原生步不填时长；诊断不会修改旧回执或归档来源文件。
+
+据此更正早期 `closed-disk-audit.json` 仅从聊天流得出的“最后一次没有回执”：`boardx-drawing-D-2jYxTY` 的最后调用在 SQLite 中实际结束，Runtime 耗时 **63.904 秒**，回执 `1798426074843-fdee0237-de92-4b06-b39a-0cc2005321ee` 为 `written:partial, saved:false, verified:false`，提示 SDK 已取消、可能已落盘；客户端未收到该回执。其原生 `wire` 步 92 只有 `started / dispatching`。因此最终磁盘证据不改变产品的未确认状态。新汇总见该目录 `timing-with-sdk-calls.json`。同时复算早期 Astra 与 `LUur94` 的写后读中断、Sol 两条成功保存回执，以及桥接失败档无 SDK 调用。这些结果均来自离线归档，未启动 EDA 或重发写入。

@@ -19,12 +19,54 @@ const observedTurns = Object.fromEntries(await Promise.all(files.filter(file => 
 const report = { fixtureCli, fixtureGate, observedTurns, turns: [],
   artifacts: files.filter(file => /\.(ndjson|esch2|png)$/.test(file) || file === 'feedback-audit.json') }
 
+const streamedTools = new Map()
+for (const label of Object.keys(observedTurns)) {
+  const streamFile = `${label}.ndjson`
+  if (!files.includes(streamFile)) continue
+  for (const line of (await readFile(join(root, streamFile), 'utf8')).split('\n')) {
+    if (!line.trim()) continue
+    const { type, activity } = JSON.parse(line)
+    if (!['tool_start', 'tool_end'].includes(type) || !activity?.id) continue
+    const observed = streamedTools.get(activity.id) ?? { started: false, finished: false }
+    if (type === 'tool_start') observed.started = true
+    else observed.finished = true
+    streamedTools.set(activity.id, observed)
+  }
+}
+
+function sdkCalls(events, runStartedAt) {
+  const calls = new Map()
+  for (const { kind, at, invocation, meta } of events) {
+    if (!invocation) continue
+    if (kind === 'tool.started' && meta.tool === 'schematic_sdk_run') {
+      calls.set(invocation, { invocation, offsetMs: at - runStartedAt, native: new Map(), terminal: null,
+        stream: streamedTools.get(meta.providerToolCallId) ?? null })
+      continue
+    }
+    const call = calls.get(invocation)
+    if (!call) continue
+    if (kind === 'sdk.native') {
+      const key = `${meta.step}:${meta.operation}`
+      const step = call.native.get(key) ?? { step: meta.step, operation: meta.operation, phases: [] }
+      step.phases.push(meta.phase)
+      if (Number.isFinite(meta.durationMs)) step.durationMs = meta.durationMs
+      call.native.set(key, step)
+    } else if (kind === 'tool.finished') {
+      const { receipt } = meta
+      call.terminal = { offsetMs: at - runStartedAt, durationMs: meta.durationMs, failed: meta.failed,
+        receipt: receipt ? { id: receipt.id, written: receipt.written, saved: receipt.saved, verified: receipt.verified,
+          pendingVerification: receipt.pendingVerification, warning: receipt.warning } : null }
+    }
+  }
+  return [...calls.values()].map(({ native, ...call }) => ({ ...call, native: [...native.values()] }))
+}
+
 if (indexedRuns) {
   const db = new DatabaseSync(join(root, 'sch-dev', 'trace.sqlite'), { readOnly: true })
   try {
     const getRun = db.prepare('SELECT created,ended,outcome FROM runs WHERE project=? AND run=?')
-    const getEvents = db.prepare(`SELECT kind,request,at,meta FROM events WHERE project=? AND run=? AND kind IN
-      ('model.request','model.http_response','model.result','run.budget_exhausted','eda.cli','eda.queue','sdk.native') ORDER BY seq`)
+    const getEvents = db.prepare(`SELECT kind,request,at,invocation,meta FROM events WHERE project=? AND run=? AND kind IN
+      ('model.request','model.http_response','model.result','run.budget_exhausted','eda.cli','eda.queue','sdk.native','tool.started','tool.finished') ORDER BY seq`)
     for (const id of indexedRuns.runs) {
       const run = getRun.get(indexedRuns.project, id)
       assert.ok(run, `Traced turn missing: ${id}`)
@@ -54,12 +96,14 @@ if (indexedRuns) {
         operation: meta.operation, phase: meta.phase, step: meta.step, durationMs: meta.durationMs ?? null }))
       report.turns.push({ id, wallMs: run.ended == null ? null : run.ended - run.created, outcome: run.outcome,
         modelRequests: requestIds.size, model, httpStatuses: select('model.http_response').map(event => event.meta.status),
-        budgetDenied: select('run.budget_exhausted').length, cli, sdkNative, queueMs: select('eda.queue').map(event => event.meta.durationMs) })
+        budgetDenied: select('run.budget_exhausted').length, cli, sdkNative, sdkCalls: sdkCalls(events, run.created),
+        queueMs: select('eda.queue').map(event => event.meta.durationMs) })
     }
   } finally { db.close() }
 }
 
 report.notes = ['Runtime session_list is scoped fixture inventory when fixtureCli.ownedSession is true; the separate fixture CLI list is native.',
   'SDK native events are from the Python runner; they can be absent if the runner was never dispatched or tracing was disabled.',
+  'SDK terminal receipts come from persisted tool events; a missing stream completion or native step terminal does not invalidate or upgrade them.',
   'Durations for concurrent or nested phases are not additive wall time. Missing terminal events remain unmeasured.']
 console.log(JSON.stringify(report, null, 2))

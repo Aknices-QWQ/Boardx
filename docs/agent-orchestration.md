@@ -262,6 +262,10 @@ Astra（执行证据 `boardx-drawing-C-1dZA3c`、Trace `9c9d345e-e5b9-4792-8953-
 
 使用修正重跑同题时，新的空白副本 `boardx-drawing-C-UvScm2/DrawingLab-C-1a3afb5` 在产品就绪探针中超时；独立只读启动仍返回活动工程 `null`，再试可见桌面窗口又遇 `BRIDGE_NOT_READY / command-space-missing`。未生成模型会话事件或绘图尝试记录；两页 SHA-256 与夹具逐字一致。没有新的模型保存、网表或重开结果可打分，上一轮失败结果不变。
 
+恢复后，该副本通过逐页空白预检，Astra 实际运行（`boardx-drawing-C-PtMbTZ`、Trace `75d005da-d683-451a-ae5b-9c9c91ddbef2`）。540.134 秒超时；9 个 HTTP 200 事件，其中 8 次有用量，共 240,594 已报告 Token，缓存读 206,867；无预算拒绝或供应商实际金额。首个 `add` 18.966 秒返回，随后合并 `project` 读取在 31.473 秒以 `PostQueuedCompletionStatus: (6) 句柄无效` 失败。Trace 未进入第二次置件，未发生独立 `get_many`。P1 唯一回执 `saved:false / verified:false`；原会话审核与磁盘一致为 `J31` 一件、0 线、双网表 0 网，P2 空白哈希不变。见 `resumed-autonomous-result.json`，自主复跑未通过。
+
+改用受管操作后，Boardx Runtime 从无监听恢复，已为本会话登记部分落盘工程并创建检查点 `4a8bb89e-b4a0-461a-a5aa-981b61d19a24`。受管副本的两页 SHA-256 与已审核的源副本一致。`boardx_eda directory` 报「独立嘉立创桥未就绪：未发现匹配的编辑器进程」，资源池隔离该租约；受管恢复拒绝，原因是「无法确认旧沙箱只剩已知辅助进程」。因此尚未取得本轮独立的新会话原生回读，未重发写入。
+
 #### 桌面界面接管
 
 在新开的全离线桌面窗口中，通过「最近设计」双击确切路径对应的隔离副本 `boardx-multipage-readback-CbWftQ`，工程随即加载。官方 CLI 在同一窗口只读返回目标工程 `428c4c7da2f62d592a6f97c07e87dac176fcec96ea5bad4c3fd28b1499297729`，两页清单完整。随后逐页激活：P2 确认为空白；P1 的 J31、R31、两条原有导线和实际引脚坐标与旧工件一致，没有 `LINK_RET` 或普通文字。两页均无未完成持久化，原生画布与磁盘结构差异为 0。证据为 `gui-readback-before.json`。这条路径使用原生桌面打开工程，避开了 CLI 返回了窗口但工程并未加载的问题。

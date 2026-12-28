@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { deflateRawSync } from 'node:zlib'
-import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons, confirmThroughViaArtwork, confirmViaReferenceArtwork } from './pcb-top-polygon.js'
+import { confirmBottomSmdPads, confirmFootprintFills, confirmFootprintTracks, confirmNonPlatedSlots, confirmPouredCopper, confirmSolidTopPolygons, confirmThroughViaArtwork, confirmViaReferenceArtwork, confirmViaReturnContacts } from './pcb-top-polygon.js'
 import { readSavedPcbAnalysis, type FootprintFill, type FootprintTrack } from './pcb-saved-source.js'
 
 function archive(files: Record<string, string>) {
@@ -115,6 +115,30 @@ test('inner artwork audits a matched plane, clear antipad, optional land and loc
   assert.throws(() => audit(multilayerArtwork(planeArtwork, viaLand)), /额外铜/)
   assert.throws(() => audit(multilayerArtwork(planeArtwork, '', 'X0.0Y0.0\nX2.0Y0.0\n')), /其它钻孔/)
   assert.throws(() => confirmViaReferenceArtwork(multilayerArtwork(), via, gnd, [-5e6, -7e6, 5e6, 7e6], innerMembers), /正交矩形铜面/)
+})
+
+test('return via contact respects a concave island, its notch, and the actual copper edge', () => {
+  const lShape = [[-3, -2], [3, -2], [3, -1], [-.5, -1], [-.5, 2], [-3, 2]]
+  const window: [number, number, number, number] = [-4e6, -3e6, 4e6, 3e6]
+  const vias = [
+    { id: 'inside', centerNm: [-1.5e6, 0] },
+    { id: 'notch', centerNm: [1.5e6, 0] },
+    { id: 'edge', centerNm: [-.8e6, .9e6] },
+  ].map(via => ({ ...via, net: 'GND', unusedInnerLayerIds: [], holeNm: 300_000, landNm: 600_000 }))
+  const drills = 'X-1.5Y0.0\nX1.5Y0.0\nX-0.8Y0.9\n'
+  const audit = (ring: number[][], artwork = ring) => {
+    const island = { ...gnd, contourNm: ring.map(point => point.map(value => value * 1e6)), holesNm: [] }
+    const zip = multilayerArtwork(copperRegion(artwork), '', drills)
+    return confirmViaReturnContacts(zip, window, innerMembers, vias, [island], [island]).layers[0]!.contacts
+  }
+  const contacts = audit(lShape)
+  assert.deepEqual(contacts.map(({ viaId, status }) => [viaId, status]), [
+    ['inside', 'connected'], ['notch', 'cleared'], ['edge', 'unverified'],
+  ])
+  const crossing = [[-3, -2], [3, -2], [3, 1], [-2, 1], [-2, -3], [2, -3], [2, 2], [-3, 2]]
+  assert.ok(audit(crossing).every(contact => contact.status === 'unverified'))
+  const shifted = lShape.map(([x, y]) => [x === -.5 ? -.49 : x!, y!])
+  assert.ok(audit(lShape, shifted).every(contact => contact.status === 'unverified'))
 })
 
 test('multilayer via audit CLI binds the saved stack and native path to exact archive bytes and port positions', async t => {

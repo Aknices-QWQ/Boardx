@@ -345,16 +345,43 @@ export function confirmViaReferenceArtwork(archive: Buffer, via: ViaArtworkTarge
       Math.min(landBounds[0] - opening[0], landBounds[1] - opening[1], opening[2] - landBounds[2], opening[3] - landBounds[3]) } }
 }
 
+function orthogonalIslandEdges(contour: Point[]) {
+  if (contour.length < 4) return
+  const edges = contour.map((point, i) => box([point, contour[(i + 1) % contour.length]!]))
+  const vertical = ([xMin, , xMax]: Box) => xMin === xMax
+  for (const [i, edge] of edges.entries()) {
+    const [xMin, yMin, xMax, yMax] = edge
+    if ((xMin === xMax) === (yMin === yMax) || vertical(edge) === vertical(edges[(i + 1) % edges.length]!)) return
+    // Non-adjacent orthogonal segments cannot touch or intersect in a simple contour.
+    for (let j = i + 2; j < edges.length; j++) {
+      if (!(i === 0 && j === edges.length - 1) && touches(edge, edges[j]!)) return
+    }
+  }
+  return edges
+}
+
+function landAgainstIsland(land: Box, edges: Box[]) {
+  const nearby: Box = [land[0] - exportToleranceNm, land[1] - exportToleranceNm,
+    land[2] + exportToleranceNm, land[3] + exportToleranceNm]
+  if (edges.some(edge => touches(edge, nearby))) return 'edge'
+  // With the whole land clear of the boundary, one interior sample decides the whole box.
+  const x = (land[0] + land[2]) / 2, y = (land[1] + land[3]) / 2
+  const crossings = edges.filter(([xMin, yMin, xMax, yMax]) => xMin === xMax && xMin > x && yMin <= y && y < yMax)
+  return crossings.length % 2 ? 'inside' : 'outside'
+}
+
 function returnContact(via: ReturnVia, plane: ReferencePour, operations: CopperOperation[], window: Box, land: Box, otherDrill: boolean) {
   const unverified = (reason: string) => ({ status: 'unverified' as const, reason })
-  const outer = rectangleBounds(plane.contourNm) as Box | undefined
-  if (!outer || !touches(window, outer) || plane.holesNm.some(hole => !rectangleBounds(hole))) {
-    return unverified('island_requires_rectangular_local_contours')
+  const savedEdges = orthogonalIslandEdges(plane.contourNm)
+  if (!savedEdges || !touches(window, box(plane.contourNm)) || plane.holesNm.some(hole => !rectangleBounds(hole))) {
+    return unverified('island_requires_simple_orthogonal_outline_and_rectangular_openings')
   }
   const dark = operations.filter(op => !op.clear && op.contourNm && sameContour(plane.contourNm, op.contourNm))
   const region = dark[0]
-  const copper = region?.contourNm ? rectangleBounds(region.contourNm) as Box | undefined : undefined
-  if (dark.length !== 1 || !region || !copper) return unverified('missing_or_ambiguous_island_region')
+  if (dark.length !== 1 || !region?.contourNm) return unverified('missing_or_ambiguous_island_region')
+  const artworkEdges = orthogonalIslandEdges(region.contourNm)
+  if (!artworkEdges) return unverified('unsupported_artwork_island_outline')
+  const copper = box(region.contourNm)
   if (otherDrill) return unverified('other_drill_near_land')
 
   const holes = plane.holesNm.filter(hole => touches(box(hole, 2 * exportToleranceNm), land))
@@ -377,10 +404,13 @@ function returnContact(via: ReturnVia, plane: ReferencePour, operations: CopperO
   // The expanded land bounds include drill and registration margins. A clear region must strictly separate
   // even a matching land flash from the island; a flash alone never establishes contact.
   const opening = clearContours.map(contour => rectangleBounds(contour) as Box).find(bounds => contains(bounds, land))
-  if (opening || !touches(region.bounds, land)) {
+  const savedLocation = landAgainstIsland(land, savedEdges)
+  const artworkLocation = landAgainstIsland(land, artworkEdges)
+  if (opening || savedLocation === 'outside' && artworkLocation === 'outside') {
     return { status: 'cleared' as const, innerLand: flash ?? null, copperBoundsNm: copper, openingNm: opening ?? null }
   }
-  if (clear.length || !contains(copper, land) || unused || via.net !== plane.net) {
+  if (savedLocation !== artworkLocation || artworkLocation === 'edge') return unverified('land_near_island_edge')
+  if (clear.length || unused || via.net !== plane.net) {
     return unverified('no_proven_same_net_annular_contact')
   }
   return { status: 'connected' as const, innerLand: flash ?? null, copperBoundsNm: copper }

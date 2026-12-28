@@ -173,6 +173,75 @@ test('long-horizon replay: measure original, sliding window, observation masking
   t.diagnostic(JSON.stringify(rows))
 })
 
+test('mixed SDK replay keeps unknown writes, failed reads and recent evidence while archiving eligible reads', t => {
+  const store = new ProjectContextStore(':memory:')
+  t.after(() => store.close())
+  const project = 'mixed-design'
+  const conversation = 'original-chat'
+  const manager = SessionManager.inMemory(process.cwd())
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+  const observation = (id: string, name: string, action: string, location: object, large = true, isError = false) => ({
+    call: { type: 'toolCall' as const, id, name, arguments: { action, ...location } },
+    result: { role: 'toolResult' as const, toolCallId: id, toolName: name, isError, timestamp: 1,
+      content: [{ type: 'text' as const, text: `${id}\n${large ? 'fixture evidence '.repeat(2_000) : 'small result'}` }] },
+  })
+  const oldReads = [
+    observation('sch_read', 'schematic_operations', 'query_graph', { target: { projectUuid: 'old-sch', sheetId: 'sheet-a' } }),
+    observation('pcb_read', 'pcb_operations', 'read_objects', { target: { projectUuid: 'old-pcb', pcbUuid: 'board-b' } }),
+    observation('pdf_read', 'pdf', 'read', { file: 'fixture.pdf', page: 5 }),
+  ]
+  const protectedResults = [
+    observation('write_outcome_unknown', 'schematic_sdk_run', 'run', { target: { sheetId: 'sheet-a' } }),
+    observation('failed_read', 'pcb_operations', 'get_context', {}, true, true),
+    observation('storage_refused', 'pdf', 'read', { file: 'fixture.pdf', page: 50 }),
+    observation('recent_read', 'schematic_operations', 'get_context', { target: { sheetId: 'sheet-a' } }),
+  ]
+  protectedResults[0].result.content[0].text += '\nstatus=needsReconcile; saved=null; verified=false'
+  const append = (items: typeof oldReads, timestamp: number) => {
+    manager.appendMessage({ role: 'assistant', model: 'fixture', provider: 'fixture', api: 'openai-responses',
+      content: items.map(({ call }) => call), stopReason: 'toolUse', usage, timestamp })
+    for (const { result } of items) manager.appendMessage({ ...result, timestamp })
+  }
+  append([...oldReads, ...protectedResults.slice(0, 3)], 1)
+  for (let turn = 2; turn <= 4; turn++) append([observation(`small_${turn}`, 'pdf', 'read', { page: turn }, false)], turn)
+  append(protectedResults.slice(3), 5)
+
+  const originals = manager.buildSessionProjection()
+  const boundaryPreview = (projection: typeof originals) => ({ contextEntries: projection.entries, contextMessages: projection.messages,
+    llmMessages: [], pendingMessages: [], canContinue: false })
+  const save = (value: Parameters<ProjectContextStore['archive']>[2], location: string) => location.endsWith('page=50')
+    ? undefined : store.archive(project, conversation, value, location)
+  const archived = archiveOldObservations(boundaryPreview(originals), 500_000, save)
+  assert.equal(archived.edits.length, oldReads.length)
+  assert.equal(archived.bytes, oldReads.reduce((sum, { result }) => sum + Buffer.byteLength(result.content[0].text), 0))
+  for (const edit of archived.edits) manager.appendContextEdit(edit.targetId, edit.replacement)
+
+  const projected = manager.buildSessionProjection()
+  const calls = projected.messages.flatMap(message => message.role === 'assistant' ? message.content : [])
+    .flatMap(part => part.type === 'toolCall' ? [part] : [])
+  const results = projected.messages.filter(message => message.role === 'toolResult')
+  assert.deepEqual(calls.map(call => call.id), results.map(result => result.toolCallId))
+  assert.deepEqual(calls.find(call => call.id === 'write_outcome_unknown'), protectedResults[0].call)
+  for (const { result } of protectedResults) {
+    const original = originals.messages.find(message => message.role === 'toolResult' && message.toolCallId === result.toolCallId)
+    assert.deepEqual(results.find(message => message.toolCallId === result.toolCallId), original)
+  }
+  for (const [i, query] of ['sheet=sheet-a', 'board=board-b', 'page=5'].entries()) {
+    const [{ archiveId }] = store.findObservations(project, conversation, query)
+    const { call, result } = oldReads[i]
+    assert.deepEqual(store.readObservation(project, conversation, archiveId), {
+      tool: call.name, action: call.arguments.action, content: result.content,
+    })
+    const projectedResult = results.find(message => message.toolCallId === call.id)
+    assert.ok(projectedResult?.content.some(part => part.type === 'text' && part.text.includes(`archiveId=${archiveId}`)))
+    assert.equal(store.readObservation(project, 'handoff-chat', archiveId), undefined)
+  }
+  assert.deepEqual(store.findObservations(project, conversation, 'page=50'), [])
+  assert.deepEqual(archiveOldObservations(boundaryPreview(projected), 500_000, save), { edits: [], bytes: 0 })
+  t.diagnostic(`${calls.length} paired tool calls; ${archived.edits.length} archived SDK reads (${archived.bytes} bytes); ${protectedResults.length} protected results unchanged`)
+})
+
 function response(...messages: object[]) {
   return new Response(messages.map(message => `data: ${JSON.stringify(message)}\n\n`).join('') + 'data: [DONE]\n\n',
     { headers: { 'content-type': 'text/event-stream' } })

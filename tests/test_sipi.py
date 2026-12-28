@@ -82,6 +82,65 @@ class SignalIntegrity(unittest.TestCase):
                         fullwave_directory=output)
             self.assertFalse(output.exists())
 
+    def test_intermediate_reference_planes_reject_ambiguous_z_and_unresolved_openings(self):
+        fixture = Path(__file__).resolve().parents[1] / 'docs' / 'examples' / 'sipi' / 'openems_multilayer_bends.json'
+        model = json.loads(fixture.read_text(encoding="utf-8"))["model"]
+        reference = model["separateReferences"]
+        layers = reference["intermediateCopper"]
+        with TemporaryDirectory() as root:
+            output = Path(root) / 'solver'
+            cases = ((layers[::-1], 'ordered bottom to top'),
+                     ([{**layers[0], "signalAntipadSideM": .0003}], 'intermediate signal antipad'),
+                     ([{**layers[0], "stitchAntipadSideM": .00026}], 'does not clear the return barrel'),
+                     ([{**layers[0], "signalAntipadSideM": .0018, "stitchAntipadSideM": .001}], 'antipads intersect or touch'),
+                     ([{**layers[0], "signalAntipadSideM": .00164, "stitchAntipadSideM": None}], 'bonded return stitch intersects',
+                      [{**reference['stitches'][0], 'xyM': [0., -.0009]}, {**reference['stitches'][1], 'xyM': [0., .0009]}]))
+            for case in cases:
+                invalid, message, *stitches = case
+                changed = {**reference, "intermediateCopper": invalid}
+                if stitches:
+                    changed["stitches"] = stitches[0]
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, message):
+                    run("openems_through_via", {**model, "separateReferences": changed},
+                        fullwave_directory=output)
+            self.assertFalse(output.exists())
+
+    def test_plane_tiling_keeps_all_clearances_open(self):
+        from boardx.sipi.fullwave import _plane_with_openings
+
+        class Copper:
+            def __init__(self):
+                self.boxes = []
+
+            def AddBox(self, start, stop, priority):
+                self.boxes.append((start, stop))
+
+        copper = Copper()
+        openings = [(-.6, -.6, .6, .6), (-.24, .81, .24, 1.29), (-.24, -1.29, .24, -.81)]
+        _plane_with_openings(copper, 4, 2, .15, openings)
+        area = 0.
+        for start, stop in copper.boxes:
+            x1, y1, z = start
+            x2, y2, top = stop
+            self.assertEqual((z, top), (.15, .15))
+            self.assertGreater(x2 - x1, 0)
+            self.assertGreater(y2 - y1, 0)
+            for a, b, c, d in openings:
+                self.assertFalse(max(x1, a) < min(x2, c) and max(y1, b) < min(y2, d))
+            area += (x2 - x1) * (y2 - y1)
+        self.assertAlmostEqual(area, 32 - sum((c - a) * (d - b) for a, b, c, d in openings))
+
+    def test_multilayer_coupon_has_six_ordered_distinct_clearance_sheets(self):
+        fixture = Path(__file__).resolve().parents[1] / 'docs' / 'examples' / 'sipi' / 'openems_multilayer_bends.json'
+        model = json.loads(fixture.read_text(encoding="utf-8"))["model"]
+        layers = model["separateReferences"]["intermediateCopper"]
+        positions = [row["zM"] for row in layers]
+        self.assertEqual(len(layers), 6)
+        self.assertTrue(all(a < b for a, b in zip(positions, positions[1:])))
+        self.assertEqual(len({row["signalAntipadSideM"] for row in layers}), 6)
+        self.assertEqual(sum(row["stitchAntipadSideM"] is None for row in layers), 4)
+        self.assertEqual(model["bandHz"], [3e9, 15e9])
+
     def test_hammerstad_air_and_cross_library_value(self):
         self.assertEqual(microstrip(.001, .001, 0, 1)["effectiveEr"], 1)
         result = microstrip(.00038, .0002, 35e-6, 4.2)

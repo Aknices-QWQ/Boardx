@@ -77,7 +77,11 @@ def main():
     parser.add_argument("--scikit-rf", action="store_true")
     parser.add_argument("--openems-output", type=Path, help="fresh directory for the 3D candidate run and solver data")
     parser.add_argument("--openems-via-output", type=Path, help="fresh directory for the via benchmark and raw probes")
+    parser.add_argument("--openems-via-model", type=Path,
+                        help="JSON request for --openems-via-output (defaults to openems_through_via.json)")
     options = parser.parse_args()
+    if options.openems_via_model and not options.openems_via_output:
+        parser.error("--openems-via-model requires --openems-via-output")
     measurements = benchmark(options.repetitions)
     if options.scikit_rf:
         import skrf
@@ -97,12 +101,15 @@ def main():
                                     "artifact": str(options.openems_output / "result.json"),
                                     "processPeakWorkingSetBytesSoFar": peak_memory_bytes()}
     if options.openems_via_output:
-        fixture = Path(__file__).resolve().parents[1] / 'docs' / 'examples' / 'sipi' / 'openems_through_via.json'
+        fixture = options.openems_via_model or Path(__file__).resolve().parents[1] / 'docs' / 'examples' / 'sipi' / 'openems_through_via.json'
         request = json.loads(fixture.read_text(encoding="utf-8"))
+        if request.get("method") != "openems_through_via":
+            parser.error("--openems-via-model must contain an openems_through_via request")
         outcome = run(request["method"], request["model"], fullwave_directory=options.openems_via_output)
         artifact = options.openems_via_output / "result.json"
         artifact.write_text(json.dumps(outcome, indent=2), encoding="utf-8")
-        measurements["openEMSVia"] = {"convergence": outcome["convergence"],
+        measurements["openEMSVia"] = {"method": request["method"], "sourceModel": str(fixture),
+                                       "convergence": outcome["convergence"],
                                        "energyDecayEvidence": "verify all three native end-criteria lines in the run log",
                                        "artifact": str(artifact), "processPeakWorkingSetBytesSoFar": peak_memory_bytes()}
     print(json.dumps(measurements, indent=2))

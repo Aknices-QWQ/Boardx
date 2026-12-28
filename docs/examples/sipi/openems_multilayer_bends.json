@@ -1,0 +1,36 @@
+{
+  "method": "openems_through_via",
+  "model": {
+    "source": "Synthetic ten-copper-layer through-via with same-side bends; homogeneous lossless dielectric and PEC",
+    "landDiameterM": 0.0008,
+    "barrelOuterDiameterM": 0.0004,
+    "referencePlaneOffsetM": 0.0024,
+    "er": 4.2,
+    "referenceOhm": 50,
+    "bandHz": [3000000000, 15000000000],
+    "absoluteSTolerance": 0.08,
+    "separateReferences": {
+      "source": "Synthetic stack, including six middle copper sheets; no native design or manufacturing data",
+      "dielectricHeightsM": [0.00055, 0.0004],
+      "traceWidthsM": [0.0009, 0.0008],
+      "antipadSidesM": [0.0014, 0.00125],
+      "planeGapM": 0.0007,
+      "stitches": [
+        {"xyM": [0, -0.00135], "diameterM": 0.00025},
+        {"xyM": [0, 0.00135], "diameterM": 0.00025}
+      ],
+      "sameSideLaunches": [
+        [[0, 0], [0.0003, 0], [0.00115, -0.00085]],
+        [[0, 0], [0.00055, 0], [0.0015, 0.00095]]
+      ],
+      "intermediateCopper": [
+        {"zM": -0.00025, "signalAntipadSideM": 0.00120, "stitchAntipadSideM": null},
+        {"zM": -0.00015, "signalAntipadSideM": 0.00142, "stitchAntipadSideM": 0.00042},
+        {"zM": -0.00005, "signalAntipadSideM": 0.00164, "stitchAntipadSideM": null},
+        {"zM": 0.00005, "signalAntipadSideM": 0.00186, "stitchAntipadSideM": null},
+        {"zM": 0.00015, "signalAntipadSideM": 0.00131, "stitchAntipadSideM": 0.00042},
+        {"zM": 0.00025, "signalAntipadSideM": 0.00153, "stitchAntipadSideM": null}
+      ]
+    }
+  }
+}

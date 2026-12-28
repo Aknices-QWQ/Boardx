@@ -4,16 +4,23 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { compareJlcSchematicMembership, parseProtel2, verifyExactSchematicNetworks } from '../apps/pi-runtime/src/schematic-netlist.ts'
 import { createSimulationExperimentTool } from '../apps/pi-runtime/src/simulation-experiment.ts'
 import { savedSchematicComponentSymbols } from '../apps/pi-runtime/src/schematic-source-diff.ts'
 import { mapArchivedSchematicInstances } from '../apps/pi-runtime/src/simulation-hierarchy-mapping.ts'
+import { buildDeck } from '../apps/pi-runtime/src/spice-circuit.ts'
+import { DesignStore } from '../apps/pi-runtime/src/design-store.ts'
+import { validateWaveformDeck } from '../apps/pi-runtime/src/ngspice-engine.ts'
+import { readSimulationSnapshot } from '../apps/pi-runtime/src/simulation-schematic-snapshot.ts'
 
 // This replays one fixture with two instances of Divider, each containing R1 and R2.
 const directory = await realpath(process.argv[2] ?? '')
 const mappingOnly = process.argv.includes('--mapping-only')
+const snapshotOnly = process.argv.includes('--snapshot-only')
+assert.ok(!(mappingOnly && snapshotOnly), 'Choose a single offline check')
 const read = name => readFile(join(directory, name), 'utf8')
 const json = async name => JSON.parse(await read(name))
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -98,8 +105,9 @@ const membership = verifyExactSchematicNetworks(index, specs, true)
 assert.equal(membership.status, 'passed', JSON.stringify(membership))
 const exports = { protel2: hash(protel2), jlceda: hash(jlcText), templateProtel2: hash(templateProtel), templateJlceda: hash(templateJlcText) }
 
-if (mappingOnly) {
-  const archived = await json('hierarchy-solve-report.json')
+if (mappingOnly || snapshotOnly) {
+  const archiveBytes = await read('hierarchy-solve-report.json')
+  const archived = JSON.parse(archiveBytes)
   assert.equal(archived.project, fixture.project)
   assert.deepEqual(archived.exports, exports)
   assert.deepEqual(archived.verifiedFiles, verifiedFiles)
@@ -122,6 +130,11 @@ if (mappingOnly) {
     template: { sheetId: fixture.childPage, symbolId: fixture.block, name: templateSymbol.title, protel2: templateProtel,
       jlceda: templateJlc, parts: expectedTemplate, ports: template.filter(item => item.type === 'netport').map(item => item.net) },
   }
+  if (snapshotOnly) await checkSnapshot(evidence, manifest.name, hash(archiveBytes))
+  else checkMapping(evidence, archived.result.runId)
+} else await replayOperatingPoints()
+
+function checkMapping(evidence, archivedRunId) {
   const mapping = mapArchivedSchematicInstances(evidence)
   assert.deepEqual(mapping.instances.map(instance => instance.expectedPath), fixture.blockIds.map(id => `${fixture.rootSch}_$${fixture.rootPage}~${id}_$${fixture.childPage}`))
   for (const [i, instance] of mapping.instances.entries()) {
@@ -166,8 +179,87 @@ if (mappingOnly) {
     assert.throws(() => mapArchivedSchematicInstances(changed), error)
   }
   console.log(JSON.stringify({ ...mapping, checks: { exportOrderIndependent: true, rejected: negatives.map(([label]) => label) },
-    verifiedFiles, exports, archivedRunId: archived.result.runId, engineStarts: 0, solves: 0 }, null, 2))
-} else await replayOperatingPoints()
+    verifiedFiles, exports, archivedRunId, engineStarts: 0, solves: 0 }, null, 2))
+}
+
+async function checkSnapshot(evidence, projectName, archiveReportHash) {
+  const toPins = pins => pins.map(({ name, number }) => ({ name, number }))
+  const snapshot = {
+    schema: 2, source: 'archived_hierarchy', archiveReportHash, projectUuid: evidence.projectUuid, projectName,
+    root: { ...evidence.root, name: 'Root', blocks: evidence.root.blocks.map(({ id, ref, symbolId, pins }) => ({ id, ref, symbolId, pins: toPins(pins) })) },
+    template: { ...evidence.template, parts: evidence.template.parts.map(({ id, ref, value, pins }) => ({ id, ref, value, pins: toPins(pins) })) },
+  }
+  const bytes = Buffer.from(JSON.stringify(snapshot))
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), 'boardx-hierarchy-snapshot-test-')))
+  const target = { projectUuid: fixture.project, sheetId: fixture.rootPage }
+  try {
+    const call = async (input, capture) => createSimulationExperimentTool(workspace, fixture.project, { capture }).execute('archive-fixture', input)
+    let calls = 0
+    const capture = async input => {
+      assert.deepEqual(input, target)
+      calls++
+      return bytes
+    }
+    const operation = { action: 'capture_snapshot', target }
+    const first = await call(operation, capture)
+    assert.equal(first.isError, false, JSON.stringify(first.details))
+    const { snapshotPath, snapshotHash, netlistHash, hierarchy } = first.details
+    assert.equal(first.details.status, 'captured')
+    assert.equal(snapshotHash, hash(bytes))
+    assert.equal(hierarchy.archiveReportHash, archiveReportHash)
+    assert.equal(hierarchy.pathEvidence, 'derived_from_saved_ids')
+    assert.equal(hierarchy.pinEvidence, 'template_canvas_and_native_netlists')
+    assert.equal((await call(operation, capture)).details.snapshotPath, snapshotPath)
+    assert.equal(calls, 2)
+    const inspected = await call({ action: 'inspect_snapshot', snapshotPath })
+    assert.equal(inspected.isError, false, JSON.stringify(inspected.details))
+    assert.equal(inspected.details.netlistHash, netlistHash)
+    assert.deepEqual(inspected.details.hierarchy, hierarchy)
+    const circuit = await readSimulationSnapshot(workspace, snapshotPath)
+    assert.ok(circuit.snapshotBytes.equals(bytes))
+    assert.deepEqual(circuit.parts.map(({ ref, nativeRef }) => [ref, nativeRef]),
+      [['R1_X1', 'R1$X1'], ['R2_X1', 'R2$X1'], ['R1_X2', 'R1$X2'], ['R2_X2', 'R2$X2']])
+    for (const part of circuit.parts) {
+      assert.equal(part.sheetId, hierarchy.instances[part.ref.endsWith('X1') ? 0 : 1].expectedPath)
+      assert.equal(part.pins.length, 2)
+      assert.ok(part.pins.every(pin => pin.origin === 'template_canvas'))
+    }
+    const [a, b, c, d] = circuit.parts
+    const pin = (part, number) => part.pins.find(p => p.pin === number)
+    assert.equal(pin(a, '2').node, pin(b, '1').node)
+    assert.equal(pin(c, '2').node, pin(d, '1').node)
+    assert.notEqual(pin(a, '2').netId, pin(c, '2').netId)
+    const ground = pin(b, '2').node
+    const bench = { ground, sources: [`V1 ${pin(a, '1').node} 0 5`, `V2 ${pin(c, '1').node} ${pin(d, '2').node} 2`, `VRET ${pin(d, '2').node} 0 0`], analysis: ['.op'] }
+    const store = new DesignStore(workspace, fixture.project)
+    const base = await buildDeck(store, circuit, bench, {})
+    const changed = await buildDeck(store, circuit, bench, { R1_X2: '20k' })
+    validateWaveformDeck(base.netlist)
+    validateWaveformDeck(changed.netlist)
+    const resistanceCards = deck => deck.netlist.split('\n').filter(line => /^R[12]_X[12] /.test(line))
+    assert.equal(resistanceCards(base).length, 4)
+    assert.deepEqual(resistanceCards(changed), resistanceCards(base).map(line => line.startsWith('R1_X2 ') ? line.replace(/10k$/, '20k') : line))
+    assert.equal(changed.mappings.find(part => part.ref === 'R1_X2').nativeRef, 'R1$X2')
+    for (const [label, mutate, error] of [
+      ['foreignProject', copy => { copy.projectUuid = copy.root.jlceda.projectId = copy.template.jlceda.projectId = 'foreign' }, /工程或根图页/],
+      ['unexpectedRootPage', copy => { copy.root.sheetId = '0000000000000001' }, /工程或根图页/],
+      ['wrongInstanceValue', copy => { copy.root.jlceda.components[branches[1].parts[0].uniqueId].props.Value = '20kΩ' }, /器件值不符/],
+      ['missingInstancePin', copy => { copy.template.parts[0].pins.pop() }, /脚号不符/],
+    ]) {
+      const corrupted = structuredClone(snapshot)
+      mutate(corrupted)
+      const result = await call(operation, async () => Buffer.from(JSON.stringify(corrupted)))
+      assert.equal(result.isError, true, label)
+      assert.match(result.details.error, error, label)
+    }
+    assert.deepEqual((await call({ action: 'history' })).details.entries, [])
+    assert.deepEqual(await readdir(dirname(join(workspace, snapshotPath))), [snapshotPath.split(/[\\/]/).at(-1)])
+    console.log(JSON.stringify({ status: first.details.status, snapshotHash, partCount: circuit.parts.length, hierarchy,
+      baselineDeck: resistanceCards(base), isolatedCandidateDeck: resistanceCards(changed), rejectedCases: 4, engineStarts: 0, solves: 0 }, null, 2))
+  } finally {
+    await rm(workspace, { recursive: true, force: true })
+  }
+}
 
 async function replayOperatingPoints() {
   // Assign one SPICE node per verified native network; add the testbench.

@@ -119,3 +119,15 @@ Pop-Location
 调换 JLCEDA 器件顺序不影响结果。错误的模板符号、重复父块 ID、缺失画布脚号、重复实例分组均被拒绝；即使同时篡改两种网表使其仍逐脚一致，把两条局部网络短接也会因与模板成员关系不符而被拒绝。
 
 输出标记 `pathEvidence: derived_from_saved_ids` 和 `pinEvidence: template_canvas_and_native_netlists`，明确路径为保存版推导、脚号来自模板画布并与根页双网表对应。`--mapping-only` 不启动 EDA 或 ngspice、不写采集目录。产品接入前仍需在已登记沙箱中读取原生**活动实例页**的完整路径与引脚，并逐实例比对；归档映射不能代替这个回执。
+
+### 从同一归档核验层级快照
+
+```powershell
+Push-Location apps/pi-runtime
+node --import tsx ../../tests/simulation_easyeda_hierarchy_replay.mjs "$env:LOCALAPPDATA/Temp/opencode/boardx-native-hierarchy-uGznMb" --snapshot-only
+Pop-Location
+```
+
+该测试以归档替代 `capture_snapshot` 的 EDA 读取回调，走真实的产品快照校验、内容寻址保存、`inspect_snapshot` 回读和候选网表编译。它使用临时工作区；不写归档目录，不提交求解。版本 2 的 `archived_hierarchy` 保留根页和模板的 Protel2 文本及 JLCEDA 数据，同时保留归档报告摘要作为外部证据链接。电气节点按原生分组查找，`R1_X1` 等是可用于候选改值的 SPICE 位号，原生 `R1$X1` 和推导的实例路径仍在回执与映射中；引脚来源写为 `template_canvas`。
+
+实测返回 `captured`，4 个器件、8 个引脚，快照 SHA-256 为 `e9907a92b313dca6d710393f0659f728ee8d06dc2eddc0d4b8b3a35d8a9216fd`。两个 `LOCAL_MID` 生成不同节点 `n1` / `n4`；候选将 `R1_X2` 从 `10k` 改到 `20k`，另外三行电阻网表保持一致。错误工程、错误根页、实例值不符、引脚缺失均在快照发布前被拒绝。引擎启动和求解均为 0；实机层级读取仍待活动实例页证据，当前离线格式只覆盖一层、同一模板的重复实例。

@@ -13,7 +13,7 @@ import { DesignStore, digest } from './design-store.js'
 import { MAX_EXPERIMENT_WAVEFORM_BYTES, simulateOperatingPointGroup, simulateWaveform, validateGroupedOperatingPointDeck, validateWaveformDeck } from './ngspice-engine.js'
 import { benchSchema, buildDeck, hashSchema, readCircuit, type Target } from './spice-circuit.js'
 import { captureNativeSimulationSnapshot } from './simulation-native-snapshot.js'
-import { MAX_SIMULATION_SNAPSHOT_BYTES, readSimulationSnapshot } from './simulation-schematic-snapshot.js'
+import { MAX_SIMULATION_SNAPSHOT_BYTES, compileSimulationSnapshot, readSimulationSnapshot } from './simulation-schematic-snapshot.js'
 import { describeWaveform, queryWaveform, waveformDigest, type Waveform } from './simulation-waveform.js'
 
 export const simulationExperimentToolName = 'simulation_experiment'
@@ -209,7 +209,8 @@ async function prepare(input: Submission, store: DesignStore, project: string | 
     plans.push({ label, deck: compiled.netlist, provenance: { changes, mappings: compiled.mappings, edits: compiled.edits,
       target: { projectUuid: circuit.projectUuid, sheetId: circuit.sheetId }, bench: source.bench,
       ...(offline && { snapshot: { path: offline.snapshotPath, hash: offline.snapshotHash, schematicUuid: offline.schematicUuid, sheetIds: offline.sheetIds,
-        parity: offline.parity, native: offline.native, ports: offline.ports.map(port => ({ ...port, spiceNode: port.node === source.bench.ground ? '0' : port.node })) } }) } })
+        parity: offline.parity, ...('native' in offline && { native: offline.native }), ...('hierarchy' in offline && { hierarchy: offline.hierarchy }),
+        ports: offline.ports.map(port => ({ ...port, spiceNode: port.node === source.bench.ground ? '0' : port.node })) } }) } })
   }
   return { plans, snapshotBytes: offline?.snapshotBytes }
 }
@@ -536,6 +537,8 @@ export function createSimulationExperimentTool(workspace: string, project?: stri
           if (!project || input.target.projectUuid !== project) throw new Error('只能采集当前绑定的 EDA 工程。')
           const bytes = await capture(input.target, signal)
           signal?.throwIfAborted()
+          const captured = compileSimulationSnapshot(bytes)
+          if (captured.projectUuid !== project || captured.sheetId !== input.target.sheetId) throw new Error('采集快照的工程或根图页与目标不符。')
           const snapshotPath = await store.saveSimulationSnapshot(bytes)
           const { parts, snapshotBytes, ...snapshot } = await readSimulationSnapshot(root, snapshotPath, signal)
           if (!snapshotBytes.equals(bytes)) throw new Error('缓存的原生快照内容与本次采集不符。')

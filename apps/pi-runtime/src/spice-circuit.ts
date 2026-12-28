@@ -54,7 +54,7 @@ export function circuitFromSheet(source: QuerySource, target: Target) {
 export type AttestedPowerPin = { sheetId: string; instanceId: string; number: string; name: string; evidence: string }
 
 export function compileCircuit(source: QuerySource, target: Target, protel2: string,
-  offline?: { snapshotHash: string; hiddenPower: AttestedPowerPin[] }) {
+  offline?: { snapshotHash: string; hiddenPower: AttestedPowerPin[]; nativeRefs?: ReadonlyMap<string, string> }) {
   const index = parseProtel2(protel2)
   if (index.status !== 'ok') throw new Error('Protel2 连接网表缺失或解析失败，不能确定电路连接。')
   const connectedPins = new Map<string, Set<string>>()
@@ -84,12 +84,16 @@ export function compileCircuit(source: QuerySource, target: Target, protel2: str
     power.set(key, pins)
   }
   const refs = new Set<string>()
+  const nativeRefs = new Set<string>()
   const usedPower = new Set<AttestedPowerPin>()
   const parts = source.sheets.flatMap(page => (page.components ?? []).filter(c => c.componentType === 'part').map(c => {
     const ref = c.designator.toUpperCase()
-    if (!ref || refs.has(ref) || index.duplicateRefs.has(ref)) throw new Error(`位号 ${ref} 为空或不唯一，无法确定引脚。`)
+    const nativeRef = offline?.nativeRefs?.get(ref)
+    const exportRef = nativeRef?.toUpperCase() ?? ref
+    if (!ref || refs.has(ref) || nativeRefs.has(exportRef) || index.duplicateRefs.has(exportRef)) throw new Error(`位号 ${ref} 为空或不唯一，无法确定引脚。`)
     refs.add(ref)
-    const record = index.components.get(ref)?.properties
+    nativeRefs.add(exportRef)
+    const record = index.components.get(exportRef)?.properties
     if (record?.['Unique ID'] && record['Unique ID'] !== c.uniqueId) throw new Error(`${ref} 网表与器件 ID 不一致。`)
     const canvasPins = (c.pins ?? []).map(({ number, name }) => ({ number, name }))
     const inventory = new Set(canvasPins.map(pin => pin.number.toUpperCase()))
@@ -97,27 +101,27 @@ export function compileCircuit(source: QuerySource, target: Target, protel2: str
     const hidden = Array.from(power.get(JSON.stringify([page.uuid, c.id]))?.values() ?? [])
     for (const pin of hidden) {
       const number = pin.number.toUpperCase()
-      if (inventory.has(number) || !connectedPins.get(ref)?.has(number)) throw new Error(`${ref}.${pin.number} 的隐藏电源引脚与快照证据不符。`)
+      if (inventory.has(number) || !connectedPins.get(exportRef)?.has(number)) throw new Error(`${ref}.${pin.number} 的隐藏电源引脚与快照证据不符。`)
       inventory.add(number)
       usedPower.add(pin)
     }
     const pins = [...canvasPins, ...hidden].map(pin => {
-      const key = pinKey({ designator: ref, pinNumber: pin.number })
+      const key = pinKey({ designator: exportRef, pinNumber: pin.number })
       const nets = index.byPin.get(key) ?? []
       if (nets.length > 1) throw new Error(`${ref}.${pin.number} 对应多个网络。`)
       const net = nets[0]
       return { pin: pin.number, name: pin.name, net: net?.name, node: node(net?.id ?? key, net?.name ?? `open_${ref}_${pin.number}`),
-        ...(offline && { netId: net?.id, origin: 'evidence' in pin ? 'hidden_power' as const : 'canvas' as const }),
+        ...(offline && { netId: net?.id, origin: 'evidence' in pin ? 'hidden_power' as const : nativeRef ? 'template_canvas' as const : 'canvas' as const }),
         ...('evidence' in pin && { evidence: pin.evidence }) }
     })
-    const missingPins = [...(connectedPins.get(ref) ?? [])].filter(number => !inventory.has(number))
+    const missingPins = [...(connectedPins.get(exportRef) ?? [])].filter(number => !inventory.has(number))
     if (missingPins.length) throw new Error(`${ref} 存在网表已连接但当前实例未核对的引脚：${missingPins.join('、')}。请检查隐藏电源或多单元映射。`)
     return { ref, id: c.id, part: c.manufacturerPart || record?.['Manufacturer Part'], package: c.footprint?.name ?? record?.Package,
-      value: String(c.properties?.Value ?? record?.Value ?? ''), pins, ...(offline && { sheetId: page.uuid }) }
+      value: String(c.properties?.Value ?? record?.Value ?? ''), pins, ...(offline && { sheetId: page.uuid }), ...(nativeRef && { nativeRef }) }
   }))
   if (!parts.length) throw new Error('图页没有可仿真的器件。')
-  if (offline && (usedPower.size !== offline.hiddenPower.length || [...connectedPins.keys()].some(ref => !refs.has(ref)) ||
-    [...index.components.keys()].some(ref => !refs.has(ref)))) throw new Error('离线快照中的图页成员、网表位号或隐藏引脚身份未完全对应。')
+  if (offline && (usedPower.size !== offline.hiddenPower.length || [...connectedPins.keys()].some(ref => !nativeRefs.has(ref)) ||
+    [...index.components.keys()].some(ref => !nativeRefs.has(ref)))) throw new Error('离线快照中的图页成员、网表位号或隐藏引脚身份未完全对应。')
   const sheetName = source.sheets.find(page => page.uuid === target.sheetId)!.name
   const identity = [target.projectUuid, target.sheetId, parts]
   if (offline) identity.push(offline.snapshotHash)
@@ -169,7 +173,7 @@ export async function buildDeck(store: DesignStore, circuit: Circuit, bench: Ben
       if (value !== part.value) edits.push({ ref, id: part.id, before: part.value, value })
       cards.push(`${ref} ${pins.map(toNode).join(' ')} ${passiveValue(ref, value)}`)
       elements.add(ref)
-      mappings.push({ ref, source: 'ngspice ideal ' + ref[0], value, sheetId: part.sheetId, instanceId: part.id,
+      mappings.push({ ref, nativeRef: part.nativeRef, source: 'ngspice ideal ' + ref[0], value, sheetId: part.sheetId, instanceId: part.id,
         pins: pins.map(pin => ({ ...pin, spiceNode: toNode(pin) })) })
       continue
     }
@@ -213,7 +217,7 @@ export async function buildDeck(store: DesignStore, circuit: Circuit, bench: Ben
     const prefix = def.type === 'SUBCKT' ? 'X' : def.type === 'D' ? 'D' : def.type.endsWith('MOS') ? 'M' : def.type.endsWith('JF') ? 'J' : 'Q'
     const element = `${prefix}_${ref}`
     elements.add(element)
-    mappings.push({ ...model, applicability: model.applicability ?? (registration ? { kind: registration.kind, manufacturer: registration.manufacturer,
+    mappings.push({ ...model, nativeRef: part.nativeRef, applicability: model.applicability ?? (registration ? { kind: registration.kind, manufacturer: registration.manufacturer,
       version: registration.version, simulator: registration.simulator, limitations: registration.limitations } : { kind: 'unverified' }),
       ...(registration && { registeredSource: registration.source, registeredReference: registration.reference, registeredLicense: registration.license }),
       pins: mapping, sheetId: part.sheetId, instanceId: part.id, element, originalPart: part.part || part.value })

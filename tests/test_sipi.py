@@ -69,6 +69,19 @@ class SignalIntegrity(unittest.TestCase):
                 run("openems_through_via", {**model, "boardEvidence": {}}, fullwave_directory=output)
             self.assertFalse(output.exists())
 
+    def test_same_side_via_requires_a_uniform_launch_before_measurement(self):
+        fixture = Path(__file__).resolve().parents[1] / 'docs' / 'examples' / 'sipi' / 'openems_same_side_bends.json'
+        model = json.loads(fixture.read_text(encoding="utf-8"))["model"]
+        references = model["separateReferences"]
+        bottom = references["sameSideLaunches"][1]
+        with TemporaryDirectory() as root:
+            output = Path(root) / 'solver'
+            for invalid in ([[0, 0], [.0022, .0003]], [[0, 0], [.001, 0], [.0005, .0002]], [[.0001, 0], [.001, 0]]):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'straighten before the port'):
+                    run("openems_through_via", {**model, "separateReferences": {**references, "sameSideLaunches": [invalid, bottom]}},
+                        fullwave_directory=output)
+            self.assertFalse(output.exists())
+
     def test_hammerstad_air_and_cross_library_value(self):
         self.assertEqual(microstrip(.001, .001, 0, 1)["effectiveEr"], 1)
         result = microstrip(.00038, .0002, 35e-6, 4.2)

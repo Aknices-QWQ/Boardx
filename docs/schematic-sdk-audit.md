@@ -256,3 +256,21 @@ Python SDK 已派发一次 `add`，原生返回约耗时 36.83 秒；写后 `get
 定向运行 `boardx-drawing-D-ULDOnv` 在新的无头离线嘉立创会话中，按已验证路径和 UUID 显式打开原隔离工程。`feedback-project-open.json` 记录 `notLoaded → opened:true / ready:true`。恢复原 Pi 对话、核对首次保存 SHA，并再做一次双网表、DRC、三支路、原生图检查后，仅发送一次 `TEST OUT` 指令。没有重发绘图操作。复跑时，`BOARDX_SCH_BENCH_PRIOR_FEEDBACK` 指向已有初图审核并尚未发送反馈的 D 证据目录，设置 `BOARDX_SCH_BENCH_OWNED_SESSION=1`、`BOARDX_SCH_BENCH_VISIBLE=0` 和新的实验预算；仍从 `apps/pi-runtime` 运行 `node --import tsx ../../tests/schematic_agent_drawing_live.mjs D`，不传空白模板。派发前独占记录反馈尝试，未知结果不重发。
 
 模型反馈轮次 76.095 秒，5 次 HTTP 200，共 220,092 Token，供应商实际金额未报告。回执 `1798420712588-a8cd3fc4-92e0-4b3e-a4c2-fb5f4c7358c4` 为 `saved:true, verified:true`。独立评审确认只新增普通 `TEXT` `c576627313fd829e`，内容为 `TEST OUT`；原有图元不变、四网逐脚一致、DRC 零项、保存与画布零差异。原生图显示文字在 J42 右侧，无可见重叠。会话关闭后磁盘摘要仍为 `b388c9eeb747d7766fb478c00ec4a0ecde2c3800e173c5b4b5d90a0b533048e7`。恢复运行退出码 0；证据见 `feedback.ndjson`、`feedback-before.esch2`、`feedback-after.esch2`、`feedback-audit.json`、`Schematic1-P1-feedback.png` 与 `timing-report.json`。结论为同一 Pi 对话跨嘉立创新会话完成初图与反馈，初图单轮的最终聊天仍曾因预算中断。
+
+### 官方 Source API 整图受控复跑
+
+从 `apps/pi-runtime` 运行 `node --import tsx ../../tests/schematic_d_source_live.mjs '<已核验的空白 DrawingLab 目录>'`。驱动使用新无头离线副本，按清单中的 P1 UUID 绑定目标，在目标页只读确认空白及画布与磁盘一致后，才用官方 Source API 分别执行放置和布线/标注批次。器件型号、5 组坐标/旋转/镜像、10 个引脚坐标、4 组显式路径（15 段）、4 个网名和两处文字来自已审核的模型初图，离线逐项核对一致。运行不包含模型选件或规划，也不生成 Boardx 的脚本回执和恢复历史，因而只用于比较固定设计的执行阶段。结果仍用原生画布、Protel2、JLCEDA、DRC、三支路结构、保存字节及 PNG 独立审查。
+
+两次前置试验 `boardx-source-D-66jIk1`、`boardx-source-D-HZHos3` 均成功建立无头离线会话，分别在原生工程激活和确认 P1 时失败，无 Source 写入；两份副本的 P1 SHA-256 均保持空白基线。这两次记录只计入基础设施。旧模板默认页 UUID 指向非 P1 的记录，驱动仅在新副本清单中设置确切 P1 为默认页，并要求原生返回相同 UUID 后才允许写入。
+
+`boardx-source-D-iwsaHl` 从空白 P1 到保存成功：5 个器件、4 组线、15 段路径与已验收 SDK 初图相同，Protel2/JLCEDA 精确匹配四网，`TAP` 三支路通过，DRC 零项，画布与磁盘零差异。关闭试验会话后 P1 SHA-256 仍为 `5f678b04af489e5740a7b4097c37283d4a1ad6118ca9fd0c774df1774567f431`；空白模板和副本内其余设计文件的摘要检查通过。官方 Source 和模型 SDK 初图的原生全图 PNG、区域裁图 PNG 分别逐字节相同，SHA-256 为 `595ef901a871d9e6df77331457aa095e9399e438d02a11bbb1098d8112145986`、`1ebb6be217bf6bd8577fde59cf88b094e5f692fb2b504a50c4596a152d22cb90`。见 `timing.json`、`audit.json`、`placement.json`、`drawing.json` 和两份 PNG。
+
+第二份空白副本 `boardx-source-D-3i9nZ4` 再次通过相同的硬门并正常关闭，P1 保存 SHA-256 `0a9b863b2357d673720972349d4a5cf6d2b14bc96316f8d4a94d815a9a33d9f8`。两个 Source 样本的全图与裁图 PNG 分别和 SDK 初图逐字节相同。
+
+| 固定设计的执行阶段 | Source 第一次通过 | Source 第二次通过 | SDK 初图历史样本 |
+| --- | ---: | ---: | ---: |
+| 放置 | 12.952 秒（CLI 自报 4.059 秒） | 6.958 秒（自报 3.206 秒） | 42.690 秒（13 次 Python 原生调用跨度） |
+| 布线及标注 | 25.130 秒（CLI 自报 20.143 秒） | 4.613 秒（自报 1.122 秒） | 30.064 秒（16 次 Python 原生调用跨度） |
+| 两阶段调用数 | 2 次官方 CLI `invoke` | 2 次官方 CLI `invoke` | 29 次 Python 原生调用 |
+
+双方各完成相同 15 项变更。Source 驱动把读写与批次落盘放在一条原生命令内；SDK 包括逐步回读、持久 ID 和可组合对象合同。独立审核与原生出图另计（分别为 10.243/5.555 秒与 5.449/5.413 秒）。即使执行相同驱动，Source 两次实机用时也相差明显；阶段口径略有不同，可确认批处理可行及调用减少，尚不能量化生产墙钟收益或得出跨模型结论。

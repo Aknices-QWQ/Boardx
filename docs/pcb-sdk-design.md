@@ -335,6 +335,12 @@ USBC1 的 `A1B12`、`B1A12`、`A4B9`、`B4A9` 全部通过，原夹具焊盘投�
 
 **矩形区域与精确网络对的冲突优先级：**在 GND 底层走线与 C2.1（`+3V3`）贴片焊盘的同一铜对上交换阈值：区域 1350000 nm／网络对 1150001 nm、区域 1150001 nm／网络对 1350000 nm，原生 DRC 和 `pcb_sdk_run {trial:true}` 均选择矩形区域 `BX_Copper_Region` 的 `BX_Region_Spacing`。产品两组均因铜距 1060351 nm 小于区域阈值写前拒绝（`trialWriteAttempted: false`）；拒绝副本各 5 个文件的 SHA-256 与试验源一致。区域降至 850001 nm、网络对仍为 1350000 nm 时，原生 DRC 无该铜对的安全间距违规。产品仅在一个已核验正交区域完整包含走线线段和焊盘实铜的包围盒、一个精确 `net / net` 网络对命中且没有单网或网络类覆盖时采用区域优先；相交、贴边、重叠或其他组合保守取较严阈值。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-region-pair-native.json` 和 `sdk-region-pair-product-verified.json`。
 
+**底层走线与异网普通通孔的安全间距：**两个独立离线夹具只改变原生下三角矩阵里的 `Via / Track` 单元格。GND 底层线与 `+3V3` 通孔的铜边距为 **764540 nm**；`BX_Track_Via_Spacing` 取 **499999 nm** 时无该铜对间距违规，取 **1000001 nm** 时原生 DRC 命中该精确网络对规则。写前按圆形通孔外铜和圆端直线测距，使用底层矩阵、默认规则和适用绑定；未定标的竞争规则取最大间距，沿用贴片焊盘专属优先级的范围不扩展。原生证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-track-via-pair-native.json`。
+
+产品负例使用完整 GND 路径，同一通孔到竖直段更近，为 **444500 nm**。`pcb_sdk_run` 按 **1000001 nm** 的精确网络对规则写前拒绝，结构化回执指向该通孔及竖直段，`trialWriteAttempted: false`，副本 5 个文件的 SHA-256 与源一致，见同目录 `sdk-track-via-pair-product-high-receipt.json`。约 0.4 mm 的完整路径正例在嘉立创打开或激活隔离工程时中止，未取得产品写入或保存重开回执。
+
+**完整路径正例补验：**在全新离线源副本只读确认目标已激活、原生命令空间可用并读回 **0.3999992 mm**；第一次产品副本在写前因 `command-space-missing` 中止，5 个文件哈希不变。同一计划随后在另一新副本 `boardx-pcb-trial-uU3Is9` 返回 `verified_on_copy`，选中 **400000 nm** 的精确网络对规则。保存重开版匹配，C2.2 → C1.2 的 GND 路径经过新增的 15/30 mil 普通通孔，5 段线和通孔逐项匹配候选，原生 DRC **44→43、零新增**；5 个文件的 SHA-256 与可发布凭证一致，源工程未变化。证据见同目录 `sdk-track-via-pair-product-lowFullRoute-independent-proof.json`。
+
 **矩形线宽区域：**嘉立创原生回读 `BX_Track_Region` 绑定 `BX_Regional_Track`，最小线宽为 8 mil。原生 `Track Error` 命中完全在区域内的 5 mil 探针；区域内 10 mil、区域外 5 mil 及本次跨边界 5 mil 探针均未报告线宽违规。产品核对原生区域 ID、名称、底层、正交轮廓和规则字段，仅接入只绑定 `Track` 的约束区域；对走线实铜包围盒相交的线段同时检查网络和区域宽度范围，边界相交保守检查。5 mil 产品负例返回 `widthViolation`（127000 nm < 203200 nm、区域 ID 和可能相交的线段），`trialWriteAttempted: false`，拒绝副本 5 个文件的 SHA-256 与试验源一致。10 mil 候选通过写前检查；产品调用超时并保留 `trial_incomplete`，关闭后从副本板文件读出全部五个线段和一枚通孔。该区域没有间距、通孔尺寸或孔距绑定，继续使用相应已核验的默认或网络规则。证据见 `opencode/boardx-pcb-phase-a-8zi9Qk/sdk-track-region-native.json` 及 `sdk-track-region-product-evidence.json`。
 
 **矩形线宽正例超时后的只读复验：**在不重发原写入的情况下重开同一 10 mil 试验副本，保存版与画布匹配，C2.2 至 C1.2 的 GND 铜路径连通，原生 DRC **43→42，新增 0**。源和副本的板及清单 SHA-256 在只读复验前后不变。补充证据见 `sdk-track-region-product-inside10-reconciled.json`；原 `trial_incomplete` 回执保留，未取得 `verified_on_copy` 产品回执。

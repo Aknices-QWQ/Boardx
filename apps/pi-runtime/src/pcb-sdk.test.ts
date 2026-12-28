@@ -11,10 +11,35 @@ import test, { type TestContext } from 'node:test'
 import { createPcbSdkTool, runTrustedPcbSdk } from './pcb-sdk.js'
 import { checkDrillSpacing, readTrackConstraints, readViaConstraints, runPcbSdkTrial } from './pcb-sdk-trial.js'
 import { inspectPcbPublication, movePcbCopyWithoutReplace, publishPcbCopy, registerVerifiedPcbCopy } from './pcb-sdk-publication.js'
-import { bottomPadSpacingRules } from './pcb-spacing.js'
+import { bottomPadSpacingRules, bottomTrackSpacingRules } from './pcb-spacing.js'
 
 const target = { projectUuid: 'project', pcbUuid: 'board' }
 const areaNm: [number, number][] = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]]
+
+test('bottom Track / Via spacing uses both orientations without inheriting pad precedence', () => {
+  const table = (gap: number, isSetDefault = false) => ({ isSetDefault, unit: 'mm', row: ['Track', 'Via'], column: ['Track', 'Via'],
+    tables: { '1': { status: 1, content: [[0, gap], [0.2, 0]] } } })
+  const rules = { standard: table(0.15, true), classRule: table(1.35), pairRule: table(0.85) }
+  const config = { Spacing: { 'Safe Spacing': rules } }
+  const ground = { type: 'net', name: 'GND', 'Safe Spacing': 'default' }
+  const power = { type: 'net', name: '+3V3', 'Safe Spacing': 'default' }
+  const group = { type: 'netClass', name: 'power', 'Safe Spacing': 'classRule', sub: [{ ...power, 'Safe Spacing': 'classRule' }] }
+  const selectors = [{ type: 'net', name: '+3V3' }, { type: 'net', name: 'GND' }]
+  const pair = { net1: selectors[0], net2: selectors[1], rule: 'pairRule' }
+  const trace = { net: 'GND', widthNm: 127_000 }
+  const via = { net: '+3V3', centerNm: [1_000_000, 600_000], sizeNm: [762_000, 762_000] }
+  const select = (nets: unknown[], pairs: unknown[]) => bottomTrackSpacingRules(config, { nets, pairs, regions: [] }, [], 'Via')(
+    trace, [0, 0], [2_000_000, 0], via)
+  assert.equal(select([ground, power], []).clearanceNm, 200_000)
+  assert.deepEqual(select([ground, power], [pair]), { rule: 'pairRule', source: 'netPair', selectors, clearanceNm: 850_000 })
+  assert.equal(select([ground, group], [pair]).clearanceNm, 1_350_000)
+  const triangular = { ...rules.standard, tables: { '1': { status: 1, content: [[0], [0.2, 0]] } } }
+  assert.equal(bottomTrackSpacingRules({ Spacing: { 'Safe Spacing': { standard: triangular } } },
+    { nets: [ground, power], pairs: [], regions: [] }, [], 'Via')(trace, [0, 0], [2_000_000, 0], via).clearanceNm, 200_000)
+  const missing = { ...rules.standard, row: ['Track'] }
+  assert.throws(() => bottomTrackSpacingRules({ Spacing: { 'Safe Spacing': { standard: missing } } },
+    { nets: [ground, power], pairs: [], regions: [] }, [], 'Via'), /Track \/ Via/)
+})
 
 test('bottom pad clearance keeps the stricter network or intersecting region rule for each copper pair', () => {
   const table = (gap: number, isSetDefault = false) => ({ isSetDefault, unit: 'mm', row: ['SMD Pad'], column: ['Track'], tables: {

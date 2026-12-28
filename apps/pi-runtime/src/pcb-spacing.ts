@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Boardx source attribution and modified-version terms: see LICENSE-ADDITIONAL.md at the repository root.
 
-import type { BottomSmdPad } from './pcb-saved-source.js'
-
 type Bounds = [number, number, number, number]
 type RuleRow = Record<string, unknown>
 type NetSelector = { type: 'net' | 'netClass'; name: string }
@@ -92,6 +90,11 @@ export function bottomViaRegions(assignments: unknown, regionShapes: unknown) {
 }
 
 export function bottomPadSpacingRules(configuration: unknown, assignments: unknown, regionShapes: unknown, holeSpacingVerified = false) {
+  return bottomTrackSpacingRules(configuration, assignments, regionShapes, 'SMD Pad', holeSpacingVerified)
+}
+
+export function bottomTrackSpacingRules(configuration: unknown, assignments: unknown, regionShapes: unknown,
+  obstacle: 'SMD Pad' | 'Via', holeSpacingVerified = false) {
   const rules = record(record(record(configuration)?.Spacing)?.[safeSpacing])
   const binding = record(assignments)
   const networks = rows(binding?.nets), regions = rows(binding?.regions), pairs = rows(binding?.pairs)
@@ -103,14 +106,20 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
     const value = Object.hasOwn(rules!, rule) ? record(rules![rule]) : undefined
     const tables = record(value?.tables)
     const table = record(tables?.['2'] ?? tables?.['1'])
-    const row = Array.isArray(value?.row) ? value.row.indexOf('SMD Pad') : -1
-    const col = Array.isArray(value?.column) ? value.column.indexOf('Track') : -1
-    const gap = Array.isArray(table?.content) ? table.content[row]?.[col] : undefined
-    const scale = value?.unit === 'mm' ? 1_000_000 : value?.unit === 'mil' ? milNm : 0
-    if (row < 0 || col < 0 || !scale || table?.status !== 1 || typeof gap !== 'number' || !Number.isFinite(gap) || gap < 0 || gap * scale > 1e9) {
-      throw new Error(`无法确认底层 Track / SMD Pad 安全间距：${rule}。`)
+    const cell = (rowKind: string, columnKind: string) => {
+      const row = Array.isArray(value?.row) ? value.row.indexOf(rowKind) : -1
+      const column = Array.isArray(value?.column) ? value.column.indexOf(columnKind) : -1
+      return row >= 0 && column >= 0 && Array.isArray(table?.content) ? table.content[row]?.[column] : undefined
     }
-    return { rule, source, ...metadata, clearanceNm: Math.ceil(gap * scale) }
+    const nativeGap = cell(obstacle, 'Track')
+    // Native tables are lower triangular; the Via row is authoritative for Track / Via.
+    const mirroredGap = obstacle === 'Via' ? cell('Track', obstacle) : undefined
+    const gaps = mirroredGap === undefined ? [nativeGap] : [nativeGap, mirroredGap]
+    const scale = value?.unit === 'mm' ? 1_000_000 : value?.unit === 'mil' ? milNm : 0
+    if (!scale || table?.status !== 1 || gaps.some(gap => typeof gap !== 'number' || !Number.isFinite(gap) || gap < 0 || gap * scale > 1e9)) {
+      throw new Error(`无法确认底层 Track / ${obstacle} 安全间距：${rule}。`)
+    }
+    return { rule, source, ...metadata, clearanceNm: Math.ceil(Math.max(...gaps) * scale) }
   }
   const defaults = Object.entries(rules).filter(([, rule]) => record(rule)?.isSetDefault === true)
   if (defaults.length !== 1) throw new Error('默认安全间距规则不唯一。')
@@ -161,7 +170,7 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
   }
   const pairRules = pairs.flatMap(row => {
     const { rule } = row
-    // Plane-only matrix entries do not constrain Track / SMD Pad spacing.
+    // Plane-only entries do not constrain these copper pairs.
     if (rule === null || rule === 'default') return []
     if (!explicit(rule)) throw new Error('网络对间距矩阵缺少有效规则。')
     const first = selector(row.net1), second = selector(row.net2)
@@ -179,23 +188,23 @@ export function bottomPadSpacingRules(configuration: unknown, assignments: unkno
   const synchronizedClass = (options: ReturnType<typeof named>) => options.length === 2 &&
     options[0]?.source === 'netClass' && options[1]?.source === 'net' && options[0].rule === options[1].rule
 
-  return (track: { net: string; widthNm: number }, a: number[], b: number[], pad: BottomSmdPad) => {
-    const trackRules = named(track.net), padRules = pad.net ? named(pad.net) : []
+  return (track: { net: string; widthNm: number }, a: number[], b: number[], other: { net: string; centerNm: number[]; sizeNm: number[] }) => {
+    const trackRules = named(track.net), otherRules = other.net ? named(other.net) : []
     const matchedPairs = pairRules.filter(({ first, second }) =>
-      (first.has(track.net) && second.has(pad.net)) || (first.has(pad.net) && second.has(track.net)))
-    const padBox = boundsOf([pad.centerNm], 0).map((v, i) => v + (i < 2 ? -1 : 1) * pad.sizeNm[i % 2]! / 2) as Bounds
+      (first.has(track.net) && second.has(other.net)) || (first.has(other.net) && second.has(track.net)))
+    const otherBox = boundsOf([other.centerNm], 0).map((v, i) => v + (i < 2 ? -1 : 1) * other.sizeNm[i % 2]! / 2) as Bounds
     const traceBox = boundsOf([a, b], track.widthNm / 2)
-    const matchedRegions = regionRules.filter(region => intersects(traceBox, region.box) || intersects(padBox, region.box))
-    const exactPair = matchedPairs.length === 1 && matchedPairs[0]?.exact
+    const matchedRegions = regionRules.filter(region => intersects(traceBox, region.box) || intersects(otherBox, region.box))
+    const exactPair = obstacle === 'SMD Pad' && matchedPairs.length === 1 && matchedPairs[0]?.exact
     // Native DRC gives one exact pair precedence over a synchronized class on one side.
     const overridesClass = !matchedRegions.length && exactPair &&
-      ((trackRules.length === 0 && synchronizedClass(padRules)) || (padRules.length === 0 && synchronizedClass(trackRules)))
+      ((trackRules.length === 0 && synchronizedClass(otherRules)) || (otherRules.length === 0 && synchronizedClass(trackRules)))
     // A lone spacing region takes precedence only for an entirely contained pair with no competing network bindings.
     const region = matchedRegions[0]
-    const overridesPair = exactPair && !trackRules.length && !padRules.length && matchedRegions.length === 1 && region &&
-      insideRegion(traceBox, region.box) && insideRegion(padBox, region.box)
+    const overridesPair = exactPair && !trackRules.length && !otherRules.length && matchedRegions.length === 1 && region &&
+      insideRegion(traceBox, region.box) && insideRegion(otherBox, region.box)
     const options = [fallback]
-    if (!overridesClass) options.push(...trackRules, ...padRules)
+    if (!overridesClass) options.push(...trackRules, ...otherRules)
     if (!overridesPair) options.push(...matchedPairs.map(({ spacing }) => spacing))
     options.push(...matchedRegions.map(({ spacing }) => spacing))
     return options.reduce((strictest, current) => current.clearanceNm > strictest.clearanceNm ? current : strictest)

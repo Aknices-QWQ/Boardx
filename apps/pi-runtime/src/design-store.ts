@@ -4,7 +4,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { link, lstat, mkdir, open, readFile, readdir, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import type { Design } from '../../../shared/design-memory.js'
 
 export class VersionConflict extends Error {
@@ -71,6 +71,12 @@ export class DesignStore {
     const hash = digest(data)
     await this.publish('cache', hash, data)
     return hash
+  }
+
+  async saveSimulationSnapshot(bytes: Buffer) {
+    const name = `simulation-snapshot-${digest(bytes)}.json`
+    await this.publish('cache', name, bytes)
+    return relative(this.workspace, join(await this.folder('cache'), name))
   }
 
   async saveSimulation(sheetId: string, data: string) {

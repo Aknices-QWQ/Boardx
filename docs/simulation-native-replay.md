@@ -58,3 +58,17 @@ Push-Location apps/pi-runtime
 node --import tsx ../../tests/simulation_easyeda_live.mjs 'C:\path\to\DrawingLab-C-reconcile-id\DrawingLab-C-reconcile-id.eprj3'
 Pop-Location
 ```
+
+## 产品采集入口
+
+`simulation_experiment` 与本机 `/api/simulation/experiment` 共用同一个 `capture_snapshot` 操作：
+
+```json
+{"action":"capture_snapshot","target":{"projectUuid":"<已绑定工程 UUID>","sheetId":"<当前活动图页 UUID>"}}
+```
+
+适用于已保存的本地 `.eprj3` 文件夹工程、目标所属的一张原理图（最多 16 页）。采集拒绝草稿、未完成持久化、工程/图页在读取时切换、各页网络分组不一致和保存版与画布结构不一致。会读取同一原理图内的其他图页，并恢复最初的活动页；不会调用保存或修改对象。用返回的 `snapshotPath` 和 `netlistHash` 作为 `schematic_snapshot` 的 `snapshotPath` 和 `baseNetlistHash`；可用 `inspect_snapshot` 分页查引脚。归档包含首个图页导出的原始 Protel2 文本和解析后的 JLCEDA，以及各页保存文件、双格式导出和清单的 SHA-256。当前仍由嘉立创官方导出提供已展开的网络连接；快照不会推断未核对的隐藏脚和任意层级关系。
+
+上面的实机复验脚本可加 `--product` 直接运行新增入口；默认模式继续保留每页原始导出，便于独立核对。
+
+**产品入口实测：** `boardx-simulation-easyeda-IhMeVa` 的新离屏副本返回 `captured`，包含两页与四组一致的网络。关闭嘉立创会话后直接用返回路径提交实验，`runId=4328c5a5-0feb-4f7d-839d-f87b368a9d29`，两次求解仍为 2.50/1.25 V。`independent-audit.json` 独立核对六个设计文件、每页已保存的源文件、缓存/归档快照及波形摘要，并验证运行工件保留了原生来源。两次更早的新副本因 `BRIDGE_NOT_READY` 未进入采集。另用归档的双页原生数据复验新增组装路径，改变第二页一个 JLCEDA 引脚分组时拒绝生成快照；该负例未调用原生 EDA。

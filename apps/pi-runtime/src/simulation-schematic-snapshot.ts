@@ -26,6 +26,10 @@ const snapshotSchema = Type.Object({
   ports: Type.Optional(Type.Array(Type.Object({ sheetId: id, id, label: id, ref: designator, pin: pinNumber }, { additionalProperties: false }), { maxItems: 128 })),
   hiddenPower: Type.Array(Type.Object({ sheetId: id, instanceId: id, number: pinNumber, name: id,
     evidence: Type.String({ minLength: 1, maxLength: 500, pattern: '\\S' }) }, { additionalProperties: false }), { maxItems: 200 }),
+  native: Type.Optional(Type.Object({ manifestHash: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+    pages: Type.Array(Type.Object({ sheetId: id, savedHash: Type.String({ pattern: '^[a-f0-9]{64}$' }),
+      protelHash: Type.String({ pattern: '^[a-f0-9]{64}$' }), jlcHash: Type.String({ pattern: '^[a-f0-9]{64}$' }) },
+    { additionalProperties: false }), { minItems: 1, maxItems: 16 }) }, { additionalProperties: false })),
 }, { additionalProperties: false })
 
 export const MAX_SIMULATION_SNAPSHOT_BYTES = 2_000_000
@@ -54,9 +58,14 @@ export async function readSimulationSnapshot(workspace: string, snapshotPath: st
     bytes = buffer.subarray(0, bytesRead)
   } finally { await file.close() }
   signal?.throwIfAborted()
+  return { ...compileSimulationSnapshot(bytes), snapshotPath: ref, snapshotBytes: bytes }
+}
+
+export function compileSimulationSnapshot(bytes: Buffer) {
+  if (bytes.length > MAX_SIMULATION_SNAPSHOT_BYTES) throw new Error('仿真快照超过 2 MB。')
   const snapshot: unknown = JSON.parse(bytes.toString('utf8'))
   if (!Value.Check(snapshotSchema, snapshot)) throw new Error('仿真快照需要完整且版本化的图页、Protel2 与 JLCEDA 证据。')
-  const { projectUuid, projectName, rootSheetId, schematicUuid, sheets, protel2, jlceda, hiddenPower, ports } = snapshot
+  const { projectUuid, projectName, rootSheetId, schematicUuid, sheets, protel2, jlceda, hiddenPower, ports, native } = snapshot
   const sheetIds = new Set(sheets.map(sheet => sheet.id))
   if (!sheetIds.has(rootSheetId) || sheetIds.size !== sheets.length ||
     sheets.some(sheet => new Set(sheet.parts.map(part => part.id)).size !== sheet.parts.length) ||
@@ -86,5 +95,7 @@ export async function readSimulationSnapshot(workspace: string, snapshotPath: st
     keys.add(key)
     return { ...port, instanceId: part.id, netId: pin.netId, net: pin.net, node: pin.node }
   })
-  return { ...circuit, schematicUuid, parity, ports: portMappings, snapshotPath: ref, snapshotBytes: bytes }
+  if (native && (native.pages.length !== sheetIds.size || new Set(native.pages.map(page => page.sheetId)).size !== sheetIds.size ||
+    native.pages.some(page => !sheetIds.has(page.sheetId)))) throw new Error('原生仿真快照的源文件证据与图页不符。')
+  return { ...circuit, schematicUuid, parity, ports: portMappings, ...(native && { native }) }
 }

@@ -8,7 +8,9 @@ import { lstat, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { createSimulationExperimentTool, type SimulationRequest } from './simulation-experiment.js'
+import { nativeSimulationCaptureScript } from './simulation-native-snapshot.js'
 import { circuitFromSheet } from './spice-circuit.js'
 import { DesignStore, digest } from './design-store.js'
 
@@ -191,6 +193,72 @@ test('drawn divider snapshot verifies revision and never writes candidate values
 })
 
 const multipageFixture = new URL('../../../tests/fixtures/simulation-multipage.json', import.meta.url)
+
+test('capture_snapshot checks the bound EDA project and publishes reusable content-addressed evidence', async t => {
+  const root = await fixture(t)
+  const snapshot = JSON.parse(await readFile(multipageFixture, 'utf8'))
+  const target = { projectUuid: snapshot.projectUuid, sheetId: snapshot.rootSheetId }
+  const hash = 'a'.repeat(64)
+  snapshot.native = { manifestHash: hash, pages: snapshot.sheets.map((sheet: { id: string }) => ({
+    sheetId: sheet.id, savedHash: hash, protelHash: hash, jlcHash: hash,
+  })) }
+  const bytes = Buffer.from(JSON.stringify(snapshot))
+  let captures = 0
+  const capture = async (input: typeof target) => {
+    assert.deepEqual(input, target)
+    captures++
+    return bytes
+  }
+  const tool = createSimulationExperimentTool(root, target.projectUuid, { capture })
+  const request = { action: 'capture_snapshot', target } as const
+  assert.equal((await call(createSimulationExperimentTool(root, undefined, { capture }), request)).isError, true)
+  assert.equal((await call(tool, { ...request, target: { ...target, projectUuid: 'foreign' } })).isError, true)
+  assert.equal(captures, 0)
+  const first = await call(tool, request)
+  assert.equal(first.status, 'captured', first.error)
+  assert.equal(first.snapshotHash, digest(bytes))
+  assert.deepEqual(first.native, snapshot.native)
+  assert.equal(first.snapshotBytes, undefined)
+  assert.deepEqual(await readFile(join(root, first.snapshotPath)), bytes)
+  const second = await call(tool, request)
+  assert.equal(second.snapshotPath, first.snapshotPath)
+  const restored = await call(createSimulationExperimentTool(root, target.projectUuid), { action: 'inspect_snapshot', snapshotPath: first.snapshotPath })
+  assert.equal(restored.netlistHash, first.netlistHash)
+  assert.deepEqual(restored.sheetIds, ['root', 'child'])
+})
+
+test('native capture refuses drafts and restores the active page on an export failure', async () => {
+  let active = 'first', dirty = true, attempts = 0
+  const pages = [{ id: 'first', name: 'P1' }, { id: 'second', name: 'P2' }]
+  const eda = {
+    dmt_Project: { getCurrentProjectInfo: () => ({ uuid: 'project' }) },
+    dmt_SelectControl: { getCurrentDocumentInfo: () => ({ uuid: active, tabId: active }) },
+    dmt_Schematic: { getAllSchematicPagesInfo: () => pages.map(({ id, name }) => ({ uuid: id, name, parentSchematicUuid: 'sch' })) },
+    dmt_EditorControl: {
+      getSplitScreenTree: () => ({ tabs: pages.map(page => ({ tabId: page.id, isUnSaved: dirty })) }),
+      openDocument: (id: string) => id,
+      activateDocument: (id: string) => { active = id; return true },
+      getDocumentReadyState: () => 'ready',
+    },
+    sch_SourceDocument: { getPersistState: () => ({ ok: true, value: { isFolder: true, pendingManifest: false, pendingDocs: [] } }) },
+    sch_Document: { waitForAllDocsConsistent: () => ({ ok: true }) },
+    sch_ManufactureData: { getNetlistFile: () => {
+      attempts++
+      if (active === 'second') throw new Error('test export failure')
+      return { text: () => 'exported evidence' }
+    } },
+    sch_PrimitiveComponent: { getAll: () => [] },
+    sys_FileManager: { getDocumentSource: () => 'canvas source' },
+  }
+  const script = nativeSimulationCaptureScript({ projectUuid: 'project', sheetId: 'first' }, 'sch', pages)
+  const run = () => runInNewContext(`(async () => { ${script} })()`, { eda }) as Promise<unknown>
+  await assert.rejects(run, /未保存/)
+  assert.equal(attempts, 0)
+  dirty = false
+  await assert.rejects(run, /test export failure/)
+  assert.equal(attempts, 3)
+  assert.equal(active, 'first')
+})
 
 test('offline two-sheet ports and hidden power follow independently verified membership, not node names', engine, async t => {
   const root = await fixture(t)

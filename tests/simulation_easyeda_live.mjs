@@ -17,6 +17,7 @@ assert.equal(process.platform, 'win32', '嘉立创 EDA integration needs Windows
 const template = await realpath(process.argv[2] ?? '')
 const name = basename(template, '.eprj3')
 const multipage = /^DrawingLab-C-reconcile-[a-z0-9]+$/i.test(name)
+const productCapture = process.argv.includes('--product')
 assert.ok(multipage || /^BoardxSDKCases-[a-f0-9]{8}$/.test(name), 'Pass a disposable SDK or reconciled two-page drawing fixture')
 assert.equal(basename(dirname(template)), name)
 const templateManifest = JSON.parse(await readFile(template, 'utf8'))
@@ -88,7 +89,13 @@ function command(args, input, stage) {
 }
 
 let session
-let captured, report
+let captured, report, product
+const tool = createSimulationExperimentTool(workspace, projectUuid)
+const call = async operation => {
+  const result = await tool.execute('live-experiment', operation, AbortSignal.timeout(150_000), undefined, { cwd: workspace })
+  assert.equal(result.isError, false, JSON.stringify(result.details))
+  return result.details
+}
 const uncertain = error => ['REQUEST_TIMEOUT', 'ETIMEDOUT'].includes(error.code)
 const busyLogs = error => error.code === 'FS_ERROR' && error.cause?.errno === 'EBUSY' && basename(error.cause?.path ?? '') === 'logs'
 const record = (file, data) => writeFile(join(directory, file), JSON.stringify(data, null, 2))
@@ -203,7 +210,20 @@ try {
   const pagesToRead = multipage || process.argv.includes('--all-pages') ? [mainSheet, ...expectedPages.filter(sheet => sheet.uuid !== mainSheet.uuid)] : [mainSheet]
   const sheets = []
   const exports = []
-  for (const sheet of pagesToRead) {
+  if (productCapture) {
+    await activate(mainSheet.uuid)
+    const target = { projectUuid, sheetId: mainSheet.uuid }
+    product = await call({ action: 'capture_snapshot', target })
+    assert.equal(product.status, 'captured')
+    assert.deepEqual(product.sheetIds, pagesToRead.map(page => page.uuid))
+    assert.equal(product.native.manifestHash, original[basename(template)])
+    for (const page of pagesToRead) assert.equal(product.native.pages.find(item => item.sheetId === page.uuid)?.savedHash,
+      original[join('sch', mainSchematic.name, `${page.title}.esch2`)])
+    const snapshot = JSON.parse(await readFile(join(workspace, product.snapshotPath), 'utf8'))
+    assert.equal(verifyExactSchematicNetworks(parseProtel2(snapshot.protel2), expectedNets, multipage).status, 'passed')
+    await record('product-capture.json', product)
+  }
+  for (const sheet of productCapture ? [] : pagesToRead) {
     const sheetId = sheet.uuid
     await activate(sheetId)
     if (sheet === mainSheet) {
@@ -236,8 +256,7 @@ try {
     sheets.push({ id: sheetId, name: sheet.title, parts })
     await record('inventory.json', sheets)
   }
-  captured.sheets = sheets
-  captured.exports = exports
+  if (captured) Object.assign(captured, { sheets, exports })
 } finally {
   try {
     try { if (session && listOwnedSessions().some(entry => entry.sessionId === session)) command(['session', 'close', '--session', session, '--destroy', 'true'], undefined, 'close') }
@@ -252,19 +271,16 @@ try {
 }
 
 {
-  const { protel2, jlceda, parity, sheets, exports } = captured
-  const snapshotPath = 'native-snapshot.json'
-  const bytes = JSON.stringify({ schema: 1, projectUuid, projectName: name, schematicUuid: mainSchematic.uuid, rootSheetId: mainSheet.uuid,
-    sheets, protel2, jlceda, hiddenPower: [] }, null, 2)
-  await writeFile(join(workspace, snapshotPath), bytes)
-  const tool = createSimulationExperimentTool(workspace, projectUuid)
-  const call = async operation => {
-    const result = await tool.execute('live-experiment', operation, undefined, undefined, { cwd: workspace })
-    assert.equal(result.isError, false, JSON.stringify(result.details))
-    return result.details
+  const snapshotPath = product?.snapshotPath ?? 'native-snapshot.json'
+  if (captured) {
+    const { protel2, jlceda, sheets } = captured
+    await writeFile(join(workspace, snapshotPath), JSON.stringify({ schema: 1, projectUuid, projectName: name, schematicUuid: mainSchematic.uuid,
+      rootSheetId: mainSheet.uuid, sheets, protel2, jlceda, hiddenPower: [] }, null, 2))
   }
+  const bytes = await readFile(join(workspace, snapshotPath), 'utf8')
   const circuit = await call({ action: 'inspect_snapshot', snapshotPath })
   assert.equal(circuit.status, 'inspected', JSON.stringify(circuit))
+  if (product) assert.equal(circuit.netlistHash, product.netlistHash)
   const a = circuit.parts.find(part => part.ref === upperRef)
   const b = circuit.parts.find(part => part.ref === lowerRef)
   assert.ok(a && b, circuit.parts.map(part => part.ref).join(', '))
@@ -303,7 +319,8 @@ try {
   assert.equal(await readFile(join(workspace, snapshotPath), 'utf8'), bytes)
   assert.deepEqual(await files(dirname(template)), original)
   assert.deepEqual(await files(copy), original)
-  report = { completed, parity, signal, expected, exports, sheets: circuit.sheetIds, circuitRevision: circuit.netlistHash, sourceFixture: name, sourceAndPreparedCopyUnchanged: true }
+  report = { completed, parity: circuit.parity, signal, expected, exports: captured?.exports, product, sheets: circuit.sheetIds,
+    circuitRevision: circuit.netlistHash, sourceFixture: name, sourceAndPreparedCopyUnchanged: true }
 }
 await record('report.json', report)
 console.log(JSON.stringify({ directory, runId: report.completed.runId, values: report.completed.cases.map(item => item.check.value), parity: report.parity,

@@ -12,6 +12,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { DesignStore, digest } from './design-store.js'
 import { MAX_EXPERIMENT_WAVEFORM_BYTES, simulateOperatingPointGroup, simulateWaveform, validateGroupedOperatingPointDeck, validateWaveformDeck } from './ngspice-engine.js'
 import { benchSchema, buildDeck, hashSchema, readCircuit, type Target } from './spice-circuit.js'
+import { captureNativeSimulationSnapshot } from './simulation-native-snapshot.js'
 import { MAX_SIMULATION_SNAPSHOT_BYTES, readSimulationSnapshot } from './simulation-schematic-snapshot.js'
 import { describeWaveform, queryWaveform, waveformDigest, type Waveform } from './simulation-waveform.js'
 
@@ -42,6 +43,7 @@ const spiceSource = Type.Object({ kind: Type.Literal('spice'),
   }, { additionalProperties: false }), { minItems: 1, maxItems: caseLimit })),
 }, { additionalProperties: false })
 const snapshotPath = Type.String({ minLength: 1, maxLength: 512 })
+const targetSchema = Type.Object({ projectUuid: short, sheetId: short }, { additionalProperties: false })
 const schematicBench = {
   baseNetlistHash: hashSchema,
   bench: benchSchema,
@@ -50,7 +52,7 @@ const schematicBench = {
   }, { additionalProperties: false }), { minItems: 1, maxItems: caseLimit })),
 }
 const schematicSource = Type.Object({ kind: Type.Literal('schematic'),
-  target: Type.Object({ projectUuid: short, sheetId: short }, { additionalProperties: false }), ...schematicBench }, { additionalProperties: false })
+  target: targetSchema, ...schematicBench }, { additionalProperties: false })
 const offlineSource = Type.Object({ kind: Type.Literal('schematic_snapshot'), snapshotPath, ...schematicBench }, { additionalProperties: false })
 const experimentSources = Type.Union([spiceSource, schematicSource, offlineSource])
 const checksSchema = Type.Record(Type.String({ pattern: '^[A-Za-z][A-Za-z0-9_]{0,31}$' }), expectation, { minProperties: 1, maxProperties: 6 })
@@ -66,6 +68,7 @@ const schema = Type.Union([
   Type.Object({ action: Type.Literal('history'), offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 100_000 })) }, { additionalProperties: false }),
   Type.Object({ action: Type.Literal('resume'), runId: id, waitMs: wait }, { additionalProperties: false }),
   Type.Object({ action: Type.Literal('inspect_snapshot'), snapshotPath, offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 200 })) }, { additionalProperties: false }),
+  Type.Object({ action: Type.Literal('capture_snapshot'), target: targetSchema }, { additionalProperties: false }),
   Type.Object({ action: Type.Literal('waveform'), runId: id, caseIndex: Type.Integer({ minimum: 0, maximum: caseLimit - 1 }),
     ...sampleQuery, signal: Type.Optional(short), buckets: Type.Optional(Type.Integer({ minimum: 0, maximum: 128 })),
     offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 255 })), at: Type.Optional(Type.Number()), plot: Type.Optional(Type.Boolean()),
@@ -74,8 +77,8 @@ const schema = Type.Union([
 // Providers vary in whether a union is accepted as the root of a tool schema.
 // Advertise one object, then enforce the exact contract for the selected action.
 const toolParameters = Type.Object({
-  action: Type.Union([Type.Literal('submit'), Type.Literal('status'), Type.Literal('cancel'), Type.Literal('history'), Type.Literal('resume'), Type.Literal('waveform'), Type.Literal('inspect_snapshot')]),
-  source: Type.Optional(experimentSources), snapshotPath: Type.Optional(snapshotPath), expect: Type.Optional(expectation), checks: Type.Optional(checksSchema),
+  action: Type.Union([Type.Literal('submit'), Type.Literal('status'), Type.Literal('cancel'), Type.Literal('history'), Type.Literal('resume'), Type.Literal('waveform'), Type.Literal('inspect_snapshot'), Type.Literal('capture_snapshot')]),
+  target: Type.Optional(targetSchema), source: Type.Optional(experimentSources), snapshotPath: Type.Optional(snapshotPath), expect: Type.Optional(expectation), checks: Type.Optional(checksSchema),
   stopOnPass: Type.Optional(Type.Boolean()), execution: Type.Optional(executionSchema), waitMs: wait, runId: Type.Optional(id),
   caseIndex: Type.Optional(Type.Integer({ minimum: 0, maximum: caseLimit - 1 })), ...sampleQuery, signal: Type.Optional(short),
   buckets: Type.Optional(Type.Integer({ minimum: 0, maximum: 128 })), offset: Type.Optional(Type.Integer({ minimum: 0, maximum: 100_000 })),
@@ -206,7 +209,7 @@ async function prepare(input: Submission, store: DesignStore, project: string | 
     plans.push({ label, deck: compiled.netlist, provenance: { changes, mappings: compiled.mappings, edits: compiled.edits,
       target: { projectUuid: circuit.projectUuid, sheetId: circuit.sheetId }, bench: source.bench,
       ...(offline && { snapshot: { path: offline.snapshotPath, hash: offline.snapshotHash, schematicUuid: offline.schematicUuid, sheetIds: offline.sheetIds,
-        parity: offline.parity, ports: offline.ports.map(port => ({ ...port, spiceNode: port.node === source.bench.ground ? '0' : port.node })) } }) } })
+        parity: offline.parity, native: offline.native, ports: offline.ports.map(port => ({ ...port, spiceNode: port.node === source.bench.ground ? '0' : port.node })) } }) } })
   }
   return { plans, snapshotBytes: offline?.snapshotBytes }
 }
@@ -508,13 +511,13 @@ async function history(store: DesignStore, offset: number, signal?: AbortSignal)
 }
 
 export function createSimulationExperimentTool(workspace: string, project?: string,
-  { read = readCircuit, boardxProjectId, onSchematicExperiment }: {
-    read?: typeof readCircuit; boardxProjectId?: string; onSchematicExperiment?: (target: NonNullable<Manifest['target']>) => void
+  { read = readCircuit, capture = captureNativeSimulationSnapshot, boardxProjectId, onSchematicExperiment }: {
+    read?: typeof readCircuit; capture?: typeof captureNativeSimulationSnapshot; boardxProjectId?: string; onSchematicExperiment?: (target: NonNullable<Manifest['target']>) => void
   } = {}): ToolDefinition<typeof toolParameters> {
   const reply = (details: unknown, isError = false) => ({ content: [{ type: 'text' as const, text: JSON.stringify(details) }], details, isError })
   return {
     name: simulationExperimentToolName, label: '仿真实验', parameters: toolParameters, executionMode: 'sequential',
-    description: 'Submit a standalone ngspice deck, bound schematic bench, or offline schematic_snapshot. Use inspect_snapshot with a project-relative JSON file to check flattened connectivity and get its baseline. One OP/DC/AC/TRAN per case. Use status, history, cancel, resume, or waveform with the runId. No design writes.',
+    description: 'Submit a standalone ngspice deck, bound schematic bench, or offline schematic_snapshot. capture_snapshot(target) reads the bound saved EasyEDA schematic containing the active target page; inspect_snapshot checks a project-relative JSON snapshot and returns its baseline. One OP/DC/AC/TRAN per case. Use status, history, cancel, resume, or waveform with the runId. No design writes.',
     promptSnippet: 'Use simulation_experiment for standalone decks, sweeps, waveform inspection, or work that should outlive the current chat request. Load the simulation guide for formats and examples.',
     async execute(_id, input, signal) {
       try {
@@ -529,6 +532,15 @@ export function createSimulationExperimentTool(workspace: string, project?: stri
           catch (error) { return reply({ runId, target, status: 'submitted', error: failureMessage(error) }) }
         }
         if (input.action === 'history') return reply(await history(store, input.offset ?? 0, signal))
+        if (input.action === 'capture_snapshot') {
+          if (!project || input.target.projectUuid !== project) throw new Error('只能采集当前绑定的 EDA 工程。')
+          const bytes = await capture(input.target, signal)
+          signal?.throwIfAborted()
+          const snapshotPath = await store.saveSimulationSnapshot(bytes)
+          const { parts, snapshotBytes, ...snapshot } = await readSimulationSnapshot(root, snapshotPath, signal)
+          if (!snapshotBytes.equals(bytes)) throw new Error('缓存的原生快照内容与本次采集不符。')
+          return reply({ status: 'captured', ...snapshot, offset: 0, partCount: parts.length, parts: parts.slice(0, 12) })
+        }
         if (input.action === 'inspect_snapshot') {
           const { parts, snapshotBytes: _snapshotBytes, ...snapshot } = await readSimulationSnapshot(root, input.snapshotPath, signal)
           if (project && snapshot.projectUuid !== project) throw new Error('仿真快照与当前绑定的 EDA 工程不符。')
